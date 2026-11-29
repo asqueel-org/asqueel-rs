@@ -1,6 +1,6 @@
-# Prova di lettura · fatture e clienti
+# Syntax review · invoices and customers
 
-Devi mostrare le fatture di un cliente con il suo nome e l’importo, dalla più cara alla meno cara. Due fatture con lo stesso importo devono comparire in ordine di ID. Questa è la chiamata Asqueel usata nell’esempio eseguibile.
+You must show the invoices of a customer with the customer name and the amount, from the highest amount to the lowest. Two invoices with the same amount must be in ID sequence. This is the Asqueel call of the executable example.
 
 ```rust
 invoice.query(kw! {
@@ -11,9 +11,9 @@ invoice.query(kw! {
 })
 ```
 
-Prima di proseguire, prova a rispondere a due domande. Da quale tabella arriva `$client`? Se cambia solo il valore richiesto dal cliente 1 al cliente 2, quale parte della chiamata cambieresti? Annota dove hai dovuto consultare il codice. [Funzione completa](../examples/sales_query.rs)
+Before you continue, try to answer two questions. From which table does `$client` come? If only the requested value changes from customer 1 to customer 2, which part of the call do you change? Write down where you had to read the code. [Full function](../examples/sales_query.rs)
 
-## Dove nasce il nome del cliente
+## Where the customer name comes from
 
 ```rust
 invoice
@@ -22,9 +22,9 @@ invoice
 invoice.alias_column("client", "@customer_id.name", kw! {})?;
 ```
 
-`customer_id` è un campo logico della fattura. `@customer_id.name` segue la relazione fino al nome del cliente. L’alias espone quel valore con il nome `client`. Nella query, `$` introduce un campo del modello e `:customer` identifica il parametro che riceve il valore Rust `customer_id`. Il compilatore risolve i nomi fisici e genera un solo `LEFT JOIN`. [Modello sales completo](../examples/support/sales.rs)
+`customer_id` is a logical field of the invoice. `@customer_id.name` follows the relation to the customer name. The alias exposes that value with the name `client`. In the query, `$` starts a field of the model and `:customer` identifies the parameter that receives the Rust value `customer_id`. The compiler resolves the physical names and generates one `LEFT JOIN`. [Full sales model](../examples/support/sales.rs)
 
-## Dove finisce una colonna
+## Where a column goes
 
 ```rust
 let mut cc = customer.colgroup("address", kw! { name_long: "Indirizzo", col_dtype: "T" })?;
@@ -34,39 +34,39 @@ cc.column("postal_code", kw! { dtype: "A", size: "10" })?;
 customer.column("email", kw! { dtype: "T", unique: true })?;
 ```
 
-Tutte e quattro le colonne appartengono a `sales.customer`. Il ricevitore `cc` aggiunge le prime tre al gruppo `address`; il gruppo assegna il tipo testo a `street` e `city`. Il codice postale dichiara il proprio tipo. L’email è dichiarata direttamente sulla tabella. `kw!{}` lascia i default del metodo e `?` restituisce al chiamante un eventuale errore.
+All four columns are in `sales.customer`. The receiver `cc` adds the first three to the group `address`. The group gives the text type to `street` and `city`. The postal code declares its own type. The email is declared directly on the table. `kw!{}` keeps the defaults of the method, and `?` returns a possible error to the caller.
 
-**Prova di modifica.** Aggiungi `province` al gruppo, con lo stesso tipo di `city`. Poi, nella query delle fatture, mantieni gli importi decrescenti e inverti l’ordine delle sole fatture a pari importo. Prima di eseguire, scrivi quali ID ti aspetti per Ada. Per la revisione basta riportare le due righe cambiate, l’ordine previsto e il primo punto in cui hai esitato.
+**Change test.** Add `province` to the group, with the same type as `city`. Then, in the invoice query, keep the amounts in decreasing sequence and reverse the sequence only of the invoices with equal amounts. Before you run it, write the IDs that you expect for Ada. For the review, give the two changed lines, the expected sequence and the first point where you were not sure.
 
-## Eseguire la prova
+## Run the test
 
-Servono Cargo con Rust stable (prova eseguita con 1.91.1) e le librerie di sviluppo SQLite richieste da `rusqlite`. Nel pacchetto ZIP ci sono anche il crate locale Genro Bag, la grammatica del modello e `Cargo.lock`. Cargo può scaricare le dipendenze di registro al primo avvio. Lancia i comandi dalla directory del `Cargo.toml` di Asqueel.
+You need Cargo with stable Rust (the test ran with 1.91.1) and the SQLite development libraries that `rusqlite` needs. The ZIP package also contains the local Genro Bag crate, the model grammar and `Cargo.lock`. Cargo can download the registry dependencies on the first run. Run the commands from the directory of the Asqueel `Cargo.toml`.
 
 ```sh
 cargo run --quiet --example sales_query -- --sql 1
 cargo test --workspace
 ```
 
-Il primo comando stampa il SQL con il parametro `:customer` e la mappa dei valori. Ripetilo con `2` per vedere cosa cambia. Il secondo include il test che verifica i default e l’ordine delle colonne del gruppo. [Test del builder](../tests/keywords.rs)
+The first command prints the SQL with the parameter `:customer` and the map of the values. Run it again with `2` to see what changes. The second command includes the test that checks the defaults and the column sequence of the group. [Builder test](../tests/keywords.rs)
 
-Per leggere le righe vere, usa un database PostgreSQL di prova su cui puoi creare tabelle temporanee. Con una connessione già configurata per `psql`, esegui questo comando.
+To read the real rows, use a test PostgreSQL database where you can create temporary tables. With a connection that is already configured for `psql`, run this command.
 
 ```sh
 cargo run --quiet --example sales_query -- --demo-pg 1 | psql -X
 ```
 
-Se necessario aggiungi `-d nome_database` a `psql`. La demo crea le tabelle in `pg_temp`, carica due clienti e cinque fatture ed esegue il SELECT prima del `ROLLBACK`. Una fattura ha il cliente nullo. [Dati della prova](../tests/fixtures/sales-review.sql)
+If necessary, add `-d database_name` to `psql`. The demo creates the tables in `pg_temp`, loads two customers and five invoices, and runs the SELECT before the `ROLLBACK`. One invoice has a null customer. [Test data](../tests/fixtures/sales-review.sql)
 
-Per eseguire la stessa lettura da Rust con `query.fetch(&mut tx)?`, indica il socket o l’host del tuo PostgreSQL locale. Ometti l’ID finale per leggere anche la fattura senza cliente.
+To run the same read from Rust with `query.fetch(&mut tx)?`, give the socket or the host of your local PostgreSQL. Omit the last ID to also read the invoice without a customer.
 
 ```sh
 ASQUEEL_PG_DSN="host=/tmp dbname=postgres" cargo run --example sales_query -- --fetch-pg 1
 ```
 
 <details>
-<summary>Risultato atteso e controllo della modifica</summary>
+<summary>Expected result and check of the change</summary>
 
-Con la query originale, il cliente 1 restituisce queste righe.
+With the original query, customer 1 returns these rows.
 
 | id | client | amount |
 |---:|---|---:|
@@ -74,17 +74,17 @@ Con la query originale, il cliente 1 restituisce queste righe.
 | 1 | Ada | 12.50 |
 | 2 | Ada | 12.50 |
 
-Con `$id DESC` come secondo criterio, l’ordine diventa `4, 2, 1`. Con il cliente 2 si ottiene la sola fattura `3` di Bea, da `99.99`. Nel modello, `cc.column("province", kw! {})?;` eredita il tipo `T`. Il test di parità Python usa il modello originale come riferimento.
+With `$id DESC` as the second criterion, the sequence becomes `4, 2, 1`. Customer 2 gives only the invoice `3` of Bea, with `99.99`. In the model, `cc.column("province", kw! {})?;` inherits the type `T`. The Python parity test uses the original model as the reference.
 
 </details>
 
-## Che cosa annotare nella valutazione
+## What to record in the review
 
-| Domanda per il revisore | Evidenza da restituire |
+| Question for the reviewer | Evidence to give |
 |---|---|
-| Hai trovato il metodo giusto con il completamento di `cc.` e `invoice.`? | Il primo nome che hai cercato e quello che hai usato. |
-| Hai potuto prevedere il join e l’ordinamento? | La tua previsione prima di vedere il SQL e l’eventuale differenza. |
-| Dove ti aspetti di scoprire un refuso in `$amunt`, in `order_by` o in una chiave ripetuta di `kw!`? | Prova un errore alla volta e annota il messaggio e quando compare. |
-| Che cosa terresti o cambieresti? | Una riga concreta, la variante che proporresti e il motivo. |
+| Did you find the correct method with the completion of `cc.` and `invoice.`? | The first name that you looked for and the name that you used. |
+| Could you predict the join and the order? | Your prediction before you saw the SQL, and the difference, if any. |
+| Where do you expect to find a typo in `$amunt`, in `order_by` or in a repeated key of `kw!`? | Try one error at a time and record the message and when it occurs. |
+| What do you keep or change? | One specific line, the variant that you propose and the reason. |
 
-Rust vede i metodi del builder e i tipi accettati dal ricevitore. La macro rileva in compilazione due keyword identiche nella stessa invocazione. Una chiave di query sconosciuta o un campo scritto male dentro una stringa produce invece un errore quando Asqueel costruisce il piano. Per valutare quanto conta questa differenza nella tua applicazione, confronta la stessa lettura con le altre due API. [Confronto con Diesel e SeaORM](orm-comparison.md)
+Rust sees the builder methods and the types that the receiver accepts. The macro finds two equal keywords in the same call at compile time. An unknown query key or a wrong field name in a string gives an error when Asqueel builds the plan. To find how much this difference is important for your application, compare the same read with the other two APIs. [Comparison with Diesel and SeaORM](orm-comparison.md)

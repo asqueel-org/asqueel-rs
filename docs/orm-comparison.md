@@ -1,6 +1,6 @@
-# La stessa lettura con Asqueel, Diesel e SeaORM
+# The same read with Asqueel, Diesel and SeaORM
 
-Il caso è una lista di fatture, filtrata per cliente e ordinata per importo decrescente e ID crescente. Ogni riga contiene ID fattura, nome cliente e importo. In tutti gli esempi si assume che il modello e la relazione fattura-cliente siano già dichiarati. I tre frammenti arrivano alla costruzione della query. Il codice Asqueel fa parte della prova eseguibile; quelli Diesel e SeaORM sono adattamenti illustrativi delle API ufficiali.
+The case is a list of invoices for one customer, sorted by decreasing amount and increasing ID. Each row contains the invoice ID, the customer name and the amount. All examples assume that the model and the invoice-customer relation are already declared. The three fragments stop at the construction of the query. The Asqueel code is part of the executable test. The Diesel and SeaORM fragments are illustrative adaptations of the official APIs.
 
 ### Asqueel
 
@@ -13,7 +13,7 @@ invoice.query(kw! {
 })?
 ```
 
-`$client` è un nome scelto dall’autore del modello per `@customer_id.name`. Il consumatore può usarlo anche senza conoscere i nomi fisici `customer_ref` e `full_name`. Per capire il costo della lettura deve aprire la dichiarazione dell’alias o guardare il SQL. Un refuso nel nome logico arriva al compilatore di query quando il programma gira. [Modello](../examples/support/sales.rs) · [Query eseguibile](../examples/sales_query.rs)
+`$client` is a name that the author of the model selected for `@customer_id.name`. The consumer can use it without knowledge of the physical names `customer_ref` and `full_name`. To know the cost of the read, the consumer must open the declaration of the alias or look at the SQL. A typo in the logical name gets to the query compiler when the program runs. [Model](../examples/support/sales.rs) · [Executable query](../examples/sales_query.rs)
 
 ### Diesel
 
@@ -27,7 +27,7 @@ let query = invoice::table
     .order((invoice::net_amount.desc(), invoice::id.asc()));
 ```
 
-Qui i moduli provengono dallo schema Diesel, con un’associazione di join fra `customer_ref` e la chiave del cliente. Il chiamante vede subito il join. `.nullable()` rende esplicito che il lato destro di un left join può mancare. La DSL usa tipi Rust per controllare molte incompatibilità tra colonne, espressioni e risultati durante la compilazione. Il risultato di questa proiezione può essere letto per posizione in una tupla. Il progetto può raccogliere proiezioni e query ricorrenti in codice Rust condiviso. [Schema Diesel](https://diesel.rs/guides/schema-in-depth/) · [Join e nullabilità](https://diesel.rs/guides/relations/)
+Here the modules come from the Diesel schema, with a join association between `customer_ref` and the customer key. The caller sees the join immediately. `.nullable()` makes it explicit that the right side of a left join can be missing. The DSL uses Rust types to find many mismatches among columns, expressions and results at compile time. You can read the result of this projection by position in a tuple. The project can keep frequent projections and queries in shared Rust code. [Diesel schema](https://diesel.rs/guides/schema-in-depth/) · [Joins and nullability](https://diesel.rs/guides/relations/)
 
 ### SeaORM
 
@@ -46,18 +46,18 @@ let query = invoice::Entity::find()
     .order_by_asc(invoice::Column::Id);
 ```
 
-Le colonne e la relazione sono varianti dichiarate dall’entità, individuabili dall’IDE. La proiezione può essere caricata in una tupla o in un modello parziale. SeaORM offre anche modelli parziali derivati. Il frammento rende visibili le tre colonne per consentire il confronto. Per un servizio che legge e modifica entità su PostgreSQL sono già disponibili esecuzione async e scritture tramite `ActiveModel`. [Proiezioni](https://www.sea-ql.org/SeaORM/docs/advanced-query/custom-select/) · [Join](https://www.sea-ql.org/SeaORM/docs/advanced-query/advanced-joins/) · [Scritture](https://www.sea-ql.org/SeaORM/docs/basic-crud/insert/)
+The columns and the relation are variants that the entity declares, and the IDE can find them. You can load the projection into a tuple or into a partial model. SeaORM also has derived partial models. The fragment shows the three columns to make the comparison possible. For a service that reads and changes entities on PostgreSQL, async execution and writes through `ActiveModel` are already available. [Projections](https://www.sea-ql.org/SeaORM/docs/advanced-query/custom-select/) · [Joins](https://www.sea-ql.org/SeaORM/docs/advanced-query/advanced-joins/) · [Writes](https://www.sea-ql.org/SeaORM/docs/basic-crud/insert/)
 
-## Dove cambia il lavoro per chi sviluppa
+## Where the work of the developer changes
 
-| Quando… | Asqueel Rust | Diesel | SeaORM |
+| When… | Asqueel Rust | Diesel | SeaORM |
 |---|---|---|---|
-| Si cambia il nome di un campo | Il nome logico può restare stabile dopo una variazione del nome SQL. Le stringhe che usano un nome logico rimosso vanno esercitate nei test. | I riferimenti a una colonna rimossa dallo schema Rust falliscono in compilazione. | Lo stesso vale per una variante rimossa dall’enum delle colonne dell’entità. |
-| Più schermate mostrano lo stesso dato derivato | L’alias o la formula si dichiara una volta e diventa selezionabile per nome. Gruppi, tipi e default sono ispezionabili nella Bag del modello. | L’espressione o la proiezione si può condividere come codice Rust tipizzato. | Una proiezione o un modello parziale può essere condiviso fra query. |
-| Si deve consegnare oggi un servizio PostgreSQL | Il port copre query con proiezione esplicita, un filtro di uguaglianza parametrico, ordinamento, una relazione diretta e i casi di formula documentati. Fetch e CRUD nativi presenti nel crate usano SQLite. | Connessione PostgreSQL, caricamento dei risultati, scritture e migrazioni fanno parte del percorso documentato. | Connessione PostgreSQL async, lettura e scrittura di entità e strumenti di migrazione fanno parte del percorso documentato. |
+| The name of a field changes | The logical name can stay the same after a change of the SQL name. The strings that use a removed logical name must run in the tests. | References to a column removed from the Rust schema fail at compile time. | The same applies to a variant removed from the column enum of the entity. |
+| More than one screen shows the same derived value | You declare the alias or the formula once, and you can select it by name. Groups, types and defaults are visible in the Bag of the model. | You can share the expression or the projection as typed Rust code. | You can share a projection or a partial model among queries. |
+| You must deliver a PostgreSQL service today | The port covers queries with an explicit projection, a parametric equality filter, an order, a direct relation and the documented formula cases. The native fetch and CRUD in the crate use SQLite. | PostgreSQL connection, result load, writes and migrations are part of the documented path. | Async PostgreSQL connection, read and write of entities, and migration tools are part of the documented path. |
 
-Le guide ufficiali descrivono i percorsi PostgreSQL. [Diesel, applicazione completa](https://diesel.rs/guides/getting-started/) · [SeaORM, database e runtime](https://www.sea-ql.org/SeaORM/docs/install-and-config/database-and-async-runtime/) · [SeaORM, migrazioni](https://www.sea-ql.org/SeaORM/docs/migration/setting-up-migration/).
+The official guides describe the PostgreSQL paths. [Diesel, full application](https://diesel.rs/guides/getting-started/) · [SeaORM, database and runtime](https://www.sea-ql.org/SeaORM/docs/install-and-config/database-and-async-runtime/) · [SeaORM, migrations](https://www.sea-ql.org/SeaORM/docs/migration/setting-up-migration/).
 
-**La mia valutazione.** Il vantaggio più interessante di Asqueel appare quando chi scrive la query è diverso da chi mantiene il modello. Un autore dichiara cosa significa “cliente della fattura”; report e schermate possono chiederlo per nome. La parità della Bag Python/Rust dà a questa idea una base verificabile. Generare interfacce o report da quei metadati è un possibile sviluppo futuro. Per chi mantiene poche query statiche in un solo servizio Rust, i controlli anticipati di Diesel o le entità async di SeaORM possono valere più della brevità di `$client`.
+**My assessment.** The most interesting advantage of Asqueel occurs when the person who writes the query is not the person who maintains the model. An author declares what “customer of the invoice” means. Reports and screens can ask for it by name. The Python/Rust Bag parity gives this idea a base that you can check. To generate interfaces or reports from that metadata is a possible future development. For a team with few static queries in one Rust service, the early checks of Diesel or the async entities of SeaORM can be more important than the short form `$client`.
 
-La prova confronta leggibilità e capacità disponibili. Per giudicare le prestazioni servirebbero misure di compilazione del piano, esecuzione e caricamento delle righe su carichi rappresentativi. [Prova pratica](syntax-review.md)
+The test compares readability and available features. To evaluate the performance, you need measurements of plan compilation, execution and row load on representative workloads. [Practical test](syntax-review.md)
