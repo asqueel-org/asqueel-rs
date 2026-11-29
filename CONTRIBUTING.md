@@ -1,7 +1,7 @@
-# Regola del port Asqueel
+# Asqueel port rule
 
-Per ogni modifica funzionale all’ORM Rust, parti dal checkout di Asqueel Python. Individua l’entry point, le funzioni chiamate, l’ordine dei passaggi, lo stato condiviso tra le fasi e il punto in cui il driver interviene. Riporta in Rust quelle decisioni, inclusi valori di default, errori e momento in cui si manifestano.
+For each functional change to the Rust ORM, start from the Asqueel Python checkout. Find the entry point, the called functions, the sequence of the steps, the state that the phases share and the point where the driver acts. Port those decisions to Rust, with the default values, the errors and the time when each error occurs.
 
-Usa i test Python per costruire l’oracolo. Per le query confronta il piano SQL nominato, i parametri e le righe ordinate sul database reale. Se un adapter cambia i parametri o i placeholder, verifica anche quel passaggio. PostgreSQL è il target principale. Esegui il confronto anche su SQLite quando il comportamento è supportato da entrambi.
+Use the Python tests to build the oracle. For queries, compare the named SQL plan, the parameters and the sorted rows on the real database. If an adapter changes the parameters or the placeholders, also check that step. PostgreSQL is the main target. Also run the comparison on SQLite when both support the behavior.
 
-Una coincidenza di output dimostra il caso eseguito. Per dichiarare portato un algoritmo, indica anche la corrispondenza tra le funzioni e le strutture dei due sorgenti. Registra i rami mancanti e gli adattamenti necessari per Rust o per il driver. Il riferimento per il lavoro già esaminato è [l’audit di parità](docs/parity-audit.md).
+Equal output proves only the case that ran. To declare an algorithm ported, also give the correspondence between the functions and the structures of the two sources. Record the missing branches and the adaptations that Rust or the driver needs. The reference for the work already examined is the [parity audit](docs/parity-audit.md).
