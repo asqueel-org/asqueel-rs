@@ -1,6 +1,6 @@
 # asqueel-rs
 
-[Prova di lettura su fatture e clienti](docs/syntax-review.md) · [Confronto con Diesel e SeaORM](docs/orm-comparison.md)
+[Syntax review on invoices and customers](docs/syntax-review.md) · [Comparison with Diesel and SeaORM](docs/orm-comparison.md)
 
 Rust implementation of a first Asqueel read query, derived from the Python SQLite products example. The crate exposes a model-aware compiler. The query refers to logical columns such as `$name`. The compiler resolves physical names from a declaration or an explicit mapping. The compiler returns SQL and named parameters separately.
 
