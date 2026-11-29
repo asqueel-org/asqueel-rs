@@ -1,0 +1,103 @@
+use asqueel::asqueel;
+
+#[test]
+fn implicit_and_explicit_collections_share_one_ordered_source() {
+    let source = asqueel!(db [
+        packages [package { name: "app" } [
+            table { name: "one" } [
+                columns [],
+                column { name: "first" },
+                columns [column { name: "second", unique: "false" }],
+            ],
+            tables [table { name: "two" }],
+        ]],
+    ])
+    .unwrap();
+    let tables = source
+        .get_node("db.packages.app.tables")
+        .unwrap()
+        .value
+        .as_bag()
+        .unwrap();
+    assert_eq!(
+        tables
+            .nodes()
+            .iter()
+            .map(|n| n.label.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+    assert_eq!(
+        tables.get_item_static("one.columns.second?unique"),
+        Some(false.into())
+    );
+    assert!(tables.get_node("two").unwrap().value.is_null());
+}
+
+#[test]
+fn rejects_invalid_parent_attribute_and_value() {
+    assert!(asqueel!(db[column { name: "id" }]).is_err());
+    assert!(asqueel!(db { unknown: true }).is_err());
+    assert!(asqueel!(db[packages[package {}]]).is_err());
+    assert!(asqueel!(db[packages[package { name: 42 }]]).is_err());
+    assert!(asqueel!(db {
+        name: "a",
+        name: "b"
+    })
+    .is_err());
+}
+
+#[test]
+fn invoice_references_use_the_completed_source() {
+    use asqueel::declaration::validate_references;
+
+    let source = asqueel!(db [packages [package { name: "app" } [
+        table { name: "invoice" } [
+            column { name: "customer_id" } [relation { related_column: "customer.id" }],
+            indexes [],
+            index { columns: ["customer_id", "number"] },
+            indexes [index { name: "by_number", columns: "number", unique: true }],
+            column { name: "number" },
+        ],
+        table { name: "customer", pkey: "id" } [
+            column { name: "id" } [relation { related_column: "app.customer", foreign_key: false }],
+        ],
+    ]]])
+    .unwrap();
+    validate_references(&source).unwrap();
+    let indexes = source
+        .get_node("db.packages.app.tables.invoice.indexes")
+        .unwrap()
+        .value
+        .as_bag()
+        .unwrap();
+    assert_eq!(
+        indexes.keys().collect::<Vec<_>>(),
+        ["invoice_customer_id_number_key", "by_number"]
+    );
+    assert_eq!(
+        indexes.get_item_static("invoice_customer_id_number_key?columns"),
+        Some("customer_id,number".into())
+    );
+}
+
+#[test]
+fn reference_errors_are_reported_at_their_owning_nodes() {
+    let source = asqueel!(db [packages [package { name: "app" } [
+        table { name: "invoice" } [
+            column { name: "customer_id" } [relation { related_column: "app.absent.id" }],
+            index { columns: "missing" },
+        ],
+    ]]])
+    .unwrap();
+    let errors = asqueel::declaration::validate_references(&source).unwrap_err();
+    assert!(errors.contains("invoice.columns.customer_id.relation_0: relation target table 'app.absent.id' does not exist"));
+    assert!(errors.contains("invoice.indexes.invoice_missing_key: index column 'missing'"));
+    assert!(asqueel!(
+        db[relation {
+            related_column: "app.customer.id"
+        }]
+    )
+    .is_err());
+    assert!(asqueel!(db[index { columns: "id" }]).is_err());
+}

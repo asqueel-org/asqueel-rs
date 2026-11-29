@@ -7,6 +7,19 @@ publish = false
 description = "Rust port of the Asqueel model-driven SQL compiler"
 
 [dependencies]
+uuid = { version = "1", features = ["v4"] }
+genro-toolbox = { path = "../../genro_ng/meta-genro-modules/sub-projects/genro-toolbox/rs" }
+indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
+genro-bag = { path = "../../genro_ng/meta-genro-modules/sub-projects/genro-bag-rs" }
+rusqlite = { version = "0.32.1", features = ["column_decltype"] }
+postgres = { version = "0.19", features = ["with-serde_json-1", "with-uuid-1"] }
+bytes = "1"
+sha2 = "0.11"
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[dev-dependencies]
+rust_decimal = { version = "1", default-features = false, features = ["db-postgres"] }

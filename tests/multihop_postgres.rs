@@ -1,0 +1,175 @@
+//! tests/multihop_parity.py supplies the Python plan and the live PostgreSQL fixture.
+use asqueel::{kw, Error, Table};
+use genro_bag::wire::BagTypes;
+use postgres::{types::Type, Client, NoTls};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+
+#[derive(Deserialize)]
+struct Fixture {
+    sqlite: Option<std::path::PathBuf>,
+    source: String,
+    cases: Vec<Case>,
+    invalid: Vec<ModelError>,
+}
+
+#[derive(Deserialize)]
+struct ModelError {
+    name: String,
+    source: String,
+    kind: String,
+    error: String,
+}
+
+#[derive(Deserialize)]
+struct Case {
+    name: String,
+    table: String,
+    columns: String,
+    predicate: Option<String>,
+    order_by: String,
+    params: Map<String, Value>,
+    input_parameters: Option<Vec<String>>,
+    prepared_params: Option<BTreeMap<String, Value>>,
+    #[serde(flatten)]
+    expected: Expected,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Expected {
+    Plan { sql: String, rows: Vec<Value> },
+    Rejected { kind: String, error: String },
+}
+
+#[test]
+#[ignore = "run tests/multihop_parity.py against a disposable PostgreSQL database"]
+fn compare_python_plans_and_native_rows() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture: Fixture = serde_json::from_reader(std::fs::File::open(std::env::var(
+        "ASQUEEL_RELATION_CASES",
+    )?)?)?;
+    let mut types = BagTypes::default();
+    types.register_subtype("X", "SqlSourceBag")?;
+    for invalid in fixture.invalid {
+        let model = types.from_tytx(&invalid.source, true)?;
+        let Err(err) = Table::from_source(&model, "app.customer") else {
+            panic!("accepted invalid model: {}", invalid.name);
+        };
+        let kind = match err {
+            Error::InvalidModel(_) => "SqlModelValidationError",
+            Error::Relation(_) => "ValueError",
+            _ => panic!("unexpected model error: {err:?}"),
+        };
+        assert_eq!(kind, invalid.kind, "model error kind for {}", invalid.name);
+        assert_eq!(
+            err.to_string(),
+            invalid.error,
+            "model error for {}",
+            invalid.name
+        );
+    }
+    let source = types.from_tytx(&fixture.source, true)?;
+    let sqlite = fixture.sqlite.map(rusqlite::Connection::open).transpose()?;
+    let mut pg = if sqlite.is_none() {
+        Some(Client::connect(&std::env::var("ASQUEEL_TEST_DSN")?, NoTls)?)
+    } else {
+        None
+    };
+    for case in fixture.cases {
+        let options = || {
+            let mut options =
+                kw! { columns: case.columns.clone(), order_by: case.order_by.clone() };
+            if let Some(predicate) = &case.predicate {
+                options.push(("where", predicate.clone().into()));
+            }
+            if !case.params.is_empty() {
+                options.push(("sqlparams", json!(case.params).into()));
+            }
+            options
+        };
+        let table = Table::from_source(&source, &case.table)?;
+        let result = table.plan_query(options());
+        let (sql, expected_rows) = match case.expected {
+            Expected::Plan { sql, rows } => (sql, rows),
+            Expected::Rejected { kind, error } => {
+                let actual = result.expect_err(&case.name);
+                let actual_kind = match actual {
+                    Error::ManyRelation(_) | Error::UnsupportedFeature(_) => {
+                        "UnsupportedFeatureError"
+                    }
+                    Error::Relation(_) | Error::UnknownColumn(_) => "ValueError",
+                    _ => panic!("unexpected error for {}: {actual:?}", case.name),
+                };
+                assert_eq!(actual_kind, kind, "error kind for {}", case.name);
+                assert_eq!(actual.to_string(), error, "error message for {}", case.name);
+                continue;
+            }
+        };
+        let plan = result.map_err(|err| format!("plan for {}: {err}", case.name))?;
+        assert_eq!(plan.sql, sql, "SQL for {}", case.name);
+        if let Some(ref inputs) = case.input_parameters {
+            assert_eq!(
+                &plan.input_parameters, inputs,
+                "consumed inputs for {}",
+                case.name
+            );
+        }
+        let params: BTreeMap<_, _> = case.params.clone().into_iter().collect();
+        assert_eq!(
+            plan.params.into_iter().collect::<BTreeMap<_, _>>(),
+            params,
+            "plan bindings for {}",
+            case.name
+        );
+        let plan = table.query(options())?;
+        assert_eq!(plan.sql, sql, "named SQL for {}", case.name);
+        assert_eq!(
+            plan.params,
+            case.prepared_params.unwrap_or(params),
+            "prepared bindings for {}",
+            case.name
+        );
+        let mut rows = Vec::new();
+        if let Some(connection) = &sqlite {
+            use rusqlite::types::Value as SqlValue;
+            for row in plan.fetch(connection)? {
+                let mut fields = Map::new();
+                for (name, v) in row {
+                    fields.insert(
+                        name,
+                        match v {
+                            SqlValue::Null => Value::Null,
+                            SqlValue::Integer(n) => json!(n),
+                            SqlValue::Real(n) => json!(n),
+                            SqlValue::Text(s) => json!(s),
+                            SqlValue::Blob(_) => return Err("unexpected blob".into()),
+                        },
+                    );
+                }
+                rows.push(Value::Object(fields));
+            }
+        }
+        if let Some(client) = pg.as_mut() {
+            for row in plan.fetch(client)? {
+                let mut fields = Map::new();
+                for (i, column) in row.columns().iter().enumerate() {
+                    let value = match *column.type_() {
+                        Type::JSONB => row.try_get::<_, Value>(i)?,
+                        Type::NUMERIC => json!(row
+                            .try_get::<_, Option<rust_decimal::Decimal>>(i)?
+                            .map(|n| n.to_string())),
+                        Type::INT8 => json!(row.try_get::<_, Option<i64>>(i)?),
+                        Type::INT4 => json!(row.try_get::<_, Option<i32>>(i)?),
+                        Type::TEXT | Type::VARCHAR => json!(row.try_get::<_, Option<String>>(i)?),
+                        ref ty => return Err(format!("unexpected fixture type {ty}").into()),
+                    };
+                    fields.insert(column.name().to_string(), value);
+                }
+                rows.push(Value::Object(fields));
+            }
+        }
+        assert_eq!(rows, expected_rows, "ordered rows for {}", case.name);
+    }
+    Ok(())
+}
