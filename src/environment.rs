@@ -18,6 +18,11 @@ impl QueryEnvironment {
             .unwrap_or_else(|e| e.into_inner())
             .extend(values.into_iter().map(|(k, v)| (k.into(), v)));
     }
+    /// True when both handles share the same environment.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(crate) fn snapshot(&self) -> Env {
         self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
     }

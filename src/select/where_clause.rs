@@ -1,5 +1,5 @@
 //! Port of _legacy_sql.embed_field_parameters and the WHERE part of FieldReferences.
-use super::SelectContext;
+use super::{Kind, SelectContext};
 use crate::{Error, Table};
 use indexmap::{IndexMap, IndexSet};
 use regex::{Captures, Regex};
@@ -20,20 +20,30 @@ fn embed_field_parameters(
     params: &IndexMap<String, Value>,
     table: &Table,
 ) -> (String, IndexSet<String>) {
-    let mut sql = sql.to_owned();
-    let mut consumed = IndexSet::new();
-    for (name, value) in params {
-        let Some(value) = value.as_str() else {
-            continue;
-        };
-        let recognized = if let Some(path) = value.strip_prefix('@') {
+    embed_recognized(sql, params, |value| {
+        if let Some(path) = value.strip_prefix('@') {
             let first = path.split('.').next().unwrap_or("");
             table.relations.contains(&table.model.fullname, first)
         } else if let Some(field) = value.strip_prefix('$') {
             table.model.columns.contains_key(field) || table.model.formulas.contains_key(field)
         } else {
             false
+        }
+    })
+}
+
+fn embed_recognized(
+    sql: &str,
+    params: &IndexMap<String, Value>,
+    recognize: impl Fn(&str) -> bool,
+) -> (String, IndexSet<String>) {
+    let mut sql = sql.to_owned();
+    let mut consumed = IndexSet::new();
+    for (name, value) in params {
+        let Some(value) = value.as_str() else {
+            continue;
         };
+        let recognized = recognize(value);
         if recognized {
             let pat =
                 Regex::new(&format!(r":{}([^\p{{L}}\p{{N}}_]|$)", regex::escape(name))).unwrap();
@@ -59,12 +69,28 @@ impl WhereClause {
         params: &IndexMap<String, Value>,
         context: &mut SelectContext<'_>,
     ) -> Result<Self, Error> {
-        context.check_many_clause(sql)?;
-        let (text, consumed) = embed_field_parameters(sql, params, context.table);
+        let table = context.table;
+        let (text, consumed) = if let Kind::Derived(derived) = context.kind {
+            // Python _DerivedContext.embed_where_parameters: exposed columns and
+            // the heads that have a projected relation.
+            embed_recognized(sql, params, |value| {
+                if let Some(path) = value.strip_prefix('@') {
+                    let head = path.split('.').next().unwrap_or("");
+                    derived.relation(table, head).is_ok()
+                } else {
+                    value.strip_prefix('$').is_some_and(|f| derived.exposes(f))
+                }
+            })
+        } else {
+            context.check_many_clause(sql)?;
+            embed_field_parameters(sql, params, table)
+        };
         for name in consumed {
             context.unused_inputs.remove(&name);
         }
-        context.check_many_clause(&text)?;
+        if !matches!(context.kind, Kind::Derived(_)) {
+            context.check_many_clause(&text)?;
+        }
         Ok(Self::field_references(&text))
     }
 

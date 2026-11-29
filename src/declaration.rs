@@ -96,7 +96,10 @@ fn allowed_field(tag: &str, key: &str) -> bool {
         ),
         "colgroup" => matches!(key, "name" | "name_long" | "name_short" | "comment"),
         "aliasColumn" => matches!(key, "name" | "relation_path" | "dtype" | "group" | "static"),
-        "formulaColumn" => matches!(key, "name" | "sql_formula" | "dtype" | "group" | "static"),
+        "formulaColumn" => matches!(
+            key,
+            "name" | "sql_formula" | "select" | "dtype" | "group" | "static"
+        ),
         "relation" => matches!(
             key,
             "related_column" | "foreign_key" | "one_one" | "relation_name" | "name"
@@ -116,6 +119,7 @@ fn accepts(annotation: &Json, value: &Json) -> bool {
         Some("type") => match annotation["name"].as_str() {
             Some("object" | "str") => value.is_string(),
             Some("bool") => value.is_boolean(),
+            Some("dict") => value.is_object(),
             _ => false,
         },
         Some("literal") => annotation["values"].as_array().unwrap().contains(value),
@@ -248,14 +252,23 @@ fn insert<'a>(
     let spec = &GRAMMAR["elements"][tag];
     let expected = spec["parent_tags"].as_str().unwrap_or("");
     let mut attrs = attributes(tag, spec, fields)?;
-    if tag == "formulaColumn"
-        && attrs.get("sql_formula") != Some(&Json::Bool(true))
-        && attrs
-            .get("sql_formula")
-            .and_then(Json::as_str)
-            .is_none_or(|formula| formula.trim().is_empty())
-    {
-        return Err("formulaColumn requires sql_formula to be true or a nonempty string".into());
+    if tag == "formulaColumn" {
+        let select = attrs.contains_key("select");
+        let formula = attrs.get("sql_formula");
+        if select && formula.is_some() {
+            return Err("formulaColumn: sql_formula cannot be combined with select".into());
+        }
+        if !select
+            && formula != Some(&Json::Bool(true))
+            && formula
+                .and_then(Json::as_str)
+                .is_none_or(|formula| formula.trim().is_empty())
+        {
+            return Err(
+                "formulaColumn requires sql_formula to be true or a nonempty string, or select"
+                    .into(),
+            );
+        }
     }
     if tag == "relation" {
         attrs.entry("foreign_key").or_insert(json!(true));

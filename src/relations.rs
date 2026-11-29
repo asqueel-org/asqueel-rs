@@ -113,6 +113,20 @@ impl Relations {
             .is_some_and(|edges| edges.contains_key(name))
     }
 
+    /// Python forward_edge: the forward relation whose many side is `table.column`.
+    pub fn forward_edge(&self, table: &str, column: &str) -> Option<Traversal<'_>> {
+        self.0.get(table)?.values().find_map(|edge| match edge {
+            Ok(Edge::Forward(joiner)) if joiner.many.column == column => Some(Traversal {
+                step: &joiner.step,
+                many: false,
+                custom_condition: joiner.custom_condition,
+                origin: &joiner.many,
+                target: &joiner.one,
+            }),
+            _ => None,
+        })
+    }
+
     pub fn lookup(&self, table: &str, name: &str) -> Result<Traversal<'_>, Error> {
         let edge = self
             .0

@@ -4,6 +4,7 @@ use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::HashSet;
 
+#[derive(Clone)]
 pub enum QueryArg {
     Bindings(Kwargs<Value>),
     Json(Value),
@@ -90,6 +91,9 @@ pub(crate) struct SelectOptions {
     pub numbered: bool,
     pub policies: crate::policies::PolicyOptions,
     pub search: Option<LiteralSearch>,
+    pub group_by: Option<String>,
+    /// True in a scope of a composition: Python sets `projection_paths`.
+    pub composition: bool,
 }
 
 impl Table {
@@ -111,7 +115,37 @@ impl Table {
         options: Kwargs<QueryArg>,
         numbered: bool,
     ) -> Result<crate::SelectPlan, Error> {
+        self.compile_scope(options, numbered, None, false)
+    }
+
+    /// Compile one scope: a model query, or a query on the rows of `derived`.
+    pub(crate) fn compile_scope(
+        &self,
+        options: Kwargs<QueryArg>,
+        numbered: bool,
+        derived: Option<&crate::composition::Derived>,
+        composition: bool,
+    ) -> Result<crate::SelectPlan, Error> {
+        if derived.is_some()
+            && options.iter().any(|(key, _)| {
+                matches!(
+                    *key,
+                    "addPkeyColumn"
+                        | "exclude_draft"
+                        | "excludeDraft"
+                        | "exclude_logical_deleted"
+                        | "excludeLogicalDeleted"
+                        | "ignore_partition"
+                        | "ignorePartition"
+                )
+            })
+        {
+            return Err(Error::UnsupportedFeature(
+                "Set row policies and pkey options on the base-table query".into(),
+            ));
+        }
         let mut columns = None;
+        let mut group_by = None;
         let mut policies = crate::policies::PolicyOptions::default();
         let mut predicate = None;
         let mut order = None;
@@ -153,6 +187,8 @@ impl Table {
                 ("columns", QueryArg::Json(Value::String(text))) => columns = Some(text),
                 ("where", QueryArg::Json(Value::String(text))) => predicate = Some(text),
                 ("order_by", QueryArg::Json(Value::String(text))) => order = Some(text),
+                ("group_by", QueryArg::Json(Value::String(text))) => group_by = Some(text),
+                ("group_by", QueryArg::Json(Value::Null)) => (),
                 ("limit", QueryArg::Json(Value::Null)) => (),
                 ("limit", QueryArg::Json(value)) => {
                     let n = value.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
@@ -190,7 +226,10 @@ impl Table {
                 numbered,
                 policies,
                 search,
+                group_by,
+                composition,
             },
+            derived,
         )?;
         if let Some(n) = limit {
             query.sql.push_str(&format!("\nLIMIT {n}"));

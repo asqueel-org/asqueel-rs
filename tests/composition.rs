@@ -1,0 +1,331 @@
+//! Composed reads: the cases of Python tests/test_composed_reads_backends.py.
+//!
+//! On SQLite each case compares Asqueel with hand-written SQL. The reference SQL
+//! uses the portable form SELECT * FROM (...) UNION SELECT * FROM (...).
+//! Rows without ORDER BY are compared as multisets. The PostgreSQL cases check
+//! the SQL forms of the PostgreSQL compiler without a connection.
+//! tests/composed_reads_parity.py compares both backends with Python.
+use asqueel::prelude::*;
+use asqueel::{CompiledQuery, SqlQuery};
+use rusqlite::{types::Value as SqlValue, Connection};
+
+#[path = "support/composed.rs"]
+mod composed;
+
+const LINE_CUSTOMER: &str =
+    "SELECT i.who AS c FROM line l LEFT JOIN invoice i ON i.id = l.invoice_id";
+
+struct Fixture {
+    connection: Connection,
+    invoice: Table,
+    line: Table,
+    customer: Table,
+}
+
+fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
+    let source = composed::model("sqlite", None)?;
+    let connection = Connection::open_in_memory()?;
+    connection.execute_batch(
+        "CREATE TABLE region(id integer, name text);
+         CREATE TABLE customer(id integer, region_id integer, name text);
+         CREATE TABLE supplier(id integer, name text);
+         CREATE TABLE invoice(id integer, who integer, vendor integer, total integer);
+         CREATE TABLE line(id integer, invoice_id integer, qty integer);
+         INSERT INTO region VALUES (1,'West'),(2,'East');
+         INSERT INTO customer VALUES (1,1,'Ada'),(2,2,'Bea'),(3,1,'Cal'),(4,NULL,'Dan');
+         INSERT INTO supplier VALUES (1,'Vendor'),(2,'Firm');
+         INSERT INTO invoice VALUES (10,1,1,100),(11,1,2,50),(12,2,1,70),(13,NULL,2,30),(14,3,NULL,20);
+         INSERT INTO line VALUES (100,10,5),(101,10,1),(102,12,7),(103,13,2),(104,NULL,9),(105,14,4);",
+    )?;
+    let environment = QueryEnvironment::default();
+    Ok(Fixture {
+        invoice: environment.table(&source, "app.invoice")?,
+        line: environment.table(&source, "app.line")?,
+        customer: environment.table(&source, "app.customer")?,
+        connection,
+    })
+}
+
+type Rows = Vec<Vec<SqlValue>>;
+
+fn fetched(connection: &Connection, query: &CompiledQuery) -> Rows {
+    query
+        .fetch(connection)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.into_values().collect())
+        .collect()
+}
+
+fn expected(connection: &Connection, sql: &str) -> Rows {
+    let mut statement = connection.prepare(sql).unwrap();
+    let width = statement.column_count();
+    statement
+        .query_map([], |row| (0..width).map(|i| row.get(i)).collect())
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn sorted(mut rows: Rows) -> Vec<String> {
+    let mut text: Vec<_> = rows.drain(..).map(|row| format!("{row:?}")).collect();
+    text.sort();
+    text
+}
+
+fn count(connection: &Connection, query: &SqlQuery<'_>) -> usize {
+    let rows = fetched(connection, &query.count().unwrap());
+    match rows[0][0] {
+        SqlValue::Integer(n) => n as usize,
+        ref other => panic!("count {other:?}"),
+    }
+}
+
+impl Fixture {
+    fn billed(&self) -> SqlQuery<'_> {
+        self.invoice.sql_query(kw! { columns: "$who AS c" })
+    }
+
+    fn buyers(&self) -> SqlQuery<'_> {
+        self.line.sql_query(kw! { columns: "@invoice_id.who AS b" })
+    }
+}
+
+#[test]
+fn set_operators_keep_multiplicity_and_nulls() -> Result<(), Box<dyn std::error::Error>> {
+    let f = fixture()?;
+    for operator in ["UNION", "UNION ALL", "INTERSECT", "EXCEPT"] {
+        let query = match operator {
+            "UNION" => f.billed() + f.buyers(),
+            "UNION ALL" => f.billed() | f.buyers(),
+            "INTERSECT" => f.billed() & f.buyers(),
+            _ => f.billed() - f.buyers(),
+        };
+        let reference = expected(
+            &f.connection,
+            &format!(
+                "SELECT * FROM (SELECT who AS c FROM invoice) AS a {operator} \
+                 SELECT * FROM ({LINE_CUSTOMER}) AS b"
+            ),
+        );
+        let rows = fetched(&f.connection, &query.compiled()?);
+        assert_eq!(sorted(rows), sorted(reference.clone()), "{operator}");
+        assert_eq!(count(&f.connection, &query), reference.len(), "{operator}");
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_set_operations_follow_the_operator_grouping() -> Result<(), Box<dyn std::error::Error>> {
+    let f = fixture()?;
+    let small = f.invoice.sql_query(kw! {
+        columns: "$who AS c", r#where: "$total<:t", sqlparams: kw! { t: 60 },
+    });
+    let query = ((f.billed() | f.buyers()) + small) & f.billed();
+    let reference = expected(
+        &f.connection,
+        &format!(
+            "SELECT * FROM (\
+               SELECT * FROM (SELECT * FROM (SELECT who AS c FROM invoice) AS a \
+                UNION ALL SELECT * FROM ({LINE_CUSTOMER}) AS b) AS ab \
+               UNION SELECT * FROM (SELECT who AS c FROM invoice WHERE total < 60) AS s) AS abs \
+             INTERSECT SELECT * FROM (SELECT who AS c FROM invoice) AS a2"
+        ),
+    );
+    assert_eq!(
+        sorted(fetched(&f.connection, &query.compiled()?)),
+        sorted(reference)
+    );
+    Ok(())
+}
+
+#[test]
+fn query_on_a_grouped_query_filters_orders_and_limits() -> Result<(), Box<dyn std::error::Error>> {
+    let f = fixture()?;
+    let totals = f
+        .invoice
+        .sql_query(kw! { columns: "$who, SUM($total) AS total", group_by: "$who" });
+    let page = totals.query(kw! {
+        columns: "@who.name AS name, $total", r#where: "$total >= :minimum",
+        sqlparams: kw! { minimum: 50 }, order_by: "$total DESC, $who", limit: 2,
+    });
+    let reference = expected(
+        &f.connection,
+        "SELECT c.name, g.total FROM (SELECT who, SUM(total) AS total FROM invoice GROUP BY who) AS g \
+         LEFT JOIN customer c ON c.id = g.who WHERE g.total >= 50 ORDER BY g.total DESC, g.who LIMIT 2",
+    );
+    assert_eq!(fetched(&f.connection, &page.compiled()?), reference);
+    Ok(())
+}
+
+#[test]
+fn relation_after_a_set_operation_and_one_more_step() -> Result<(), Box<dyn std::error::Error>> {
+    let f = fixture()?;
+    let query = (f.billed() + f.buyers()).query(kw! {
+        columns: "$c, @c.name AS name, @c.@region_id.name AS region", order_by: "$c",
+    });
+    let reference = expected(
+        &f.connection,
+        &format!(
+            "SELECT u.c, c.name, r.name FROM (SELECT * FROM (SELECT who AS c FROM invoice) AS a \
+             UNION SELECT * FROM ({LINE_CUSTOMER}) AS b) AS u \
+             LEFT JOIN customer c ON c.id = u.c LEFT JOIN region r ON r.id = c.region_id \
+             ORDER BY u.c"
+        ),
+    );
+    assert_eq!(fetched(&f.connection, &query.compiled()?), reference);
+    Ok(())
+}
+
+#[test]
+fn ambiguous_position_stays_readable_and_refuses_navigation(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let f = fixture()?;
+    let vendors = || f.invoice.sql_query(kw! { columns: "$vendor AS v" });
+    let mixed = f.billed() | vendors();
+    let reference = expected(
+        &f.connection,
+        "SELECT * FROM (SELECT who AS c FROM invoice) AS a UNION ALL \
+         SELECT * FROM (SELECT vendor AS v FROM invoice) AS b",
+    );
+    let rows = fetched(
+        &f.connection,
+        &mixed.query(kw! { columns: "$c" }).compiled()?,
+    );
+    assert_eq!(sorted(rows), sorted(reference));
+    let refused = |query: SqlQuery<'_>| {
+        let error = query
+            .query(kw! { columns: "@c.name AS name" })
+            .compiled()
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("No unambiguous projected relation"),
+            "{error}"
+        );
+    };
+    refused(mixed);
+    refused(f.billed() + f.buyers() + vendors());
+    Ok(())
+}
+
+#[test]
+fn each_branch_keeps_its_order_limit_and_parameters() -> Result<(), Box<dyn std::error::Error>> {
+    let f = fixture()?;
+    let top = f.invoice.sql_query(kw! {
+        columns: "$who AS c", r#where: "$total>:t", sqlparams: kw! { t: 40 },
+        order_by: "$total DESC", limit: 2,
+    });
+    let heavy = f.line.sql_query(kw! {
+        columns: "@invoice_id.who AS b", r#where: "$qty>:t", sqlparams: kw! { t: 3 },
+        order_by: "$qty DESC", limit: 1,
+    });
+    let query = (top | heavy).query(kw! { columns: "$c", r#where: "$c IS NOT NULL" });
+    let reference = expected(
+        &f.connection,
+        "SELECT * FROM (SELECT * FROM (SELECT who AS c FROM invoice WHERE total > 40 \
+         ORDER BY total DESC LIMIT 2) AS a UNION ALL SELECT * FROM (SELECT i.who AS b FROM line l \
+         LEFT JOIN invoice i ON i.id = l.invoice_id WHERE l.qty > 3 ORDER BY l.qty DESC LIMIT 1) AS b) AS u \
+         WHERE c IS NOT NULL",
+    );
+    assert_eq!(
+        sorted(fetched(&f.connection, &query.compiled()?)),
+        sorted(reference.clone())
+    );
+    assert_eq!(count(&f.connection, &query), reference.len());
+    Ok(())
+}
+
+#[test]
+fn output_names_follow_the_backend() -> Result<(), Box<dyn std::error::Error>> {
+    let f = fixture()?;
+    let named = f.invoice.sql_query(kw! {
+        columns: "$who AS Contact", r#where: "$id=:i", sqlparams: kw! { i: 10 },
+    });
+    let rows = fetched(
+        &f.connection,
+        &named.query(kw! { columns: "$Contact" }).compiled()?,
+    );
+    assert_eq!(rows, vec![vec![SqlValue::Integer(1)]]);
+    let quoted = f
+        .invoice
+        .sql_query(kw! { columns: "$who AS \"Contact\"", r#where: "$id=10" });
+    let rows = fetched(
+        &f.connection,
+        &quoted.query(kw! { columns: "$Contact" }).compiled()?,
+    );
+    assert_eq!(rows, vec![vec![SqlValue::Integer(1)]]);
+    Ok(())
+}
+
+#[test]
+fn shared_aggregates_match_scalar_subqueries() -> Result<(), Box<dyn std::error::Error>> {
+    let f = fixture()?;
+    let query = f.customer.sql_query(kw! {
+        columns: "$id, $n_invoices AS n, $invoiced AS total", r#where: "$n_invoices >= :k",
+        sqlparams: kw! { k: 1 }, order_by: "$invoiced DESC, $id",
+    });
+    let reference = expected(
+        &f.connection,
+        "SELECT c.id, (SELECT count(*) FROM invoice i WHERE i.who = c.id), \
+         (SELECT sum(total) FROM invoice i WHERE i.who = c.id) FROM customer c \
+         WHERE (SELECT count(*) FROM invoice i WHERE i.who = c.id) >= 1 \
+         ORDER BY (SELECT sum(total) FROM invoice i WHERE i.who = c.id) DESC, c.id",
+    );
+    let compiled = query.compiled()?;
+    assert_eq!(fetched(&f.connection, &compiled), reference);
+    assert!(!compiled.sql.contains("LEFT JOIN LATERAL"));
+    Ok(())
+}
+
+#[test]
+fn postgres_compiler_forms() -> Result<(), Box<dyn std::error::Error>> {
+    let source = composed::model("postgres", Some("app"))?;
+    let environment = QueryEnvironment::default();
+    let invoice = environment.table(&source, "app.invoice")?;
+    let customer = environment.table(&source, "app.customer")?;
+    let billed = invoice.sql_query(kw! { columns: "$who AS c" });
+    let union = (billed.clone() + billed.clone()).plan()?.sql;
+    assert!(
+        union.starts_with("(SELECT") && union.contains(") UNION (SELECT"),
+        "{union}"
+    );
+    // PostgreSQL folds the unquoted name Contact to contact.
+    let named = invoice.sql_query(kw! { columns: "$who AS Contact" });
+    assert!(named.query(kw! { columns: "$contact" }).plan().is_ok());
+    let error = named.query(kw! { columns: "$Contact" }).plan().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Column Contact is not exposed by the inner query"
+    );
+    let long = format!("$who AS \"{}\"", "x".repeat(64));
+    let error = invoice
+        .sql_query(kw! { columns: long.as_str() })
+        .query(kw! { columns: "$id" })
+        .plan()
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Composed query requires column names of at most 63 bytes"
+    );
+    let shared = customer
+        .sql_query(kw! { columns: "$id, $n_invoices AS n, $invoiced AS total", order_by: "$id" })
+        .plan()?
+        .sql;
+    assert!(shared.contains(
+        "LEFT JOIN LATERAL (SELECT count(*) AS \"m0\", sum(\"t0_t0\".\"total\") AS \"m1\" \
+         FROM \"app\".\"invoice\" AS \"t0_t0\" WHERE (\"t0_t0\".\"who\"=\"t0\".\"id\")) \
+         AS \"_asq_measure2\" ON true"
+    ));
+    // An aggregate used once keeps its scalar subquery.
+    let single = customer
+        .sql_query(kw! { columns: "$id, $n_invoices AS n", order_by: "$id" })
+        .plan()?
+        .sql;
+    assert!(
+        !single.contains("LATERAL") && single.contains("( SELECT count(*)"),
+        "{single}"
+    );
+    Ok(())
+}

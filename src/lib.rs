@@ -33,6 +33,8 @@ pub enum Error {
     UnsupportedFeature(String),
     #[error("invalid physical identifier")]
     Identifier,
+    #[error("{0}")]
+    Composition(String),
 }
 
 /// Named SQL, supplied values, and the caller inputs consumed during model expansion.
@@ -42,6 +44,12 @@ pub struct SelectPlan {
     pub params: indexmap::IndexMap<String, Value>,
     pub input_parameters: Vec<String>,
     pub environment_keys: std::collections::BTreeSet<String>,
+    /// Result metadata of each projected column, as in Python plan.result_columns.
+    #[serde(skip)]
+    pub(crate) columns: Vec<select::ResultColumn>,
+    /// The number of projected terms before duplicate aliases merge.
+    #[serde(skip)]
+    pub(crate) projected_terms: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -63,7 +71,7 @@ pub struct Table {
     relations: relations::Relations,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Dialect {
     Postgres,
     Sqlite,
@@ -79,6 +87,9 @@ enum Formula {
         attrs: Map<String, Value>,
         callback: Option<FormulaMethod>,
     },
+    /// A formulaColumn declared with a `select` mapping: a correlated scalar subquery.
+    Select(select::SubqueryDefinition),
+    Invalid(String),
 }
 
 mod environment;
@@ -94,6 +105,7 @@ struct TableModel {
     name: String,
     columns: BTreeMap<String, String>,
     formulas: BTreeMap<String, Formula>,
+    virtual_dtypes: BTreeMap<String, String>,
 }
 
 fn ident(text: &str) -> Result<String, Error> {
@@ -140,6 +152,7 @@ impl TableModel {
             star_columns: Vec::new(),
             columns: mapping,
             formulas: BTreeMap::new(),
+            virtual_dtypes: BTreeMap::new(),
         })
     }
     fn from_nodes(pkg: &BagNode, table: &BagNode, default_schema: &str) -> Result<Self, Error> {
@@ -171,6 +184,11 @@ impl TableModel {
                 .map(|col| col.label.clone()),
         );
         for node in declaration::members(table, "virtual_columns") {
+            if let Some(dtype) = declaration::attr(node, "dtype") {
+                model
+                    .virtual_dtypes
+                    .insert(node.label.clone(), dtype.to_owned());
+            }
             if node.attrs.get("static") == Some(&true.into()) {
                 model.star_columns.push(node.label.clone());
             }
@@ -180,6 +198,13 @@ impl TableModel {
                 model
                     .formulas
                     .insert(node.label.clone(), Formula::Alias(path.into()));
+            } else if node.node_tag.as_deref() == Some("formulaColumn")
+                && node.attrs.contains_key("select")
+            {
+                let label = format!("{}.{}", model.fullname, node.label);
+                let formula = select::SubqueryDefinition::from_attrs(node, &label)
+                    .map_or_else(Formula::Invalid, Formula::Select);
+                model.formulas.insert(node.label.clone(), formula);
             } else if node.node_tag.as_deref() == Some("formulaColumn") {
                 let formula = if node.attrs.get("sql_formula") == Some(&true.into()) {
                     let mut attrs = Map::new();
@@ -240,6 +265,14 @@ impl Table {
             related: BTreeMap::new(),
             relations: relations::Relations::default(),
         })
+    }
+
+    /// The read compiler of the table's backend, as Python adapter.read_compiler.
+    pub fn compiler(&self) -> &'static dyn QueryCompiler {
+        match self.dialect {
+            Dialect::Postgres => &compiler::POSTGRES,
+            Dialect::Sqlite => &compiler::BASE,
+        }
     }
 
     fn relation_target(&self, name: &str) -> Result<&TableModel, Error> {
@@ -313,6 +346,10 @@ impl Table {
 }
 
 pub mod cached_fetch;
+mod compiler;
+mod composition;
+pub use compiler::{BaseQueryCompiler, PostgresQueryCompiler, QueryCompiler};
+pub use composition::SqlQuery;
 pub mod declaration;
 mod fetch;
 pub mod hooks;

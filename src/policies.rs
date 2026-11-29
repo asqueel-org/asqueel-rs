@@ -1,5 +1,5 @@
 //! Model metadata and the root SELECT policy phase of Python _TreeContext.
-use crate::{declaration::attr, Error, Table};
+use crate::{declaration::attr, Error, Table, TableModel};
 use genro_bag::BagNode;
 use serde_json::{Map, Value};
 
@@ -63,9 +63,15 @@ fn policy_name(raw: &str, label: &str) -> Result<String, Error> {
 }
 
 impl Table {
-    fn policy_field(&self, raw: &str, label: &str, boolean: bool) -> Result<String, Error> {
+    fn policy_field(
+        &self,
+        model: &TableModel,
+        raw: &str,
+        label: &str,
+        boolean: bool,
+    ) -> Result<String, Error> {
         let field = policy_name(raw, label)?;
-        let mut table = &self.model;
+        let mut table = model;
         let mut parts = field.split('.').peekable();
         while let Some(part) = parts.next() {
             if parts.peek().is_some() {
@@ -77,14 +83,14 @@ impl Table {
                 if table.formulas.contains_key(part) {
                     return Err(Error::InvalidModel(format!(
                         "{}: policy field '{field}' must be a physical column",
-                        self.model.fullname
+                        model.fullname
                     )));
                 }
                 table.column(part)?;
                 if boolean && table.dtypes.get(part).map(String::as_str) != Some("B") {
                     return Err(Error::InvalidModel(format!(
                         "{}: draft field must have boolean type",
-                        self.model.fullname
+                        model.fullname
                     )));
                 }
             }
@@ -98,13 +104,14 @@ impl Table {
 
     pub(crate) fn select_policies(
         &self,
+        model: &TableModel,
         columns: &str,
         predicate: Option<&str>,
         opts: &PolicyOptions,
         snapshot: &Env,
         keys: &mut std::collections::BTreeSet<String>,
     ) -> Result<(String, String), Error> {
-        let p = &self.model.policies;
+        let p = &model.policies;
         let mut columns = columns.to_string();
         let mut conditions = Vec::new();
         if let Some(sql) = predicate.filter(|s| !s.is_empty()) {
@@ -123,7 +130,7 @@ impl Table {
             }
         }
         if let Some(raw) = p.deleted.as_ref().filter(|s| !s.is_empty()) {
-            let field = self.policy_field(raw, "logicalDeletionField", false)?;
+            let field = self.policy_field(model, raw, "logicalDeletionField", false)?;
             if opts.mark_deleted {
                 columns.push_str(&format!(",{field} AS \"_isdeleted\""));
             } else if !opts.include_deleted {
@@ -134,7 +141,7 @@ impl Table {
             if let Some(raw) = p.draft.as_ref().filter(|s| !s.is_empty()) {
                 conditions.push(format!(
                     "{} IS NOT TRUE",
-                    self.policy_field(raw, "draftField", true)?
+                    self.policy_field(model, raw, "draftField", true)?
                 ));
             }
         }

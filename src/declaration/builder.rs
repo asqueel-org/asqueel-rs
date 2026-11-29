@@ -212,7 +212,11 @@ impl ColumnDeclarations<'_> {
         formula: impl Into<Json>,
         mut options: Attributes,
     ) -> Result<(), String> {
-        options.push(("sql_formula", formula.into()));
+        // Null leaves sql_formula out, for a column declared with a select mapping.
+        let formula = formula.into();
+        if !formula.is_null() {
+            options.push(("sql_formula", formula));
+        }
         self.declare("formulaColumn", name, options).map(|_| ())
     }
 

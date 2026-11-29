@@ -120,6 +120,8 @@ fn prepare_write<D: WriteDriver>(sql: String, params: Record) -> CompiledQuery {
         params: params.into_iter().collect(),
         input_parameters: Vec::new(),
         environment_keys: Default::default(),
+        columns: Vec::new(),
+        projected_terms: 0,
     };
     plan.prepare_arguments(D::DIALECT, None)
 }
