@@ -317,7 +317,7 @@ Here `audit_insert` is a compiled statement and `notify_customer` is an
 application callback. A failed pre-commit callback requires a rollback. A
 failed post-commit callback leaves the preceding commit visible. If it opened
 a new transaction, roll back that new work. For named blocks, deduplication
-and registrations inside write triggers, see the [callback parity audit](docs/parity-audit.md#callback-prima-e-dopo-il-commit).
+and registrations inside write triggers, see the [callback parity audit](docs/parity-audit.md#callbacks-before-and-after-the-commit).
 
 For updates, `update_sqlite` runs the name column's `onUpdating` callback,
 then the table's `trigger_onUpdating`, and executes the parameterized SQL.
