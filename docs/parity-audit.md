@@ -14,7 +14,7 @@ The base compiler holds the algorithm. A backend compiler overrides only `output
 | --- | --- |
 | `QueryCompiler.compose_select`, `output_name`, `set_operand`, `max_name_length` | Trait `QueryCompiler` with the same default methods. `BaseQueryCompiler` is the Python base class. `Table::compiler()` selects the compiler from the dialect, as `adapter.read_compiler`. |
 | `PostgresQueryCompiler`, `_PostgresContext.share_aggregates` | `PostgresQueryCompiler`: lowercase output names, `(sql)` operands, 63 bytes, `share_aggregates = true`. |
-| `SqlQuery.query`, `_combine`, `__add__`, `__or__`, `__and__`, `__sub__` | `Table::sql_query`, `SqlQuery::query` and the operators `+`, `\|`, `&`, `-` for UNION, UNION ALL, INTERSECT and EXCEPT. |
+| `SqlQuery.query`, `_combine`, `union`, `unionAll`, `intersect`, `except_`, `__add__`, `__or__`, `__and__`, `__sub__` | `Table::sql_query`, `SqlQuery::query`, `combine`, `union`, `union_all`, `intersect`, `except`. The operators `+`, `\|`, `&`, `-` call the named methods. |
 | `compile_composition`, `_Scopes.render` | `compile_composition`, `Scopes::render`. Each scope gets the prefix `readN_` for its parameters. Dynamic environment parameters keep their names. The FROM placeholder of a derived SELECT is replaced after the parameter renaming. |
 | `_fields`, `_set_fields`, `_type_family` | `Scopes::fields`, `set_fields`, `type_family`, with the same errors. |
 | `_origin`, `_origins`, `ColumnOrigin` | `origin`, `origins`, `ColumnOrigin`. The scope keeps two instances of one table apart. |
@@ -36,7 +36,8 @@ The script covers the SQLite and PostgreSQL cases of `tests/test_composed_reads_
 
 Adaptations and branches that are not ported:
 
-- **Same session.** Python refuses a set operation of two sessions when it combines the queries. Rust compares the `QueryEnvironment` and the dialect of the two tables when it compiles the query. The error text is the same.
+- **Same session.** Python and Rust refuse a set operation of two sessions when they combine the queries. Rust compares the `QueryEnvironment` and the dialect of the two tables. The error text is the same. The named methods and the operators return `Result`, so each set operation in Rust ends with `?`.
+- **Value that is not a query.** Python `_combine` raises TypeError. In Rust the type of the argument excludes this case.
 - **Count.** `SqlQuery::count` compiles the count of a composed query. The count of a base-table query has no port.
 - **Projected relations.** Rust has single-column forward relations without collation and without case-insensitive joins. A relation with `join_on`, `cnd` or `between` gives an unsupported-feature error. Python reads its tokens. The Rust model declares no relation on an alias column, so the branch of `_origin` for that case does not occur.
 - **Formula subqueries.** `formulaColumn(select=...)` accepts the keys `table`, `columns` and `where`. `#THIS.name` must name a physical column of the owner. `exists`, named `select_*` subqueries, method references, `cast` and `subQueryColumn` have no port.
