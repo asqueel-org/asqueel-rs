@@ -13,7 +13,7 @@ The example selects product names and stock, filters on a bound category and ord
 
 ## Named arguments and the sales builder
 
-The shared Cargo crate in `genro-toolbox/rs` provides `genro_toolbox::{kw, Kwargs}`. A method
+The crate `genro-toolbox` (crates.io, source in `genro-toolbox/rs`) provides `genro_toolbox::{kw, Kwargs}`. A method
 taking `Kwargs<V>` chooses the value type; the macro preserves argument order,
 evaluates each expression once and rejects repeated keyword names at compile time.
 The keyword API has no dependencies. Asqueel re-exports `kw!` in its prelude.
@@ -193,8 +193,9 @@ Run `PYTHONPATH=../asqueel/src ../asqueel/venv/bin/python tests/python_grammar.p
 to check it against the Python checkout. Use `--update` to regenerate it.
 Set `ASQUEEL_CONFIG_GRAMMAR` to select another copy.
 The [algorithm parity audit](docs/parity-audit.md) covers the ORM modules and their current limits.
-The Rust Bag crate is expected at
-`../../genro_ng/meta-genro-modules/sub-projects/genro-bag-rs`.
+The crate uses `genro-bag` and `genro-toolbox` from crates.io. To build
+against local checkouts, add a `[patch.crates-io]` table with `path` entries
+to `.cargo/config.toml` in your user or project directory. Do not commit it.
 
 ```sh
 cargo run --example customer_model -- customers.sqlite
