@@ -97,16 +97,22 @@ fn selector_uses_physical_names_and_separate_bindings_for_filter_and_search() {
         ]
     ]]).unwrap();
     let table = Table::from_source(&source, "app.customer").unwrap();
+    // The consumer builds the search predicate, as Gramlot AsqueelSelect does in Python.
+    let contains = ["$name", "@state.name"]
+        .map(|field| {
+            let expr = format!("COALESCE(CAST({field} AS TEXT),'')");
+            format!("REPLACE({expr},:selector_query,'') <> {expr}")
+        })
+        .join(" OR ");
     let query = table
         .query(kw! {
-            columns: "$id, @state.name", where: "$id = :selector_query",
-            sqlparams: kw! { selector_query: 5 },
-            search: kw! { fields: "$name, @state.name", contains: "%_'", ignoreCase: false },
+            columns: "$id, @state.name", where: format!("($id = :id) AND ({contains})"),
+            sqlparams: kw! { id: 5, selector_query: "%_'" },
             order_by: "$name, $id", limit: 3,
         })
         .unwrap();
-    assert_eq!(query.params["selector_query"], json!(5));
-    assert_eq!(query.params["_selector_query"], json!("%_'"));
+    assert_eq!(query.params["id"], json!(5));
+    assert_eq!(query.params["selector_query"], json!("%_'"));
     assert!(!query.sql.contains("%_'"));
     assert!(query.sql.contains(r#"FROM "billing"."client list""#));
     assert!(query
@@ -120,7 +126,7 @@ fn selector_uses_physical_names_and_separate_bindings_for_filter_and_search() {
 }
 
 #[test]
-fn selector_rejects_invalid_limit_and_search_options() {
+fn selector_rejects_invalid_limit_and_search_option() {
     let table = Table::new("public", "customer", &[("name", "caption")]).unwrap();
     for bad in [json!(-1), json!(2.5), json!(true), json!("2")] {
         assert!(table.query(kw! { columns: "$name", limit: bad }).is_err());
@@ -130,13 +136,9 @@ fn selector_rejects_invalid_limit_and_search_options() {
         .unwrap()
         .sql
         .contains("LIMIT"));
+    // Python query has no search argument.
     assert!(table
-        .query(kw! { columns: "$name", search: kw! { fields: "$missing", prefix: "" } })
-        .is_err());
-    assert!(table
-        .query(
-            kw! { columns: "$name", search: kw! { fields: "$name", prefix: "x", contains: "y" } }
-        )
+        .query(kw! { columns: "$name", search: kw! { fields: "$name", prefix: "x" } })
         .is_err());
 }
 

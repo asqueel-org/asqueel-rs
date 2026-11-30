@@ -1,5 +1,4 @@
 //! One SELECT shares its relation aliases across projection, filter and ordering.
-use crate::query::{LiteralSearch, MatchMode};
 use crate::{ident, sqlite, symbol, CompiledQuery, Error, Formula, Table, TableModel};
 use indexmap::{map::Entry, IndexMap, IndexSet};
 use regex::Regex;
@@ -408,40 +407,6 @@ impl<'a> SelectContext<'a> {
             .ok_or_else(|| Error::Expression(reference.into()))
     }
 
-    fn literal_search(&mut self, search: LiteralSearch) -> Result<Option<String>, Error> {
-        let mut fields = Vec::new();
-        for reference in search.fields.split(',') {
-            let (field, _) = self.field(reference.trim())?;
-            let field = format!("COALESCE(CAST({field} AS TEXT), '')");
-            fields.push(if search.ignore_case {
-                format!("LOWER({field})")
-            } else {
-                field
-            });
-        }
-        if search.text.is_empty() {
-            return Ok(None);
-        }
-        let mut name = String::from("selector_query");
-        while self.params.contains_key(&name) {
-            name.insert(0, '_');
-        }
-        let needle = if search.ignore_case {
-            format!("LOWER(:{name})")
-        } else {
-            format!(":{name}")
-        };
-        self.params.insert(name, Value::String(search.text));
-        let predicates: Vec<_> = fields
-            .iter()
-            .map(|field| match search.mode {
-                MatchMode::Prefix => format!("SUBSTR({field}, 1, LENGTH({needle})) = {needle}"),
-                MatchMode::Contains => format!("REPLACE({field}, {needle}, '') <> {field}"),
-            })
-            .collect();
-        Ok(Some(predicates.join(" OR ")))
-    }
-
     /// Return the deduplication label, the SQL and the Python metadata name.
     fn projection(&self, term: &str) -> Result<(String, String, Option<String>), Error> {
         let mut parts = term.split_whitespace();
@@ -593,7 +558,6 @@ impl<'a> SelectContext<'a> {
         let crate::query::SelectOptions {
             numbered,
             policies,
-            search,
             group_by,
             composition,
         } = options;
@@ -701,10 +665,6 @@ impl<'a> SelectContext<'a> {
         if let Some(filter) = &filter {
             references.extend(filter.fields());
         }
-        let search_fields = search
-            .iter()
-            .flat_map(|s| s.fields.split(',').map(str::trim));
-        discover(&mut references, search_fields);
         if let Some(order) = order_by {
             discover(&mut references, clause_fields(order));
         }
@@ -764,16 +724,10 @@ impl<'a> SelectContext<'a> {
         let mut projection: Vec<String> =
             projected.into_values().map(|(_, sql, _, _)| sql).collect();
         let mut clauses = String::new();
-        let mut predicates = Vec::new();
-        if let Some(filter) = filter {
-            predicates.push(filter.render(self)?);
-        }
-        if let Some(search) = search {
-            if let Some(condition) = self.literal_search(search)? {
-                predicates.push(format!("({condition})"));
-            }
-        }
-        let mut filter_sql = predicates.join(" AND ");
+        let mut filter_sql = match filter {
+            Some(filter) => filter.render(self)?,
+            None => String::new(),
+        };
         if !filter_sql.is_empty() {
             clauses.push_str(&format!("\nWHERE {filter_sql}"));
         }

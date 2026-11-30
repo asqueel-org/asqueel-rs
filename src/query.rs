@@ -40,57 +40,10 @@ macro_rules! integer_query_arg {
 }
 integer_query_arg!(bool, i32, i64, u32, u64, usize);
 
-pub(crate) enum MatchMode {
-    Prefix,
-    Contains,
-}
-
-pub(crate) struct LiteralSearch {
-    pub fields: String,
-    pub mode: MatchMode,
-    pub text: String,
-    pub ignore_case: bool,
-}
-
-impl LiteralSearch {
-    fn parse(options: Kwargs<Value>) -> Result<Self, Error> {
-        let mut fields = None;
-        let mut pattern = None;
-        let mut ignore_case = None;
-        for (key, value) in options {
-            match (key, value) {
-                ("fields", Value::String(s)) if fields.is_none() => fields = Some(s),
-                ("prefix", Value::String(s)) if pattern.is_none() => {
-                    pattern = Some((MatchMode::Prefix, s))
-                }
-                ("contains", Value::String(s)) if pattern.is_none() => {
-                    pattern = Some((MatchMode::Contains, s))
-                }
-                ("ignoreCase", Value::Bool(b)) if ignore_case.is_none() => ignore_case = Some(b),
-                (key, _) => {
-                    return Err(Error::Query(format!(
-                        "invalid or repeated literal search option {key}"
-                    )))
-                }
-            }
-        }
-        let fields = fields.ok_or_else(|| Error::Query("search requires fields".into()))?;
-        let (mode, text) =
-            pattern.ok_or_else(|| Error::Query("search requires prefix or contains".into()))?;
-        Ok(Self {
-            fields,
-            mode,
-            text,
-            ignore_case: ignore_case.unwrap_or(true),
-        })
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct SelectOptions {
     pub numbered: bool,
     pub policies: crate::policies::PolicyOptions,
-    pub search: Option<LiteralSearch>,
     pub group_by: Option<String>,
     /// True in a scope of a composition: Python sets `projection_paths`.
     pub composition: bool,
@@ -150,7 +103,6 @@ impl Table {
         let mut predicate = None;
         let mut order = None;
         let mut limit = None;
-        let mut search = None;
         let mut params = IndexMap::new();
         let mut seen = HashSet::new();
         for (key, value) in options {
@@ -186,6 +138,7 @@ impl Table {
                 }
                 ("columns", QueryArg::Json(Value::String(text))) => columns = Some(text),
                 ("where", QueryArg::Json(Value::String(text))) => predicate = Some(text),
+                ("where", QueryArg::Json(Value::Null)) => (),
                 ("order_by", QueryArg::Json(Value::String(text))) => order = Some(text),
                 ("group_by", QueryArg::Json(Value::String(text))) => group_by = Some(text),
                 ("group_by", QueryArg::Json(Value::Null)) => (),
@@ -197,9 +150,6 @@ impl Table {
                     if n > 0 {
                         limit = Some(n);
                     }
-                }
-                ("search", QueryArg::Bindings(options)) => {
-                    search = Some(LiteralSearch::parse(options)?)
                 }
                 ("sqlparams", QueryArg::Bindings(bindings)) => {
                     for (name, value) in bindings {
@@ -225,7 +175,6 @@ impl Table {
             SelectOptions {
                 numbered,
                 policies,
-                search,
                 group_by,
                 composition,
             },
