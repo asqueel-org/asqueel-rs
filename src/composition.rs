@@ -507,7 +507,24 @@ struct Scopes<'c, C: QueryCompiler + ?Sized> {
 }
 
 impl<C: QueryCompiler + ?Sized> Scopes<'_, C> {
-    fn render(&mut self, query: &SqlQuery<'_>) -> Result<Rows, Error> {
+    /// Render one scope. A part is a set operand or the inner query of a query on a query.
+    fn render(&mut self, query: &SqlQuery<'_>, part: bool) -> Result<Rows, Error> {
+        let mut options = query.options.clone();
+        let limited = |key: &str| {
+            options.iter().any(|(name, value)| {
+                *name == key
+                    && match value {
+                        QueryArg::Json(value) => crate::policies::truthy(value),
+                        QueryArg::Bindings(bindings) => !bindings.is_empty(),
+                    }
+            })
+        };
+        if part && !limited("limit") && !limited("offset") {
+            // The order of a part does not reach the result: render it without
+            // ORDER BY, also without the table order. Limit and offset keep it.
+            options.retain(|(name, _)| *name != "order_by");
+            options.push(("order_by", QueryArg::from("")));
+        }
         let inner = match &query.source {
             Source::Set(operation, first, second) => {
                 if !first.table.environment.same(&second.table.environment)
@@ -517,7 +534,7 @@ impl<C: QueryCompiler + ?Sized> Scopes<'_, C> {
                         "Set operations require queries on the same session".into(),
                     ));
                 }
-                let (left, right) = (self.render(first)?, self.render(second)?);
+                let (left, right) = (self.render(first, true)?, self.render(second, true)?);
                 let fields = set_fields(&left.fields, &right.fields)?;
                 let mut origins = IndexSet::new();
                 origins.extend(left.origins);
@@ -533,14 +550,13 @@ impl<C: QueryCompiler + ?Sized> Scopes<'_, C> {
                 });
             }
             Source::Table => None,
-            Source::Derived(source) => Some(self.render(source)?),
+            Source::Derived(source) => Some(self.render(source, true)?),
         };
         let inner_sql = inner.as_ref().map(|rows| rows.sql.clone());
         let derived = inner.map(Derived::new);
-        let plan =
-            query
-                .table
-                .compile_scope(query.options.clone(), false, derived.as_ref(), true)?;
+        let plan = query
+            .table
+            .compile_scope(options, false, derived.as_ref(), true)?;
         self.serial += 1;
         let prefix = format!("read{}_", self.serial);
         let callers = caller_parameters(&query.options);
@@ -625,7 +641,7 @@ pub(crate) fn compile_composition<C: QueryCompiler + ?Sized>(
         inputs: BTreeSet::new(),
         serial: 0,
     };
-    let mut rows = scopes.render(query)?;
+    let mut rows = scopes.render(query, false)?;
     if count {
         rows.sql = format!(
             "SELECT COUNT(*) AS gnr_row_count FROM ({}) AS counted",

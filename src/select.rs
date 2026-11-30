@@ -460,10 +460,17 @@ impl<'a> SelectContext<'a> {
                             .and_then(|s| s.strip_suffix('"'))
                             .is_some_and(symbol)) =>
             {
+                // Python projection_columns: quote a written alias with capitals, so every
+                // backend keeps its case. A lowercase alias is the same name quoted or not.
+                let alias = if symbol(alias) && alias != alias.to_ascii_lowercase() {
+                    ident(alias)?
+                } else {
+                    alias.to_owned()
+                };
                 Ok((
                     alias.trim_matches('"').to_owned(),
                     format!("{field} AS {alias}"),
-                    self.output_name(alias),
+                    self.output_name(&alias),
                 ))
             }
             _ => Err(Error::Expression(term.into())),
@@ -674,6 +681,8 @@ impl<'a> SelectContext<'a> {
                 let fields = WhereClause::field_references(expr);
                 fields.bind(self)?;
                 let alias = match alias {
+                    // Python projection_columns: quote a written alias with capitals.
+                    Some(alias) if alias != alias.to_ascii_lowercase() => ident(alias)?,
                     Some(alias) => alias.to_owned(),
                     None => ident(&col_to_as(term))?,
                 };

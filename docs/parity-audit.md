@@ -6,7 +6,7 @@ The review covers the modules in `src/` and the origin of the build grammar. The
 
 ## Composed reads (Asqueel 0.10.0)
 
-This section uses a newer Python reference than the sections below: branch `develop` of asqueel-org/asqueel, revision `59a1161`, the merge of pull request asqueel-org/asqueel#83. The checkout `../pg-compiler`, branch `feat/postgres-read-compiler`, revision `5478918`, has the same `src/` and `tests/`. The links below point to that checkout. The other sections still refer to revision `785ceb9`. They were not checked again against the new revision. [Composition Python](../../pg-compiler/src/asqueel/read_composition.py) · [Projected relations Python](../../pg-compiler/src/asqueel/projected_relations.py) · [PostgreSQL compiler Python](../../pg-compiler/src/asqueel/postgres_compiler.py) · [Composition Rust](../src/composition.rs) · [Compilers Rust](../src/compiler.rs)
+This section uses a newer Python reference than the sections below: branch `develop` of asqueel-org/asqueel, revision `74c8f55`. Composition came with pull request asqueel-org/asqueel#83 (revision `59a1161`). Pull request asqueel-org/asqueel#85 (revision `02ca526`) changed written names and the order of the parts. The links below point to the files in the checkout `../pg-compiler`. The other sections still refer to revision `785ceb9`. They were not checked again against the new revision. [Composition Python](../../pg-compiler/src/asqueel/read_composition.py) · [Projected relations Python](../../pg-compiler/src/asqueel/projected_relations.py) · [PostgreSQL compiler Python](../../pg-compiler/src/asqueel/postgres_compiler.py) · [Composition Rust](../src/composition.rs) · [Compilers Rust](../src/compiler.rs)
 
 The base compiler holds the algorithm. A backend compiler overrides only `output_name`, `set_operand` and `max_name_length`. The PostgreSQL compiler also sets `share_aggregates`. Rust keeps the Python names.
 
@@ -21,16 +21,18 @@ The base compiler holds the algorithm. A backend compiler overrides only `output
 | `ProjectedRelation`, `_relation_at`, `common_relation`, `forward_edge` | The same names. `Relations::forward_edge` finds the forward relation of a column. |
 | `_DerivedContext` | `Derived` and `Kind::Derived` in `SelectContext`: exposed columns, projected joins, WHERE parameter embedding, no row policies, no table order, refusal of many operations. |
 | `projection` with `projection_paths` | `SelectContext::projection` and `output_name`. `ResultColumn.path` carries the projection path. |
+| `projection_columns`: a written alias with capitals is quoted | `SelectContext::projection` and the aliases of SQL function terms in `SelectContext::compile` quote it. A lowercase alias does not change. On PostgreSQL the row keeps the written name. |
+| `_Scopes.render(..., part=True)`: a part drops ORDER BY and the table order unless it has `limit` or `offset` | `Scopes::render(query, part)` with the same condition. A set operand and the inner query of a query on a query are parts. |
 | `subquery`, `shareable_measure`, `child_expression`, `_render_measures`, `_join_measures` | `Formula::Select` and `SelectContext::subquery`, `shareable_measure`, `render_measures`, `join_measures`. |
 | `select_plan` with `group_by` | The option `group_by` of `Table::query` and `SqlQuery`. |
 
-To repeat the check, run the command below from the Rust checkout. `PYTHONPATH` must select a Python checkout at revision `59a1161` or with the same content. `ASQUEEL_TEST_DSN` selects the PostgreSQL test database. Without it, the script uses the defaults of the Python tests. The script creates a schema and drops it at the end. Both ports read the same rows. The script compares the SQL text, the parameters, the rows in database order, the counts and the error messages. On PostgreSQL the Python placeholders `%(name)s` become `:name` before the comparison. The Rust driver binds positional values at fetch time. [Parity script](../tests/composed_reads_parity.py) · [Rust output](../examples/composed_reads.rs) · [Native tests](../tests/composition.rs)
+To repeat the check, run the command below from the Rust checkout. `PYTHONPATH` must select a Python checkout at revision `74c8f55`. `ASQUEEL_TEST_DSN` selects the PostgreSQL test database. Without it, the script uses the defaults of the Python tests. The script creates a schema and drops it at the end. Both ports read the same rows. The script compares the SQL text, the parameters, the rows in database order, the counts and the error messages. On PostgreSQL the Python placeholders `%(name)s` become `:name` before the comparison. The Rust driver binds positional values at fetch time. [Parity script](../tests/composed_reads_parity.py) · [Rust output](../examples/composed_reads.rs) · [Native tests](../tests/composition.rs)
 
 ```sh
-PYTHONPATH=../pg-compiler/src ../asqueel/venv/bin/python tests/composed_reads_parity.py
+PYTHONPATH=<checkout at 74c8f55>/src ../asqueel/venv/bin/python tests/composed_reads_parity.py
 ```
 
-The script covers the eleven cases of `tests/test_composed_reads_backends.py` in 14 observations on each backend: the four set operators, nested set operations, a query on a grouped query, relations after a set operation, an ambiguous position, the two navigation errors, branch order and limit, output names, quoted names and shared aggregates. On 2026-11-29 all 14 observations match on SQLite and on PostgreSQL. `cargo test --test composition` repeats the cases on SQLite against hand-written SQL and checks the PostgreSQL SQL forms without a connection.
+The script covers the SQLite and PostgreSQL cases of `tests/test_composed_reads_backends.py` in 17 observations on each backend: the four set operators, nested set operations, a query on a grouped query, relations after a set operation, an ambiguous position, the two navigation errors, branch order and limit, written names alone and on a query, quoted names, shared aggregates, an ordered query alone and the parts without order. Each row carries its column names. On 2026-11-30 all 17 observations match on SQLite and on PostgreSQL. `cargo test --test composition` repeats the cases on SQLite against hand-written SQL and checks the PostgreSQL SQL forms without a connection.
 
 Adaptations and branches that are not ported:
 
@@ -38,6 +40,8 @@ Adaptations and branches that are not ported:
 - **Count.** `SqlQuery::count` compiles the count of a composed query. The count of a base-table query has no port.
 - **Projected relations.** Rust has single-column forward relations without collation and without case-insensitive joins. A relation with `join_on`, `cnd` or `between` gives an unsupported-feature error. Python reads its tokens. The Rust model declares no relation on an alias column, so the branch of `_origin` for that case does not occur.
 - **Formula subqueries.** `formulaColumn(select=...)` accepts the keys `table`, `columns` and `where`. `#THIS.name` must name a physical column of the owner. `exists`, named `select_*` subqueries, method references, `cast` and `subQueryColumn` have no port.
+- **Primary key terminals.** asqueel-org/asqueel#85 changed `fetchPkeys`, `fetchAsDict`, `fetchAsBag` and `fetchGrouped`. Rust has no such functions.
+- **onUpdate_sql default.** asqueel-org/asqueel#90 takes the `onUpdate_sql` default of a relation from the adapter. The Rust relations do not record foreign key actions and the crate has no migration, so the change does not apply.
 - **Other options.** Bag conversions, `for_update` and cached numbering in a composition do not exist in Rust. Cached numbering with `group_by` gives an unsupported-feature error. Rust gives no warning for an unused query keyword.
 
 ## Generated keys of sales.customer
