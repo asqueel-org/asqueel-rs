@@ -1,5 +1,6 @@
 //! Declare a physical model as a native Genro Bag.
-use genro_bag::{wire::BagTypes, Bag, BagNode, Value};
+use genro_bag::genro_tytx::Value as TytxValue;
+use genro_bag::{Bag, BagClass, BagNode, Value};
 pub use serde_json::json;
 use serde_json::{Map, Value as Json};
 use std::sync::LazyLock;
@@ -11,14 +12,34 @@ static GRAMMAR: LazyLock<Json> = LazyLock::new(|| {
     )))
     .expect("valid exported SqlDatabaseConfig grammar")
 });
-static TYPES: LazyLock<BagTypes> = LazyLock::new(|| {
-    let mut types = BagTypes::default();
-    types.register_subtype("X", "SqlSourceBag").unwrap();
-    types
-});
+/// A TYTX registry with Bag and SqlSourceBag registered.
+pub fn registry() -> genro_bag::genro_tytx::Registry {
+    let mut registry = genro_bag::genro_tytx::Registry::default();
+    genro_bag::register_bag(&mut registry).expect("a new registry has no X type");
+    genro_bag::genro_tytx::register_subtype(
+        &mut registry,
+        "X",
+        BagClass::subclass("SqlSourceBag", "X").cls(),
+        None,
+    )
+    .expect("a new registry has no SqlSourceBag");
+    registry
+}
 
 fn source_bag() -> Bag {
-    TYPES.bag("X", Some("SqlSourceBag")).unwrap()
+    Bag::with_class(BagClass::subclass("SqlSourceBag", "X"))
+}
+
+/// The JSON value of a JSON-native Bag value. A typed value has none.
+pub(crate) fn scalar_json(value: &TytxValue) -> Option<Json> {
+    Some(match value {
+        TytxValue::Null => Json::Null,
+        TytxValue::Bool(b) => Json::Bool(*b),
+        TytxValue::Int(i) => Json::from(*i),
+        TytxValue::Float(f) => Json::Number(serde_json::Number::from_f64(*f)?),
+        TytxValue::Str(s) => Json::String(s.clone()),
+        _ => return None,
+    })
 }
 
 /// Declare one configuration recipe. Values can be Rust expressions.
@@ -374,10 +395,7 @@ pub(crate) fn members<'a>(node: &'a BagNode, collection: &str) -> &'a [BagNode] 
 }
 
 pub(crate) fn attr<'a>(node: &'a BagNode, key: &str) -> Option<&'a str> {
-    match node.attrs.get(key)? {
-        Value::Scalar(value) => value.as_str(),
-        _ => None,
-    }
+    node.attrs.get(key)?.as_str()
 }
 
 pub(crate) fn column_dtype(node: &BagNode) -> &str {
@@ -403,8 +421,8 @@ pub(crate) fn table_name<'a>(
         .filter(|s| !s.is_empty())
         .unwrap_or(default_schema);
     let prefix = match package.attrs.get("sqlprefix") {
-        Some(Value::Scalar(Json::Bool(false))) => "",
-        Some(Value::Scalar(Json::String(prefix))) => prefix,
+        Some(Value::Scalar(TytxValue::Bool(false))) => "",
+        Some(Value::Scalar(TytxValue::Str(prefix))) => prefix,
         _ => &package.label,
     };
     let name = match attr(table, "sqlname").filter(|s| !s.is_empty()) {

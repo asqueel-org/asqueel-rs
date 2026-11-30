@@ -44,7 +44,7 @@ impl SubqueryDefinition {
         }
         let map = match node.attrs.get("select") {
             Some(BagValue::Object(map)) => map,
-            Some(BagValue::Scalar(Value::String(_))) => {
+            Some(BagValue::Scalar(genro_bag::genro_tytx::Value::Str(_))) => {
                 return Err(format!(
                     "{label}: a subquery method reference is not available in this release"
                 ))
@@ -52,7 +52,7 @@ impl SubqueryDefinition {
             _ => return Err(format!("{label}.select: subquery must be a mapping")),
         };
         let text = |key: &str| match map.get(key) {
-            Some(BagValue::Scalar(Value::String(s))) => Some(s.clone()),
+            Some(BagValue::Scalar(genro_bag::genro_tytx::Value::Str(s))) => Some(s.clone()),
             _ => None,
         };
         for key in map.keys() {

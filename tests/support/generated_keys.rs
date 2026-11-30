@@ -4,7 +4,8 @@ use crate::{
     hooks::{Record, WriteDriver},
     CompiledQuery, Dialect, PostgresSession, SqliteSession,
 };
-use genro_bag::{wire::BagTypes, BagNode};
+use genro_bag::genro_tytx::{Encoded, Transport};
+use genro_bag::{Bag, BagNode};
 use serde_json::{json, Value};
 use std::{cell::RefCell, error::Error, fs, path::PathBuf};
 
@@ -64,11 +65,15 @@ fn compare<D: WriteDriver>(driver: D, groups: &Value) -> Result<Value, Box<dyn E
         },
         false,
     );
-    let mut types = BagTypes::default();
-    types.register_subtype("X", "SqlSourceBag")?;
+    let registry = crate::declaration::registry();
     let mut out = serde_json::Map::new();
     for (label, group) in groups.as_object().unwrap() {
-        let model = types.from_tytx(group["source"].as_str().unwrap(), true)?;
+        let model = Bag::from_tytx(
+            &registry,
+            &Encoded::from(group["source"].as_str().unwrap()),
+            Transport::Json,
+            true,
+        )?;
         let events = RefCell::new(Vec::new());
         let mut hooks = db.write_hooks(&model);
         if group["custom"] == true {

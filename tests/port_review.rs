@@ -1,7 +1,8 @@
 //! Native side of the differential audit. tests/port_review.py supplies an isolated database.
 use asqueel::hooks::{Record, WriteHooks};
 use asqueel::{kw, QueryArg, Table};
-use genro_bag::{wire::BagTypes, Bag};
+use genro_bag::genro_tytx::{Encoded, Transport};
+use genro_bag::Bag;
 use postgres::{types::Type, Client, NoTls};
 use rusqlite::{types::Value as Cell, Connection};
 use serde_json::{json, Map, Value};
@@ -251,9 +252,13 @@ fn policy_writes(
 fn collect_native_results() -> Result<()> {
     let directory = std::path::PathBuf::from(std::env::var("ASQUEEL_PORT_REVIEW")?);
     let fixture: Value = serde_json::from_slice(&fs::read(directory.join("input.json"))?)?;
-    let mut types = BagTypes::default();
-    types.register_subtype("X", "SqlSourceBag")?;
-    let model = types.from_tytx(fixture["source"].as_str().unwrap(), true)?;
+    let registry = asqueel::declaration::registry();
+    let model = Bag::from_tytx(
+        &registry,
+        &Encoded::from(fixture["source"].as_str().unwrap()),
+        Transport::Json,
+        true,
+    )?;
     let path = directory.join("options.sqlite");
     let mut sqlite = None;
     let mut pg = None;

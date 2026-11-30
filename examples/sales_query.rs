@@ -78,7 +78,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             print!("{}", include_str!("../tests/fixtures/sales-review.sql"));
             println!("{};\nROLLBACK;", query.sql);
         }
-        _ => println!("{}", json!({"source": source.to_tytx()?, "query": query})),
+        _ => println!(
+            "{}",
+            json!({"source": source.to_tytx(&asqueel::declaration::registry(), genro_bag::genro_tytx::Transport::Json, false)?.cast_str(), "query": query})
+        ),
     }
     Ok(())
 }
