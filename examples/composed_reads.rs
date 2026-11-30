@@ -25,13 +25,16 @@ impl Connection {
                 .fetch(&*connection)?
                 .into_iter()
                 .map(|row| {
-                    row.into_values()
-                        .map(|value| match value {
-                            SqlValue::Null => Value::Null,
-                            SqlValue::Integer(n) => n.into(),
-                            SqlValue::Real(n) => n.into(),
-                            SqlValue::Text(s) => s.into(),
-                            SqlValue::Blob(bytes) => bytes.into(),
+                    row.into_iter()
+                        .map(|(name, value)| {
+                            let value = match value {
+                                SqlValue::Null => Value::Null,
+                                SqlValue::Integer(n) => n.into(),
+                                SqlValue::Real(n) => n.into(),
+                                SqlValue::Text(s) => s.into(),
+                                SqlValue::Blob(bytes) => bytes.into(),
+                            };
+                            json!([name, value])
                         })
                         .collect()
                 })
@@ -42,13 +45,14 @@ impl Connection {
                 .map(|row| {
                     (0..row.len())
                         .map(|i| {
-                            if let Ok(n) = row.try_get::<_, Option<i64>>(i) {
+                            let value = if let Ok(n) = row.try_get::<_, Option<i64>>(i) {
                                 json!(n)
                             } else if let Ok(n) = row.try_get::<_, Option<i32>>(i) {
                                 json!(n)
                             } else {
                                 json!(row.get::<_, Option<String>>(i))
-                            }
+                            };
+                            json!([row.columns()[i].name(), value])
                         })
                         .collect()
                 })
@@ -57,6 +61,7 @@ impl Connection {
     }
 
     /// SQL, parameters and rows of a query, or the compilation error.
+    /// Each row is a list of [column name, value] pairs.
     fn read(
         &mut self,
         query: &SqlQuery<'_>,
@@ -72,7 +77,7 @@ impl Connection {
         result.insert("rows".into(), Value::Array(self.rows(&compiled)?));
         if count {
             let counted = self.rows(&query.count()?)?;
-            result.insert("count".into(), counted[0][0].clone());
+            result.insert("count".into(), counted[0][0][1].clone());
         }
         Ok(Value::Object(result))
     }
@@ -98,7 +103,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         _ => return Err("expected: sqlite DATABASE | postgres DSN SCHEMA".into()),
     };
-    let postgres = matches!(connection, Connection::Postgres(_));
     let environment = QueryEnvironment::default();
     let invoice = environment.table(&source, "app.invoice")?;
     let line = environment.table(&source, "app.line")?;
@@ -168,10 +172,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let named = invoice.sql_query(kw! {
         columns: "$who AS Contact", r#where: "$id=:i", sqlparams: kw! { i: 10 },
     });
-    let outer = if postgres { "$contact" } else { "$Contact" };
+    output.insert("written names".into(), connection.read(&named, false)?);
     output.insert(
-        "output names".into(),
-        connection.read(&named.query(kw! { columns: outer }), false)?,
+        "written names on a query".into(),
+        connection.read(&named.query(kw! { columns: "$Contact" }), false)?,
     );
     let quoted = invoice.sql_query(kw! { columns: "$who AS \"Contact\"", r#where: "$id=10" });
     output.insert(
@@ -184,6 +188,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sqlparams: kw! { k: 1 }, order_by: "$invoiced DESC, $id",
     });
     output.insert("shared aggregates".into(), connection.read(&shared, false)?);
+
+    let ordered = invoice.sql_query(kw! { columns: "$who AS c", order_by: "$total DESC" });
+    let top = invoice.sql_query(kw! { columns: "$who AS c", order_by: "$total DESC", limit: 2 });
+    output.insert(
+        "ordered part alone".into(),
+        connection.read(&ordered, false)?,
+    );
+    let parts = (ordered | top).query(kw! { columns: "$c", order_by: "$c" });
+    output.insert(
+        "parts lose their order".into(),
+        connection.read(&parts, false)?,
+    );
     println!("{}", Value::Object(output));
     Ok(())
 }

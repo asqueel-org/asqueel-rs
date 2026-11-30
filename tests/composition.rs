@@ -238,11 +238,13 @@ fn each_branch_keeps_its_order_limit_and_parameters() -> Result<(), Box<dyn std:
 }
 
 #[test]
-fn output_names_follow_the_backend() -> Result<(), Box<dyn std::error::Error>> {
+fn written_names_keep_their_case_on_every_backend() -> Result<(), Box<dyn std::error::Error>> {
     let f = fixture()?;
     let named = f.invoice.sql_query(kw! {
         columns: "$who AS Contact", r#where: "$id=:i", sqlparams: kw! { i: 10 },
     });
+    let row = named.compiled()?.fetch(&f.connection)?.remove(0);
+    assert_eq!(row.get("Contact"), Some(&SqlValue::Integer(1)));
     let rows = fetched(
         &f.connection,
         &named.query(kw! { columns: "$Contact" }).compiled()?,
@@ -256,6 +258,30 @@ fn output_names_follow_the_backend() -> Result<(), Box<dyn std::error::Error>> {
         &quoted.query(kw! { columns: "$Contact" }).compiled()?,
     );
     assert_eq!(rows, vec![vec![SqlValue::Integer(1)]]);
+    Ok(())
+}
+
+#[test]
+fn parts_lose_their_order_unless_a_limit_needs_it() -> Result<(), Box<dyn std::error::Error>> {
+    let f = fixture()?;
+    let ordered = f
+        .invoice
+        .sql_query(kw! { columns: "$who AS c", order_by: "$total DESC" });
+    let top = f
+        .invoice
+        .sql_query(kw! { columns: "$who AS c", order_by: "$total DESC", limit: 2 });
+    let composed = (ordered.clone() | top).query(kw! { columns: "$c", order_by: "$c" });
+    let compiled = composed.compiled()?;
+    // The limited part and the outer query.
+    assert_eq!(compiled.sql.matches("ORDER BY").count(), 2);
+    // The query alone keeps its order.
+    assert!(ordered.compiled()?.sql.contains("ORDER BY"));
+    let reference = expected(
+        &f.connection,
+        "SELECT c FROM (SELECT * FROM (SELECT who AS c FROM invoice) AS a UNION ALL \
+         SELECT * FROM (SELECT who AS c FROM invoice ORDER BY total DESC LIMIT 2) AS b) AS u ORDER BY c",
+    );
+    assert_eq!(fetched(&f.connection, &compiled), reference);
     Ok(())
 }
 
@@ -291,13 +317,14 @@ fn postgres_compiler_forms() -> Result<(), Box<dyn std::error::Error>> {
         union.starts_with("(SELECT") && union.contains(") UNION (SELECT"),
         "{union}"
     );
-    // PostgreSQL folds the unquoted name Contact to contact.
+    // A written name with capitals is quoted, so PostgreSQL keeps its case.
     let named = invoice.sql_query(kw! { columns: "$who AS Contact" });
-    assert!(named.query(kw! { columns: "$contact" }).plan().is_ok());
-    let error = named.query(kw! { columns: "$Contact" }).plan().unwrap_err();
+    assert!(named.plan()?.sql.contains("AS \"Contact\""));
+    assert!(named.query(kw! { columns: "$Contact" }).plan().is_ok());
+    let error = named.query(kw! { columns: "$contact" }).plan().unwrap_err();
     assert_eq!(
         error.to_string(),
-        "Column Contact is not exposed by the inner query"
+        "Column contact is not exposed by the inner query"
     );
     let long = format!("$who AS \"{}\"", "x".repeat(64));
     let error = invoice

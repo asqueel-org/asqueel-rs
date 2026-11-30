@@ -3,12 +3,12 @@
 The cases are those of Python tests/test_composed_reads_backends.py: the four
 set operators, nested set operations, a query on a grouped query, relations
 after a set operation, an ambiguous projected relation, branch order and
-limit, output names and shared aggregates. Both ports read the same rows.
+limit, written names, shared aggregates and the order of the parts. Both ports read the same rows.
 The script compares the SQL text, the parameters, the rows in database order,
 the counts and the error messages.
 
 Run from the Rust checkout, with the Python reference on the path:
-PYTHONPATH=../pg-compiler/src ../asqueel/venv/bin/python tests/composed_reads_parity.py
+PYTHONPATH=<checkout at 74c8f55>/src ../asqueel/venv/bin/python tests/composed_reads_parity.py
 Set ASQUEEL_TEST_DSN to select the PostgreSQL database. The script creates a
 schema there and drops it at the end.
 """
@@ -91,7 +91,7 @@ def read(query, dialect, count=False):
     result = {
         "sql": sql,
         "params": dict(compiled.params),
-        "rows": [list(row) for row in query.fetch()],
+        "rows": [[[name, value] for name, value in dict(row).items()] for row in query.fetch()],
     }
     if count:
         result["count"] = query.count()
@@ -146,9 +146,8 @@ def python_cases(db, dialect):
     )
     output["branches"] = read((top | heavy).query("$c", where="$c IS NOT NULL"), dialect, count=True)
     named = invoices.query("$who AS Contact", where="$id=:i", i=10)
-    output["output names"] = read(
-        named.query("$contact" if dialect == "postgres" else "$Contact"), dialect
-    )
+    output["written names"] = read(named, dialect)
+    output["written names on a query"] = read(named.query("$Contact"), dialect)
     quoted = invoices.query('$who AS "Contact"', where="$id=10")
     output["quoted names"] = read(quoted.query("$Contact"), dialect)
     shared = customers.query(
@@ -156,6 +155,10 @@ def python_cases(db, dialect):
         where="$n_invoices >= :k", k=1, order_by="$invoiced DESC, $id",
     )
     output["shared aggregates"] = read(shared, dialect)
+    ordered = invoices.query("$who AS c", order_by="$total DESC")
+    top = invoices.query("$who AS c", order_by="$total DESC", limit=2)
+    output["ordered part alone"] = read(ordered, dialect)
+    output["parts lose their order"] = read((ordered | top).query("$c", order_by="$c"), dialect)
     return output
 
 
@@ -175,6 +178,8 @@ def compare(dialect, target, schema, rust_args):
         print(f"{dialect} {name}:\n  python {python[name]}\n  rust   {rust[name]}")
     lateral = "LEFT JOIN LATERAL" in python["shared aggregates"]["sql"]
     assert lateral == (dialect == "postgres"), python["shared aggregates"]["sql"]
+    assert python["written names"]["rows"] == [[["Contact", 1]]], python["written names"]
+    assert python["parts lose their order"]["sql"].count("ORDER BY") == 2
     assert all("error" in python[name] for name in ("ambiguous navigation", "ambiguous navigation of three"))
     print(f"{dialect}: {len(python) - len(differences)} of {len(python)} cases match")
     return not differences
