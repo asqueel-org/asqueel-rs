@@ -74,7 +74,7 @@ ASQUEEL_PG_DSN="host=/tmp dbname=postgres" cargo run --example sales_query -- --
 PYTHONPATH=../asqueel/src ../asqueel/venv/bin/python tests/sales_builder_parity.py --dsn "dbname=postgres"
 ```
 
-## Logical names and literal selector searches
+## Logical names and selector searches
 
 A package's `sqlschema` names its physical schema. A table can override that
 schema and use `sqlname` for its physical name. Columns also accept `sqlname`.
@@ -83,26 +83,30 @@ and its `name` column with `sqlname: "state_label"`. The query uses the
 logical path `@state.name` throughout. The compiler resolves both sides of the
 left join and a customer without a state gets a null related name.
 
+The query has no search option, as in Python. The consumer builds the search
+predicate and passes it as `where`, as Gramlot's Python `AsqueelSelect` does:
+
 ```rust
+let needle = ":selector_query";
+let expr = "COALESCE(CAST($account_name AS TEXT),'')";
+let prefix = format!("SUBSTR({expr},1,LENGTH({needle})) = {needle}");
 let query = customer.query(kw! {
-    columns: "$id, $account_name, $suburb, @state.name",
-    search: kw! { fields: "$account_name", prefix: text, ignoreCase: true },
-    order_by: "$account_name, $id", limit: 10,
+    columns: "$id, $account_name, $suburb, @state.name", where: format!("({prefix})"),
+    sqlparams: kw! { selector_query: text }, order_by: "$account_name, $id", limit: 10,
 })?;
 ```
 
-Use `contains: text` for a substring search. Both modes bind the text, including
-literal percent signs and underscores. Comma-separated search fields match
-with OR and combine with a bound equality using AND. An empty search keeps
-all eligible rows. Case-insensitive search uses the database's `LOWER` and its
-collation. The SQL limit applies after ordering. Like Python's query API,
-zero omits the limit. Gramlot's selector accepts positive limits.
+A substring search uses `REPLACE({expr},{needle},'') <> {expr}`. Both forms bind
+the text, including literal percent signs and underscores. A case-insensitive
+search wraps the expression and the needle in `LOWER`. The SQL limit applies
+after ordering. Like Python's query API, zero omits the limit.
 
-The [Rust selector example](examples/db_select.rs) tries the prefix first and
-uses substring search when the prefix returns no rows. The
-[PostgreSQL parity test](tests/db_select_parity.py) invokes Gramlot's Python
-`AsqueelSelect` on the same fixture. Point `GRAMLOT_PY_SERVER` at the Python
-server checkout if it is outside the usual sibling project layout.
+The [Rust selector example](examples/db_select.rs) builds the same predicates
+as `AsqueelSelect`. It tries the prefix first and uses the substring search when
+the prefix returns no rows. The [PostgreSQL parity test](tests/db_select_parity.py)
+invokes Gramlot's Python `AsqueelSelect` on the same fixture. Point
+`GRAMLOT_PY_SERVER` at the Python server checkout if it is outside the usual
+sibling project layout.
 
 ## Fetch into a named PostgreSQL snapshot
 

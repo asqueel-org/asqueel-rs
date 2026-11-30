@@ -1,4 +1,4 @@
-//! PostgreSQL consumer of the model-aware search predicates used by Gramlot dbSelect.
+//! PostgreSQL consumer that builds the search predicates of Gramlot dbSelect.
 use asqueel::prelude::*;
 use postgres::{Client, NoTls, Row};
 use serde_json::json;
@@ -37,17 +37,51 @@ fn search(
     if limit < 1 {
         return Err("dbSelect needs a positive limit".into());
     }
-    let mut fetch =
-        |predicate: asqueel::Kwargs<serde_json::Value>| -> Result<Vec<Row>, Box<dyn Error>> {
-            Ok(table
-                .query(kw! { columns: COLUMNS, order_by: ORDER, limit: limit, search: predicate })?
-                .fetch(&mut *db)?)
-        };
-    let rows = fetch(kw! { fields: "$account_name", prefix: text, ignoreCase: ignore_case })?;
-    if text.is_empty() || !rows.is_empty() {
+    // Same predicates as Gramlot AsqueelSelect in Python: the consumer builds the WHERE.
+    let needle = if ignore_case {
+        "LOWER(:selector_query)"
+    } else {
+        ":selector_query"
+    };
+    let expressions: Vec<String> = ["account_name"]
+        .iter()
+        .map(|field| format!("COALESCE(CAST(${field} AS TEXT),'')"))
+        .map(|expr| {
+            if ignore_case {
+                format!("LOWER({expr})")
+            } else {
+                expr
+            }
+        })
+        .collect();
+    let prefix = expressions
+        .iter()
+        .map(|expr| format!("SUBSTR({expr},1,LENGTH({needle})) = {needle}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let contains = expressions
+        .iter()
+        .map(|expr| format!("REPLACE({expr},{needle},'') <> {expr}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let mut fetch = |search: Option<&str>| -> Result<Vec<Row>, Box<dyn Error>> {
+        let conditions: Vec<String> = search.iter().map(|item| format!("({item})")).collect();
+        let predicate = (!conditions.is_empty()).then(|| conditions.join(" AND "));
+        Ok(table
+            .query(kw! {
+                columns: COLUMNS, where: serde_json::Value::from(predicate),
+                order_by: ORDER, limit: limit, sqlparams: kw! { selector_query: text },
+            })?
+            .fetch(&mut *db)?)
+    };
+    if text.is_empty() {
+        return fetch(None);
+    }
+    let rows = fetch(Some(&prefix))?;
+    if !rows.is_empty() {
         return Ok(rows);
     }
-    fetch(kw! { fields: "$account_name", contains: text, ignoreCase: ignore_case })
+    fetch(Some(&contains))
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
