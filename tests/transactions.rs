@@ -2,7 +2,8 @@ use asqueel::{
     hooks::{WriteError, WriteHooks},
     kw, CompiledQuery, FetchError, SessionError, SqliteSession, Table,
 };
-use genro_bag::wire::BagTypes;
+use genro_bag::genro_tytx::{Encoded, Transport};
+use genro_bag::Bag;
 use rusqlite::{Connection, Error as SqlError};
 use serde_json::{json, Value};
 use std::{error::Error, fs, path::PathBuf};
@@ -33,9 +34,13 @@ fn outcome(error: &(dyn Error + 'static)) -> Value {
 fn compare_session_boundaries() -> Result<(), Box<dyn Error>> {
     let folder = PathBuf::from(std::env::var("ASQUEEL_TRANSACTIONS")?);
     let input: Value = serde_json::from_slice(&fs::read(folder.join("steps.json"))?)?;
-    let mut types = BagTypes::default();
-    types.register_subtype("X", "SqlSourceBag")?;
-    let model = types.from_tytx(input["source"].as_str().unwrap(), true)?;
+    let registry = asqueel::declaration::registry();
+    let model = Bag::from_tytx(
+        &registry,
+        &Encoded::from(input["source"].as_str().unwrap()),
+        Transport::Json,
+        true,
+    )?;
     let table = "sales.customer";
     let select =
         Table::from_source(&model, table)?.query(kw! {columns:"$id,$name",order_by:"$id"})?;

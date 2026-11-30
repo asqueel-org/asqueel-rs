@@ -1,6 +1,15 @@
 //! Per-connection commit queues (application.py: _defer and _drain_deferred).
 use crate::{hooks::Record, policies::truthy, Kwargs, SessionError, SqliteSession};
+use genro_bag::genro_tytx::Value as TytxValue;
 use genro_bag::{Bag, Value as BagValue};
+
+/// The callback id stored in the deferred queue.
+fn stored_id(id: &TytxValue) -> Option<u64> {
+    match id {
+        TytxValue::Int(i) => u64::try_from(*i).ok(),
+        _ => None,
+    }
+}
 use serde_json::Value;
 use std::collections::HashMap;
 use std::{
@@ -100,7 +109,7 @@ impl<S> Blocks<S> {
         let entries = self.entries(block)?;
         if entries.contains(key) {
             if let Some(BagValue::Scalar(id)) = entries.get_item_static(key) {
-                if let Some(call) = id.as_u64().and_then(|id| self.calls.get(&id)) {
+                if let Some(call) = stored_id(&id).and_then(|id| self.calls.get(&id)) {
                     return Ok(Arc::clone(&call.args));
                 }
             }
@@ -126,12 +135,12 @@ impl<S> Blocks<S> {
         let entry = self.entries(block)?.pop(key);
         match entry {
             None => Ok(None),
-            Some(BagValue::Scalar(id)) => Ok(id.as_u64().and_then(|id| self.calls.remove(&id))),
+            Some(BagValue::Scalar(id)) => Ok(stored_id(&id).and_then(|id| self.calls.remove(&id))),
             // A dotted Bag path yielded a subtree instead of Python's (callback,args,kwargs).
             Some(BagValue::Bag(nested)) => {
                 for (_, leaf) in nested.get_leaves_static() {
                     if let BagValue::Scalar(id) = leaf {
-                        if let Some(id) = id.as_u64() {
+                        if let Some(id) = stored_id(id) {
                             self.calls.remove(&id);
                         }
                     }

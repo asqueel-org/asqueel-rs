@@ -221,8 +221,10 @@ impl<D: WriteDriver> WriteHooks<'_, Session<D>> {
             }
             for col in members(table, "columns") {
                 if let Some(genro_bag::Value::Scalar(default)) = col.attrs.get("default") {
-                    if !default.is_null() {
-                        record.entry(&col.label).or_insert_with(|| default.clone());
+                    if let Some(default) =
+                        crate::declaration::scalar_json(default).filter(|d| !d.is_null())
+                    {
+                        record.entry(&col.label).or_insert(default);
                     }
                 }
             }

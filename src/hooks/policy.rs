@@ -144,7 +144,7 @@ pub(super) fn sql_attribute_declared(col: &BagNode, name: &str) -> bool {
     ["", "pg_", "sqlite_"].iter().any(|prefix| {
         col.attrs
             .get(&format!("sql_{prefix}{name}"))
-            .is_some_and(|v| v != &genro_bag::Value::Scalar(Value::Null))
+            .is_some_and(|v| !v.is_null())
     })
 }
 

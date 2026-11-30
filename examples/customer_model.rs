@@ -16,6 +16,15 @@ fn main() -> Result<(), String> {
             ],
         ],
     ])?;
-    println!("{}", model.to_tytx()?);
+    println!(
+        "{}",
+        model
+            .to_tytx(
+                &asqueel::declaration::registry(),
+                genro_bag::genro_tytx::Transport::Json,
+                false
+            )?
+            .cast_str()
+    );
     Ok(())
 }

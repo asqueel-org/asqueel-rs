@@ -176,6 +176,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
         cases.push(json!({"record": record, "error": error, "events": customer.events.take(), "rows": rows}));
     }
-    println!("{}", json!({"source": source.to_tytx()?, "cases": cases}));
+    println!(
+        "{}",
+        json!({"source": source.to_tytx(&asqueel::declaration::registry(), genro_bag::genro_tytx::Transport::Json, false)?.cast_str(), "cases": cases})
+    );
     Ok(())
 }

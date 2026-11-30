@@ -4,7 +4,8 @@ use asqueel::{
     hooks::{Record, TriggerContext, WriteError},
     kw, PostgresSession, SessionError, Table,
 };
-use genro_bag::{wire::BagTypes, Bag};
+use genro_bag::genro_tytx::{Encoded, Transport};
+use genro_bag::Bag;
 use postgres::{Client, NoTls};
 use serde_json::{json, Value};
 use std::{
@@ -222,19 +223,22 @@ fn compare_postgres_writes() -> CallbackResult {
             && schema[6..].len() == 32
             && schema[6..].bytes().all(|b| b.is_ascii_hexdigit())
     );
-    let mut types = BagTypes::default();
-    types.register_subtype("X", "SqlSourceBag")?;
+    let registry = asqueel::declaration::registry();
     let mut traces = serde_json::Map::new();
     for (label, steps) in fixture["cases"].as_object().unwrap() {
         let case = Arc::new(Case {
-            source: types.from_tytx(
-                fixture[if label == "locked snapshot" {
-                    "guarded_source"
-                } else {
-                    "source"
-                }]
-                .as_str()
-                .unwrap(),
+            source: Bag::from_tytx(
+                &registry,
+                &Encoded::from(
+                    fixture[if label == "locked snapshot" {
+                        "guarded_source"
+                    } else {
+                        "source"
+                    }]
+                    .as_str()
+                    .unwrap(),
+                ),
+                Transport::Json,
                 true,
             )?,
             observer: Mutex::new(Client::connect(&dsn, NoTls)?),

@@ -18,6 +18,15 @@ fn main() -> Result<(), String> {
             ],
         ]],
     ])?;
-    println!("{}", source.to_tytx()?);
+    println!(
+        "{}",
+        source
+            .to_tytx(
+                &asqueel::declaration::registry(),
+                genro_bag::genro_tytx::Transport::Json,
+                false
+            )?
+            .cast_str()
+    );
     validate_references(&source)
 }

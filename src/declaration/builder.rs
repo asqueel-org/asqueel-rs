@@ -1,5 +1,5 @@
 //! Imperative handles over the same SqlSourceBag used by the declarative macro.
-use super::{attr, insert, members, source_bag, validate_references, GRAMMAR};
+use super::{attr, insert, members, scalar_json, source_bag, validate_references, GRAMMAR};
 use genro_bag::{Bag, BagNode, Value};
 use genro_toolbox::Kwargs;
 use serde_json::Value as Json;
@@ -133,7 +133,7 @@ impl TableBuilder<'_> {
             .filter_map(|(key, value)| {
                 let key = key.strip_prefix("col_")?;
                 match value {
-                    Value::Scalar(v) => Some((key.to_owned(), v.clone())),
+                    Value::Scalar(v) => Some((key.to_owned(), scalar_json(v)?)),
                     _ => None,
                 }
             })

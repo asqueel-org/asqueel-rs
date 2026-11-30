@@ -1,6 +1,7 @@
 //! tests/multihop_parity.py supplies the Python plan and the live PostgreSQL fixture.
 use asqueel::{kw, Error, Table};
-use genro_bag::wire::BagTypes;
+use genro_bag::genro_tytx::{Encoded, Transport};
+use genro_bag::Bag;
 use postgres::{types::Type, Client, NoTls};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -49,10 +50,14 @@ fn compare_python_plans_and_native_rows() -> Result<(), Box<dyn std::error::Erro
     let fixture: Fixture = serde_json::from_reader(std::fs::File::open(std::env::var(
         "ASQUEEL_RELATION_CASES",
     )?)?)?;
-    let mut types = BagTypes::default();
-    types.register_subtype("X", "SqlSourceBag")?;
+    let registry = asqueel::declaration::registry();
     for invalid in fixture.invalid {
-        let model = types.from_tytx(&invalid.source, true)?;
+        let model = Bag::from_tytx(
+            &registry,
+            &Encoded::from(invalid.source.as_str()),
+            Transport::Json,
+            true,
+        )?;
         let Err(err) = Table::from_source(&model, "app.customer") else {
             panic!("accepted invalid model: {}", invalid.name);
         };
@@ -69,7 +74,12 @@ fn compare_python_plans_and_native_rows() -> Result<(), Box<dyn std::error::Erro
             invalid.name
         );
     }
-    let source = types.from_tytx(&fixture.source, true)?;
+    let source = Bag::from_tytx(
+        &registry,
+        &Encoded::from(fixture.source.as_str()),
+        Transport::Json,
+        true,
+    )?;
     let sqlite = fixture.sqlite.map(rusqlite::Connection::open).transpose()?;
     let mut pg = if sqlite.is_none() {
         Some(Client::connect(&std::env::var("ASQUEEL_TEST_DSN")?, NoTls)?)
