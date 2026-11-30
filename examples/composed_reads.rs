@@ -114,10 +114,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = Map::new();
     for name in ["UNION", "UNION ALL", "INTERSECT", "EXCEPT"] {
         let query = match name {
-            "UNION" => billed() + buyers(),
-            "UNION ALL" => billed() | buyers(),
-            "INTERSECT" => billed() & buyers(),
-            _ => billed() - buyers(),
+            "UNION" => (billed() + buyers())?,
+            "UNION ALL" => (billed() | buyers())?,
+            "INTERSECT" => (billed() & buyers())?,
+            _ => (billed() - buyers())?,
         };
         output.insert(format!("set {name}"), connection.read(&query, true)?);
     }
@@ -125,7 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let small = invoice.sql_query(kw! {
         columns: "$who AS c", r#where: "$total<:t", sqlparams: kw! { t: 60 },
     });
-    let nested = ((billed() | buyers()) + small) & billed();
+    let nested = (((billed() | buyers())? + small)? & billed())?;
     output.insert("nested".into(), connection.read(&nested, false)?);
 
     let totals = invoice.sql_query(kw! { columns: "$who, SUM($total) AS total", group_by: "$who" });
@@ -135,12 +135,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     output.insert("grouped".into(), connection.read(&page, false)?);
 
-    let relation = (billed() + buyers()).query(kw! {
+    let relation = (billed() + buyers())?.query(kw! {
         columns: "$c, @c.name AS name, @c.@region_id.name AS region", order_by: "$c",
     });
     output.insert("relation".into(), connection.read(&relation, false)?);
 
-    let mixed = billed() | vendors();
+    let mixed = (billed() | vendors())?;
     output.insert(
         "ambiguous".into(),
         connection.read(&mixed.query(kw! { columns: "$c" }), false)?,
@@ -152,7 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     output.insert(
         "ambiguous navigation of three".into(),
         error(
-            (billed() + buyers() + vendors())
+            ((billed() + buyers())? + vendors())?
                 .query(kw! { columns: "@c.name AS name" })
                 .compiled(),
         ),
@@ -166,7 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         columns: "@invoice_id.who AS b", r#where: "$qty>:t", sqlparams: kw! { t: 3 },
         order_by: "$qty DESC", limit: 1,
     });
-    let branches = (top | heavy).query(kw! { columns: "$c", r#where: "$c IS NOT NULL" });
+    let branches = (top | heavy)?.query(kw! { columns: "$c", r#where: "$c IS NOT NULL" });
     output.insert("branches".into(), connection.read(&branches, true)?);
 
     let named = invoice.sql_query(kw! {
@@ -195,7 +195,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "ordered part alone".into(),
         connection.read(&ordered, false)?,
     );
-    let parts = (ordered | top).query(kw! { columns: "$c", order_by: "$c" });
+    let parts = (ordered | top)?.query(kw! { columns: "$c", order_by: "$c" });
     output.insert(
         "parts lose their order".into(),
         connection.read(&parts, false)?,

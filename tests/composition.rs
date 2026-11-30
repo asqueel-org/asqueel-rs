@@ -96,10 +96,10 @@ fn set_operators_keep_multiplicity_and_nulls() -> Result<(), Box<dyn std::error:
     let f = fixture()?;
     for operator in ["UNION", "UNION ALL", "INTERSECT", "EXCEPT"] {
         let query = match operator {
-            "UNION" => f.billed() + f.buyers(),
-            "UNION ALL" => f.billed() | f.buyers(),
-            "INTERSECT" => f.billed() & f.buyers(),
-            _ => f.billed() - f.buyers(),
+            "UNION" => (f.billed() + f.buyers())?,
+            "UNION ALL" => (f.billed() | f.buyers())?,
+            "INTERSECT" => (f.billed() & f.buyers())?,
+            _ => (f.billed() - f.buyers())?,
         };
         let reference = expected(
             &f.connection,
@@ -115,13 +115,56 @@ fn set_operators_keep_multiplicity_and_nulls() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// Python test_named_methods_compile_as_their_operators.
+#[test]
+fn named_methods_compile_as_their_operators() -> Result<(), Box<dyn std::error::Error>> {
+    let f = fixture()?;
+    for method in ["union", "union_all", "intersect", "except"] {
+        let (named, short) = match method {
+            "union" => (f.billed().union(f.buyers())?, (f.billed() + f.buyers())?),
+            "union_all" => (
+                f.billed().union_all(f.buyers())?,
+                (f.billed() | f.buyers())?,
+            ),
+            "intersect" => (
+                f.billed().intersect(f.buyers())?,
+                (f.billed() & f.buyers())?,
+            ),
+            _ => (f.billed().except(f.buyers())?, (f.billed() - f.buyers())?),
+        };
+        let (named, short) = (named.compiled()?, short.compiled()?);
+        assert_eq!(named.sql, short.sql, "{method}");
+        assert_eq!(
+            sorted(fetched(&f.connection, &named)),
+            sorted(fetched(&f.connection, &short)),
+            "{method}"
+        );
+    }
+    Ok(())
+}
+
+/// Python `_combine` raises ValueError for queries of two sessions.
+#[test]
+fn set_operations_refuse_queries_of_two_sessions() -> Result<(), Box<dyn std::error::Error>> {
+    let f = fixture()?;
+    let other =
+        QueryEnvironment::default().table(&composed::model("sqlite", None)?, "app.invoice")?;
+    let foreign = other.sql_query(kw! { columns: "$who AS c" });
+    let error = f.billed().union(foreign).err().expect("two sessions");
+    assert_eq!(
+        error.to_string(),
+        "Set operations require queries on the same session"
+    );
+    Ok(())
+}
+
 #[test]
 fn nested_set_operations_follow_the_operator_grouping() -> Result<(), Box<dyn std::error::Error>> {
     let f = fixture()?;
     let small = f.invoice.sql_query(kw! {
         columns: "$who AS c", r#where: "$total<:t", sqlparams: kw! { t: 60 },
     });
-    let query = ((f.billed() | f.buyers()) + small) & f.billed();
+    let query = (((f.billed() | f.buyers())? + small)? & f.billed())?;
     let reference = expected(
         &f.connection,
         &format!(
@@ -161,7 +204,7 @@ fn query_on_a_grouped_query_filters_orders_and_limits() -> Result<(), Box<dyn st
 #[test]
 fn relation_after_a_set_operation_and_one_more_step() -> Result<(), Box<dyn std::error::Error>> {
     let f = fixture()?;
-    let query = (f.billed() + f.buyers()).query(kw! {
+    let query = (f.billed() + f.buyers())?.query(kw! {
         columns: "$c, @c.name AS name, @c.@region_id.name AS region", order_by: "$c",
     });
     let reference = expected(
@@ -182,7 +225,7 @@ fn ambiguous_position_stays_readable_and_refuses_navigation(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let f = fixture()?;
     let vendors = || f.invoice.sql_query(kw! { columns: "$vendor AS v" });
-    let mixed = f.billed() | vendors();
+    let mixed = (f.billed() | vendors())?;
     let reference = expected(
         &f.connection,
         "SELECT * FROM (SELECT who AS c FROM invoice) AS a UNION ALL \
@@ -206,7 +249,7 @@ fn ambiguous_position_stays_readable_and_refuses_navigation(
         );
     };
     refused(mixed);
-    refused(f.billed() + f.buyers() + vendors());
+    refused(((f.billed() + f.buyers())? + vendors())?);
     Ok(())
 }
 
@@ -221,7 +264,7 @@ fn each_branch_keeps_its_order_limit_and_parameters() -> Result<(), Box<dyn std:
         columns: "@invoice_id.who AS b", r#where: "$qty>:t", sqlparams: kw! { t: 3 },
         order_by: "$qty DESC", limit: 1,
     });
-    let query = (top | heavy).query(kw! { columns: "$c", r#where: "$c IS NOT NULL" });
+    let query = (top | heavy)?.query(kw! { columns: "$c", r#where: "$c IS NOT NULL" });
     let reference = expected(
         &f.connection,
         "SELECT * FROM (SELECT * FROM (SELECT who AS c FROM invoice WHERE total > 40 \
@@ -270,7 +313,7 @@ fn parts_lose_their_order_unless_a_limit_needs_it() -> Result<(), Box<dyn std::e
     let top = f
         .invoice
         .sql_query(kw! { columns: "$who AS c", order_by: "$total DESC", limit: 2 });
-    let composed = (ordered.clone() | top).query(kw! { columns: "$c", order_by: "$c" });
+    let composed = (ordered.clone() | top)?.query(kw! { columns: "$c", order_by: "$c" });
     let compiled = composed.compiled()?;
     // The limited part and the outer query.
     assert_eq!(compiled.sql.matches("ORDER BY").count(), 2);
@@ -312,7 +355,7 @@ fn postgres_compiler_forms() -> Result<(), Box<dyn std::error::Error>> {
     let invoice = environment.table(&source, "app.invoice")?;
     let customer = environment.table(&source, "app.customer")?;
     let billed = invoice.sql_query(kw! { columns: "$who AS c" });
-    let union = (billed.clone() + billed.clone()).plan()?.sql;
+    let union = (billed.clone() + billed.clone())?.plan()?.sql;
     assert!(
         union.starts_with("(SELECT") && union.contains(") UNION (SELECT"),
         "{union}"

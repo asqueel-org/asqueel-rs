@@ -49,12 +49,44 @@ impl<'t> SqlQuery<'t> {
         }
     }
 
-    fn combine(self, other: Self, operation: &'static str) -> Self {
-        SqlQuery {
+    /// Python `_combine`. The Rust type of `other` replaces the TypeError for a
+    /// value that is not a query. The session of a Rust table is its
+    /// `QueryEnvironment` and its dialect: Python compares `self.db is other.db`.
+    fn combine(self, other: Self, operation: &'static str) -> Result<Self, Error> {
+        if !self.table.environment.same(&other.table.environment)
+            || self.table.dialect != other.table.dialect
+        {
+            return Err(Error::Composition(
+                "Set operations require queries on the same session".into(),
+            ));
+        }
+        Ok(SqlQuery {
             table: self.table,
             options: Vec::new(),
             source: Source::Set(operation, Box::new(self), Box::new(other)),
-        }
+        })
+    }
+
+    /// The rows of both queries without duplicates (`UNION`); short form `self + other`.
+    pub fn union(self, other: Self) -> Result<Self, Error> {
+        self.combine(other, "UNION")
+    }
+
+    /// Python `unionAll`. The rows of both queries with all duplicates
+    /// (`UNION ALL`); short form `self | other`.
+    pub fn union_all(self, other: Self) -> Result<Self, Error> {
+        self.combine(other, "UNION ALL")
+    }
+
+    /// The rows that both queries return (`INTERSECT`); short form `self & other`.
+    pub fn intersect(self, other: Self) -> Result<Self, Error> {
+        self.combine(other, "INTERSECT")
+    }
+
+    /// Python `except_`. The rows of this query that `other` does not return
+    /// (`EXCEPT`); short form `self - other`.
+    pub fn except(self, other: Self) -> Result<Self, Error> {
+        self.combine(other, "EXCEPT")
     }
 
     /// The named SELECT plan before the adapter prepares literal values.
@@ -87,35 +119,37 @@ impl<'t> SqlQuery<'t> {
     }
 }
 
-/// `a + b` is UNION.
+// The operators are the short form of the named methods, as in Python.
+
+/// `a + b` is `a.union(b)`.
 impl<'t> std::ops::Add for SqlQuery<'t> {
-    type Output = SqlQuery<'t>;
+    type Output = Result<SqlQuery<'t>, Error>;
     fn add(self, other: Self) -> Self::Output {
-        self.combine(other, "UNION")
+        self.union(other)
     }
 }
 
-/// `a | b` is UNION ALL.
+/// `a | b` is `a.union_all(b)`.
 impl<'t> std::ops::BitOr for SqlQuery<'t> {
-    type Output = SqlQuery<'t>;
+    type Output = Result<SqlQuery<'t>, Error>;
     fn bitor(self, other: Self) -> Self::Output {
-        self.combine(other, "UNION ALL")
+        self.union_all(other)
     }
 }
 
-/// `a & b` is INTERSECT.
+/// `a & b` is `a.intersect(b)`.
 impl<'t> std::ops::BitAnd for SqlQuery<'t> {
-    type Output = SqlQuery<'t>;
+    type Output = Result<SqlQuery<'t>, Error>;
     fn bitand(self, other: Self) -> Self::Output {
-        self.combine(other, "INTERSECT")
+        self.intersect(other)
     }
 }
 
-/// `a - b` is EXCEPT.
+/// `a - b` is `a.except(b)`.
 impl<'t> std::ops::Sub for SqlQuery<'t> {
-    type Output = SqlQuery<'t>;
+    type Output = Result<SqlQuery<'t>, Error>;
     fn sub(self, other: Self) -> Self::Output {
-        self.combine(other, "EXCEPT")
+        self.except(other)
     }
 }
 
@@ -527,13 +561,6 @@ impl<C: QueryCompiler + ?Sized> Scopes<'_, C> {
         }
         let inner = match &query.source {
             Source::Set(operation, first, second) => {
-                if !first.table.environment.same(&second.table.environment)
-                    || first.table.dialect != second.table.dialect
-                {
-                    return Err(Error::Composition(
-                        "Set operations require queries on the same session".into(),
-                    ));
-                }
                 let (left, right) = (self.render(first, true)?, self.render(second, true)?);
                 let fields = set_fields(&left.fields, &right.fields)?;
                 let mut origins = IndexSet::new();
