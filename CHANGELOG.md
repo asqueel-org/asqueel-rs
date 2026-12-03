@@ -6,9 +6,10 @@ All notable changes to asqueel (Rust) are recorded here. The format follows
 
 ## [Unreleased]
 
-## [0.1.0] — 2026-11-30
+## [0.10.0] — 2026-12-03
 
-First release on crates.io. The crate is a translation of Python asqueel. The
+First release on crates.io. The version number follows the minor version of
+Python asqueel. The crate is a translation of Python asqueel. The
 [parity audit](https://github.com/asqueel-org/asqueel-rs/blob/develop/docs/parity-audit.md) lists what it covers and the known gaps.
 
 ### Added
