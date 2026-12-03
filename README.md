@@ -131,6 +131,17 @@ survives closing the connection. Reusing the destination replaces it atomically.
 Python and Rust can open each other's snapshots. Python's
 `cleanup_cached_tables(owner=...)` also recognizes snapshots created here.
 
+A cached selection also supports `sort(&mut cache_db, Some("id DESC"))` and
+`search(&mut cache_db, Some("two words"))`. Search matches every word across text
+columns, ignoring case; `%` and `_` are literal. Sorting accepts result-column
+names, ASC/DESC and optional NULLS FIRST/LAST. Both retain the other operation;
+pass `None` to clear one. Search returns the filtered row count. The materialized
+result remains unchanged: an indexed ordering table supplies the current window.
+`asqueel::cached_fetch::cleanup(&mut cache_db, owner)` drops that owner's snapshots
+and returns their number. The connection must permit cache DDL in `_asql_`;
+this does not require writes to business tables. Window reads hold a shared catalog
+lock; replacement and sorting take an exclusive lock within their transaction.
+
 The parity test uses the sibling Python test environment, an explicit
 `ASQUEEL_TEST_DSN` with permission to create disposable databases, and isolated
 fixtures. It compares complete rows and measures server-to-Rust bytes during

@@ -28,3 +28,6 @@ Python asqueel. The crate is a translation of Python asqueel. The
   `union_all`, `intersect` and `except`, with the operators `+`, `|`, `&`, `-`.
 - Cached fetch: a named PostgreSQL snapshot that Python and Rust can both open.
 - Deferred calls: a per-connection queue that runs at commit, as in Python.
+- Cached selections on PostgreSQL have `sort` and `search`. `sort` orders the
+  stored rows by result columns. `search` keeps the rows whose text columns
+  contain every word. `cached_fetch::cleanup` removes the stored rows of an owner.
