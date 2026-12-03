@@ -234,3 +234,155 @@ impl CachedSelection<'_> {
         Ok(rows)
     }
 }
+impl CachedSelection<'_> {
+    /// Replace the order over result columns; None restores materialization order.
+    /// Accepts column names with ASC/DESC and optional NULLS FIRST/LAST.
+    pub fn sort(&self, client: &mut Client, order: Option<&str>) -> Result<i64, CacheError> {
+        if order.is_some_and(|s| s.trim().is_empty()) {
+            return Err(CacheError::Invalid("Use None to clear sorting".into()));
+        }
+        self.rebuild(client, Some(order), None)
+    }
+    /// Match every word case-insensitively across text columns; wildcards are literal.
+    pub fn search(&self, client: &mut Client, seed: Option<&str>) -> Result<i64, CacheError> {
+        if seed.is_some_and(|s| s.trim().is_empty()) {
+            return Err(CacheError::Invalid("Use None to clear searching".into()));
+        }
+        self.rebuild(client, None, Some(seed))
+    }
+    fn rebuild(
+        &self,
+        client: &mut Client,
+        order: Option<Option<&str>>,
+        seed: Option<Option<&str>>,
+    ) -> Result<i64, CacheError> {
+        let mut tx = client.transaction()?;
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            &[&self.dest.key],
+        )?;
+        let row=tx.query_opt("SELECT tablename,sqltable,rowcount,sort_order_by,search_seed FROM _asql_._asql_cached_fetch WHERE id=$1 FOR UPDATE",&[&self.dest.key])?.ok_or_else(||CacheError::Invalid("Unknown cache".into()))?;
+        if row.get::<_, &str>(0) != self.table.model.fullname {
+            return Err(CacheError::Invalid("Cache belongs to another table".into()));
+        }
+        let result_name: String = row.get(1);
+        let mut total: i64 = row.get(2);
+        let old_order: Option<String> = row.get(3);
+        let old_seed: Option<String> = row.get(4);
+        let order = order.unwrap_or(old_order.as_deref());
+        let seed = seed.unwrap_or(old_seed.as_deref());
+        let fields=tx.query("SELECT a.attname,t.typcategory='S' FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_type t ON t.oid=a.atttypid WHERE n.nspname='_asql_' AND c.relname=$1 AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum",&[&result_name])?;
+        let names = fields
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect::<Vec<_>>();
+        let mut ordering = Vec::new();
+        if let Some(order) = order {
+            for part in order.split(',') {
+                let words = part.split_whitespace().collect::<Vec<_>>();
+                if words.is_empty() {
+                    return Err(CacheError::Invalid("Invalid sort column".into()));
+                }
+                let field = words[0].trim_matches('"');
+                if !names.iter().any(|name| name == field) {
+                    return Err(CacheError::Invalid("Unknown sort column".into()));
+                }
+                let mut item = ident(field)?;
+                let mut pos = 1;
+                if words.get(pos).is_some_and(|w| {
+                    w.eq_ignore_ascii_case("ASC") || w.eq_ignore_ascii_case("DESC")
+                }) {
+                    item.push(' ');
+                    item.push_str(&words[pos].to_uppercase());
+                    pos += 1;
+                }
+                if pos < words.len() {
+                    if words.len() != pos + 2
+                        || !words[pos].eq_ignore_ascii_case("NULLS")
+                        || !["FIRST", "LAST"].contains(&words[pos + 1].to_uppercase().as_str())
+                    {
+                        return Err(CacheError::Invalid("Invalid cached sort".into()));
+                    }
+                    item.push_str(&format!(" NULLS {}", words[pos + 1].to_uppercase()));
+                }
+                ordering.push(item);
+            }
+        }
+        ordering.push("_rowidx".into());
+        let mut conditions = Vec::new();
+        let mut values = Vec::<String>::new();
+        if let Some(seed) = seed {
+            let text = fields
+                .iter()
+                .filter(|r| r.get::<_, bool>(1))
+                .map(|r| Ok(format!("COALESCE({},'')", ident(r.get(0))?)))
+                .collect::<Result<Vec<_>, crate::Error>>()?
+                .join(" || ' ' || ");
+            if text.is_empty() {
+                return Err(CacheError::Invalid("No text column to search".into()));
+            }
+            for token in seed.split_whitespace() {
+                values.push(format!(
+                    "%{}%",
+                    token
+                        .replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_")
+                ));
+                conditions.push(format!("({text}) ILIKE ${} ESCAPE '\\'", values.len()));
+            }
+        }
+        let sort_name = self.dest.physical_name('s');
+        let sort = qualified(&sort_name)?;
+        tx.batch_execute(&format!("DROP TABLE IF EXISTS {sort}"))?;
+        let active = order.is_some() || seed.is_some();
+        if active {
+            let result = qualified(&result_name)?;
+            let where_clause = if conditions.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", conditions.join(" AND "))
+            };
+            let sql=format!("CREATE UNLOGGED TABLE {sort} AS SELECT _rowidx,row_number() OVER (ORDER BY {}) - 1 AS _sortidx FROM {result}{where_clause}",ordering.join(", "));
+            let params = values
+                .iter()
+                .map(|v| v as &(dyn ToSql + Sync))
+                .collect::<Vec<_>>();
+            tx.execute(&sql, &params)?;
+            tx.batch_execute(&format!("CREATE UNIQUE INDEX ON {sort} (_sortidx)"))?;
+            total = tx
+                .query_one(&format!("SELECT count(*) FROM {sort}"), &[])?
+                .get(0);
+        }
+        let sorted = active.then_some(sort_name);
+        tx.execute("UPDATE _asql_._asql_cached_fetch SET sort_sqltable=$2,sort_order_by=$3,search_seed=$4 WHERE id=$1",&[&self.dest.key,&sorted,&order,&seed])?;
+        tx.commit()?;
+        Ok(total)
+    }
+}
+
+/// Drop this application's owner-scoped snapshots on page close/reset.
+pub fn cleanup(client: &mut Client, owner: &str) -> Result<usize, CacheError> {
+    let validation = format!("{owner}:cleanup");
+    Destination::parse(&validation)?;
+    let mut tx = client.transaction()?;
+    let rows=tx.query("DELETE FROM _asql_._asql_cached_fetch WHERE owner=$1 RETURNING name,sqltable,sort_sqltable",&[&owner])?;
+    for row in &rows {
+        let name: String = row.get(0);
+        let key = format!("{owner}:{name}");
+        let dest = Destination::parse(&key)?;
+        let table: String = row.get(1);
+        let sort: Option<String> = row.get(2);
+        if table != dest.physical_name('p')
+            || sort.as_ref().is_some_and(|s| *s != dest.physical_name('s'))
+        {
+            return Err(CacheError::Invalid("Unexpected cache table".into()));
+        }
+        if let Some(sort) = sort {
+            tx.batch_execute(&format!("DROP TABLE IF EXISTS {}", qualified(&sort)?))?;
+        }
+        tx.batch_execute(&format!("DROP TABLE IF EXISTS {}", qualified(&table)?))?;
+    }
+    tx.commit()?;
+    Ok(rows.len())
+}
