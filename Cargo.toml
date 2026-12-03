@@ -1,10 +1,15 @@
 [package]
 name = "asqueel"
-version = "0.1.0"
+version = "0.10.0"
 edition = "2021"
 license = "Apache-2.0"
-publish = false
 description = "Rust port of the Asqueel model-driven SQL compiler"
+repository = "https://github.com/asqueel-org/asqueel-rs"
+readme = "README.md"
+keywords = ["sql", "orm", "postgresql", "sqlite", "query-builder"]
+categories = ["database"]
+# Tests, examples and docs need fixtures or sibling checkouts. They stay in the repository.
+exclude = [".github/", ".coverage", "tests/", "docs/", "examples/"]
 
 [dependencies]
 uuid = { version = "1", features = ["v4"] }
