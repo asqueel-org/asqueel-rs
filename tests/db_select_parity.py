@@ -58,7 +58,7 @@ def check(db):
     for key in (0, 1, 999):
         rows = compare(["lookup", str(key)], [] if key == 999 else [key], _id=key)
         if rows:
-            assert rows[0]["_state_name"] == ("Italia" if key else None)
+            assert rows[0]["_at_state_name"] == ("Italia" if key else None)
 
     cases = [
         ("", True, 2, [0, 5]), ("Al", True, 2, [1, 2]), ("al", False, 5, [3]),
