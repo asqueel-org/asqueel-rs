@@ -115,7 +115,7 @@ def run(db, tmp):
 
     fields, order = "$id, " + BUYER, BUYER + ", $id"
     all_rows = case("unfiltered", fields, order, 2)
-    label = "_invoice_id__customer_id_name"
+    label = "_at_invoice_id_at_customer_id_name"
     assert [(row["id"], row[label]) for row in all_rows] == [
         (1, "Ada"), (2, "Ada"), (3, "O'Neil"), (4, None), (5, None), (6, None)]
     for who, ids in [("Ada", [1, 2]), ("O'Neil", [3]), ("missing", []), (None, [])]:

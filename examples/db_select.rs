@@ -103,7 +103,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "id": row.try_get::<_, i32>("id")?,
             "account_name": row.try_get::<_, String>("account_name")?,
             "suburb": row.try_get::<_, Option<String>>("suburb")?,
-            "_state_name": row.try_get::<_, Option<String>>("_state_name")?,
+            "_at_state_name": row.try_get::<_, Option<String>>("_at_state_name")?,
         }));
     }
     println!("{}", json!(result));

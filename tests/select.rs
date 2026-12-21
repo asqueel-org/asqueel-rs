@@ -146,7 +146,7 @@ fn join_aliases_follow_the_foreign_key_and_are_local_to_each_select() {
     let rows = both.fetch(&db).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(
-        rows[0]["_payer_name"],
+        rows[0]["_at_payer_name"],
         rusqlite::types::Value::Text("Bea".into())
     );
 

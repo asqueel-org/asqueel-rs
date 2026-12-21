@@ -320,7 +320,12 @@ impl<'a> SelectContext<'a> {
 
     /// Expand formula dependencies in the same join context as direct references.
     fn resolve_field(&mut self, expression: &str) -> Result<(String, String), Error> {
-        let label = expression.trim_start_matches('$').replace(['@', '.'], "_");
+        // Python _projection_names.path_name keeps each relation hop distinct.
+        let label = expression
+            .trim_start_matches('$')
+            .replace(".@", "@")
+            .replace('@', "_at_")
+            .replace('.', "_");
         let mut reference = expression.to_owned();
         let mut model = self.root;
         let mut alias = 0;
@@ -1131,3 +1136,6 @@ impl<'a> SelectContext<'a> {
         self.joins.insert(JoinKey::Lateral(id), join);
     }
 }
+
+#[cfg(test)]
+mod projection_tests;
