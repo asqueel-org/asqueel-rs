@@ -79,6 +79,24 @@ impl TableModel {
 }
 
 impl Table {
+    // A host may defer dynamic definitions until Rust actually resolves the
+    // target. No SQL or relation syntax needs to be interpreted in the host.
+    pub(crate) fn require_columns(&self, table: &str) -> Result<(), Error> {
+        if self
+            .methods
+            .as_ref()
+            .and_then(|all| all.get(table))
+            .is_some_and(|m| m.contains_key("@pending_columns"))
+        {
+            return Err(Error::MissingModelInput {
+                table: table.into(),
+                method: "@columns".into(),
+                reason: Box::new(Error::Query("Dynamic columns are pending".into())),
+            });
+        }
+        Ok(())
+    }
+
     /// Attach explicit model inputs. Missing method values are reported with
     /// their exact scope, so a host can supply only the declarations in use.
     pub fn with_application_inputs(mut self, inputs: ApplicationInputs) -> Result<Self, Error> {

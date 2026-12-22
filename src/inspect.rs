@@ -3,6 +3,12 @@ mod asql_grammar;
 #[path = "sql_lexer.rs"]
 mod sql_parameters;
 use sql_parameters::word;
+
+// The standalone inspector has no model layer. Match the model's ASCII identifiers.
+fn symbol(name: &str) -> bool {
+    name.is_ascii() && word(name) && !name.starts_with(|c: char| c.is_ascii_digit())
+}
+
 include!(concat!(env!("OUT_DIR"), "/asql_modules.rs"));
 #[derive(Debug)]
 enum Error {
@@ -189,4 +195,14 @@ fn main() -> std::io::Result<()> {
         print!("{line}");
     }
     Ok(())
+}
+
+#[test]
+fn inspect_qualified_environment_fallback() {
+    let text = "#ENV(label,app.line)";
+    let nodes = asql_grammar::parse(text, "columns").unwrap().children;
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].text(text), text);
+    assert!(!symbol("2line"));
+    assert!(!symbol("città"));
 }

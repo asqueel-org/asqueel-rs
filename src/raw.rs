@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 pub type PostgresColumns = (String, String, Option<String>, Vec<String>);
 
 pub struct RawCompiler {
-    source: Bag,
+    source: std::sync::Arc<Bag>,
+    application: Option<crate::ApplicationInputs>,
     tables: BTreeMap<String, Table>,
     dialect: &'static str,
 }
@@ -190,7 +191,8 @@ impl RawCompiler {
             Dialect::Mssql => "mssql",
         };
         Ok(Self {
-            source,
+            source: source.into(),
+            application: None,
             tables: BTreeMap::new(),
             dialect,
         })
@@ -237,6 +239,10 @@ impl RawCompiler {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(e) => {
                         let t = Table::from_source(&self.source, e.key())?.into_raw_sql();
+                        let t = match &self.application {
+                            Some(inputs) => t.with_application_inputs(inputs.clone())?,
+                            None => t,
+                        };
                         e.insert(t)
                     }
                 };
@@ -312,6 +318,38 @@ impl RawCompiler {
 
     /// Return a named plan for adapter preparation in the embedding language.
     pub fn compile(&mut self, request: Value) -> Result<Value, Error> {
+        // A trusted host supplies lifecycle data separately from user query options.
+        if let Some(record) = request.get("record_plan") {
+            if self.dialect != "sqlite" || request.as_object().unwrap().len() != 1 {
+                return Err(Error::Query(
+                    "Expected an isolated SQLite record plan".into(),
+                ));
+            }
+            return crate::record_plan::compile(record.clone());
+        }
+        if let Some(inputs) = request.get("application_inputs") {
+            let mut req = request.clone();
+            req.as_object_mut().unwrap().remove("application_inputs");
+            let mut isolated = Self {
+                source: self.source.clone(),
+                tables: BTreeMap::new(),
+                dialect: self.dialect,
+                application: Some(
+                    serde_json::from_value(inputs.clone())
+                        .map_err(|e| Error::InvalidModel(e.to_string()))?,
+                ),
+            };
+            return match isolated.compile(req) {
+                Err(Error::MissingModelInput {
+                    table,
+                    method,
+                    reason,
+                }) => Ok(
+                    json!({"error":reason.to_string(),"missing_input":{"table":table,"method":method}}),
+                ),
+                result => result,
+            };
+        }
         let (query, count) = self.resolve(request)?;
         let p = query.read_plan(count)?;
         let scopes = p

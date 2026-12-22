@@ -23,6 +23,13 @@ pub fn registry() -> genro_bag::genro_tytx::Registry {
         None,
     )
     .expect("a new registry has no SqlSourceBag");
+    genro_bag::genro_tytx::register_subtype(
+        &mut registry,
+        "X",
+        BagClass::subclass("SourceBag", "X").cls(),
+        None,
+    )
+    .expect("a new registry has no SourceBag");
     registry
 }
 

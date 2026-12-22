@@ -1,5 +1,5 @@
 //! One SELECT shares its relation aliases across projection, filter and ordering.
-use crate::{ident, sqlite, symbol, CompiledQuery, Error, Formula, Table, TableModel};
+use crate::{ident, symbol, CompiledQuery, Error, Formula, Table, TableModel};
 use indexmap::{map::Entry, IndexMap};
 use regex::Regex;
 use serde_json::Value;
@@ -210,8 +210,8 @@ impl<'a> SelectContext<'a> {
     fn bind_inputs(&self, sql: &str) -> Result<(), Error> {
         for m in crate::sql_parameters::parameter_matches(sql, self.table.dialect, None) {
             if let Some(value) = self.bindings.params.borrow().get(&sql[m.start + 1..m.end]) {
-                if !value.is_array() {
-                    sqlite::scalar(&sql[m.start + 1..m.end], value)?;
+                if value.is_object() || (value.is_number() && !value.is_i64() && !value.is_f64()) {
+                    return Err(Error::Parameter(sql[m.start + 1..m.end].into()));
                 }
             }
         }
@@ -301,6 +301,7 @@ impl<'a> SelectContext<'a> {
             self.nested_edges.insert((basealias, edge), alias);
         }
         let target_table = self.table.relation_target(&node.target.table)?;
+        self.table.require_columns(&target_table.fullname)?;
         // Python _check_relation_store.
         if node.switches_store {
             return Err(Error::UnsupportedFeature(format!(
@@ -1706,6 +1707,7 @@ impl<'a> SelectContext<'a> {
     ) -> Result<String, Error> {
         let owner_alias = format!("{}{alias}", self.alias_prefix);
         let target = self.table.relation_target(&definition.table)?;
+        self.table.require_columns(&target.fullname)?;
         let mut child = SelectContext::new(
             self.table,
             target,
