@@ -23,6 +23,7 @@ with tempfile.TemporaryDirectory() as tmp:
         out.write("""
 pub fn isolated_count_probe() {
     use asql_grammar::parse;
+    std::fs::write("probe-output-dir", env!("OUT_DIR")).unwrap();
     assert_eq!(parse("@r.count()", "columns").is_ok(),
                std::env::var("OPTIONAL_COUNT").unwrap() == "yes");
     assert!(parse("@r.count($x)", "columns").is_ok());
@@ -51,10 +52,16 @@ pub fn isolated_count_probe() {
         else:
             assert result.returncode == 0, result.stdout
 
+    def output_dir():
+        # Cargo can change its intermediate layout. Ask the actual probe.
+        path = Path((crate / "probe-output-dir").read_text()).resolve()
+        assert path.is_relative_to(crate.resolve()), path
+        return path
+
     def artifacts():
-        (out,) = (crate / "target/debug/build").glob("asqueel-*/out/asql.par")
+        out = output_dir()
         return {
-            name: (out.parent / name).read_bytes()
+            name: (out / name).read_bytes()
             for name in (
                 "asql.par", "terminals.rs", "asql_parser.rs",
                 "asql_grammar_trait.rs", "node_kind.rs",
@@ -67,8 +74,7 @@ pub fn isolated_count_probe() {
     # Removing just the temporary outputs forces a real rebuild. Comparing an
     # untouched Cargo cache would not establish deterministic code generation.
     for name in before:
-        for path in (crate / "target/debug/build").glob(f"asqueel-*/out/{name}"):
-            path.unlink()
+        (output_dir() / name).unlink()
     grammar.touch()
     run("yes")
     repeated = artifacts()
