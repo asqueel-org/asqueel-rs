@@ -1,0 +1,80 @@
+/* Clauses */
+columns       ::= projection ("," projection)*
+projection    ::= "*" | bundle | bag | expression alias?
+alias         ::= "AS" (WORD | QUOTED_NAME)
+where         ::= expression
+having        ::= expression
+group_by      ::= expression ("," expression)*
+order_by      ::= sort ("," sort)*
+sort          ::= term ("NULLS" ("FIRST" | "LAST"))?
+term          ::= expression ("ASC" | "DESC")?
+formula       ::= expression
+
+/* Expressions */
+expression    ::= atom+
+atom          ::= reference | parameter | owner | exists | scalar | choice
+                | template | environment | named_query | filter | search
+                | score | SQL_TOKEN | "(" arguments? ")"
+arguments     ::= expression ("," expression)*
+reference     ::= field | related
+field         ::= "$" WORD
+related       ::= path "." FIELD_NAME
+path          ::= edge ("." edge)*
+edge          ::= "@" WORD
+parameter     ::= ":" WORD
+owner         ::= "#THIS." (WORD | related)
+named_query   ::= "#" QUERY_NAME
+
+/* Collections */
+exists        ::= path ".exists" "(" expression? ")"
+scalar        ::= path "." scalar_call
+scalar_call   ::= "count" "(" operand? ")" | numeric "(" operand ")"
+numeric       ::= "sum" | "avg" | "min" | "max"
+operand       ::= "DISTINCT"? expression
+choice        ::= path "." selector "." result
+result        ::= WORD | related | choice | scalar
+selector      ::= ("@min" | "@max") "(" terms ")"
+                | "@" "(" options? ")"
+terms         ::= term ("," term)*
+options       ::= option ("," option)*
+option        ::= ("condition" "=")? (expression | STRING | QUOTED_NAME)
+                | "order_by" "=" (terms | STRING | QUOTED_NAME)
+                | "limit" "=" "1"
+
+/* Projections */
+bundle        ::= path ordering? bundle_name "(" item ("," item)* ")"
+bundle_name   ::= ".aggregate"
+ordering      ::= ".order_by" "(" (STRING | QUOTED_NAME) ")"
+item          ::= measure | pivot
+measure       ::= "count" "(" ")" alias?
+                | numeric "(" value ("," value)* ")" alias?
+                | "join" "(" expression "," expression ("," expression)? ")" alias?
+                | ("to_json" | "to_xml") "(" columns? ")" alias?
+value         ::= expression alias?
+pivot         ::= "pivot" "=" "(" dimension "," domain ")"
+dimension     ::= reference | "EXTRACT" "(" part "FROM" reference ")"
+part          ::= "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND"
+domain        ::= "[" (integer ":" integer | integers | labels) "]"
+integers      ::= integer ("," integer)*
+integer       ::= "-"? DIGITS
+labels        ::= LABEL ("," LABEL)*
+
+/* Macros */
+filter        ::= "#IN_RANGE" "(" bound "," bound "," bound ")"
+                | "#PERIOD" "(" simple "," ":"? WORD ")"
+simple        ::= reference | WORD
+bound         ::= simple | parameter
+bag           ::= ("#BAG" | "#BAGCOLS") "(" simple ")" ("AS" WORD)?
+environment   ::= "#ENV(" ENV_KEY ("," ENV_KEY)? ")"
+template      ::= "#TEMPLATE" "(" STRING ("," expression "AS" WORD)* ")"
+
+/* PostgreSQL */
+search        ::= "#TSQUERY" channel? "(" reference "," input ("," input)? ")"
+                | "#VECQUERY" channel? "(" reference "," input ")"
+input         ::= reference | parameter
+channel       ::= "_" WORD
+score         ::= "#VECRANK" channel?
+                | "#TSRANK" channel? ("(" rank_args? ")")?
+                | "#TSHEADLINE" channel? "(" reference ("," STRING)? ")"
+rank_args     ::= DIGITS | weights ("," DIGITS)?
+weights       ::= "[" NUMBER "," NUMBER "," NUMBER "," NUMBER "]"

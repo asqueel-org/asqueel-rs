@@ -10,7 +10,8 @@ fn groups_resume_in_order_after_a_rejected_member_and_keep_their_defaults() -> R
     assert!(table.colgroup("invalid", kw! {col_notnull: 12}).is_err());
     let mut cc = table.colgroup("address", kw! {col_dtype: "T"})?;
     cc.column("street", kw! {})?;
-    assert!(cc.column("street", kw! {}).is_err());
+    cc.column("street", kw! {})?;
+    assert!(cc.column("street", kw! {dtype:"I"}).is_err());
     cc.column("city", kw! {})?;
     table.column("email", kw! {})?;
     assert!(table.colgroup("address", kw! {col_dtype: "I"}).is_err());
@@ -136,6 +137,10 @@ fn selector_rejects_invalid_limit_and_search_option() {
         .unwrap()
         .sql
         .contains("LIMIT"));
+    let unpaged = table
+        .query(kw! {columns:"$name", limit:false, offset:false})
+        .unwrap();
+    assert!(!unpaged.sql.contains("LIMIT") && !unpaged.sql.contains("OFFSET"));
     // Python query has no search argument.
     assert!(table
         .query(kw! { columns: "$name", search: kw! { fields: "$name", prefix: "x" } })
@@ -200,7 +205,7 @@ fn invoice_table_order_and_join_bindings_work_in_the_native_builder(
                         INSERT INTO customers VALUES (1), (2);
                         INSERT INTO bills VALUES (1, 1), (2, 1);",
     )?;
-    let columns = "@invoices.aggr(join($id, :sep) AS ids)";
+    let columns = "@invoices.aggregate(join($id, :sep) AS ids)";
     let plan =
         customers.query(kw! {columns: columns, sqlparams: kw! {sep: ":"}, order_by: "$id"})?;
     assert_eq!(
@@ -216,6 +221,13 @@ fn invoice_table_order_and_join_bindings_work_in_the_native_builder(
             .query(kw! {columns: columns, sqlparams: kw! {sep: ",", extra: "?"}})?
             .params["extra"],
         "?"
+    );
+    let raw = customers.into_raw_sql();
+    let ordered = "@invoices.order_by('$id').aggregate(join($id, :sep) AS ids)";
+    let plan = raw.query(kw! {columns: ordered, sqlparams: kw! {sep: ":"}, order_by: "$id"})?;
+    assert_eq!(
+        plan.query_sqlite(&conn, |r| r.get::<_, String>(0))?,
+        ["1:2", ""]
     );
     Ok(())
 }
@@ -245,8 +257,8 @@ fn inverse_json_wildcard_skips_bag_columns_and_includes_static_formulas(
     let conn = rusqlite::Connection::open_in_memory()?;
     conn.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, parent INTEGER, payload BLOB, amount INTEGER);
                         INSERT INTO entries VALUES (1, NULL, NULL, 0), (2, 1, NULL, 3), (3, 1, NULL, NULL);")?;
-    let plan =
-        entries.query(kw! {columns: "@children.aggr(to_json() AS children)", order_by: "$id"})?;
+    let plan = entries
+        .query(kw! {columns: "@children.aggregate(to_json() AS children)", order_by: "$id"})?;
     let rows = plan.query_sqlite(&conn, |r| r.get::<_, String>(0))?;
     let values = rows
         .iter()
@@ -333,4 +345,44 @@ fn sales_builder_preserves_generated_key_options() -> Result<(), Box<dyn std::er
     assert_eq!(named.attrs["pkey_columns"], "region,name".into());
     assert_eq!(named.attrs["pkey_columns_joiner"], "-".into());
     Ok(())
+}
+
+#[test]
+fn literal_filters_and_named_arguments() {
+    let t = Table::new("main", "item", &[("id", "id"), ("name", "name")])
+        .unwrap()
+        .into_raw_sql();
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE item(id int,name text);INSERT INTO item VALUES(1,'$id'),(2,NULL),(3,'Ada')",
+    )
+    .unwrap();
+    for (filter, expected) in [
+        (json!({"name":"$id"}), vec![1]),
+        (json!({"name":null}), vec![2]),
+        (json!({"$id":[1,3]}), vec![1, 3]),
+        (json!({"id":[]}), vec![]),
+    ] {
+        let q = t
+            .query(kw! {columns:"$id",where:filter,order_by:"$id"})
+            .unwrap();
+        assert_eq!(
+            q.query_sqlite(&db, |row| row.get::<_, i64>(0)).unwrap(),
+            expected
+        );
+    }
+    let q = t.query(kw! {columns:"$id",where:"$id=:n",n:1}).unwrap();
+    assert_eq!(q.params["n"], 1);
+    assert!(t
+        .query(kw! {columns:"$id",where:"$id=:n",n:1,sqlparams:json!({"n":1})})
+        .is_err());
+    assert!(t.query(kw! {columns:"$id",where:json!({})}).is_err());
+    assert!(t
+        .query(kw! {columns:"$id",where:json!({"id OR TRUE":1})})
+        .is_err());
+    assert!(t
+        .sql_query(kw! {columns:"$id"})
+        .query(kw! {where:json!({"id":1})})
+        .plan()
+        .is_err());
 }

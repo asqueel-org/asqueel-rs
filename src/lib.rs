@@ -2,20 +2,25 @@
 use genro_bag::{Bag, BagNode};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use sql_lexer::word;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum Error {
+    #[error("{reason}")]
+    MissingModelInput {
+        table: String,
+        method: String,
+        reason: Box<Error>,
+    },
     #[error("query: {0}")]
     Query(String),
     #[error("unknown logical table {0:?}")]
     UnknownTable(String),
     #[error("Unknown column {0}")]
     UnknownColumn(String),
-    #[error("formula method {method}: {reason}")]
-    FormulaMethod { method: String, reason: String },
-    #[error("cyclic formula reference {0:?}")]
+    #[error("Cyclic formula/alias reference {0:?}")]
     CyclicFormula(String),
     #[error("unsupported query expression {0:?}")]
     Expression(String),
@@ -38,74 +43,213 @@ pub enum Error {
 }
 
 /// Named SQL, supplied values, and the caller inputs consumed during model expansion.
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ScopeBindings {
+    targets: BTreeMap<String, Vec<String>>,
+    missing: std::collections::BTreeSet<String>,
+    fixed: std::collections::BTreeSet<String>,
+}
+
+/// A query keyword that was not consumed in its own SELECT scope.
+/// Values are deliberately omitted, including for environment bindings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnusedQueryParameterWarning {
+    pub name: String,
+    pub input_parameters: Vec<String>,
+}
+
+impl std::fmt::Display for UnusedQueryParameterWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "query keyword '{}' is not used by the query; its parameters are: {}",
+            self.name,
+            self.input_parameters.join(", ")
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SelectPlan {
+    #[serde(skip)]
+    pub dependencies: SelectDependencies,
+    /// Unused direct keywords in scope order, sorted by name within a scope.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<UnusedQueryParameterWarning>,
+    #[serde(skip)]
+    scoped: Option<ScopeBindings>,
+    /// Python plan.for_update, lock_table and lock_column: the SQLite
+    /// adapter takes the write reservation with them before the query.
+    #[serde(skip)]
+    pub(crate) for_update: Option<String>,
+    #[serde(skip)]
+    pub(crate) lock_table: Option<String>,
+    #[serde(skip)]
+    pub(crate) lock_column: Option<String>,
+    /// (output column, expand leaves) in Python handleBagColumns order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evaluate_bag_columns: Vec<(String, bool)>,
     pub sql: String,
     pub params: indexmap::IndexMap<String, Value>,
     pub input_parameters: Vec<String>,
+    /// Python plan.local_parameters: the names the compiler allocated.
+    #[serde(skip)]
+    pub(crate) local_parameters: Vec<String>,
     pub environment_keys: std::collections::BTreeSet<String>,
+    /// Session values used in the SQL structure, as distinct from live scalar bindings.
+    #[serde(skip)]
+    context: environment::ContextValues,
     /// Result metadata of each projected column, as in Python plan.result_columns.
     #[serde(skip)]
-    pub(crate) columns: Vec<select::ResultColumn>,
+    pub columns: Vec<ResultColumn>,
     /// The number of projected terms before duplicate aliases merge.
     #[serde(skip)]
     pub(crate) projected_terms: usize,
 }
 
+impl SelectPlan {
+    /// Internally scoped parameters, excluded from caller rebinding.
+    pub fn local_parameters(&self) -> &[String] {
+        &self.local_parameters
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CompiledQuery {
     #[serde(skip)]
+    pub dependencies: SelectDependencies,
+    /// The warnings emitted by the named plan, retained across rebindings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<UnusedQueryParameterWarning>,
+    /// Public input to each independently scoped SQL binding, in branch order.
+    #[serde(skip)]
+    pub parameter_targets: BTreeMap<String, Vec<String>>,
+    #[serde(skip)]
+    expansion: Option<(Dialect, std::sync::Arc<SelectPlan>)>,
+    /// Python plan.for_update, lock_table and lock_column: the SQLite
+    /// adapter takes the write reservation with them before the query.
+    #[serde(skip)]
+    for_update: Option<String>,
+    #[serde(skip)]
+    lock_table: Option<String>,
+    #[serde(skip)]
+    lock_column: Option<String>,
+    #[serde(skip)]
     live: Option<environment::LiveBindings>,
+    /// (output column, expand leaves) in Python handleBagColumns order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evaluate_bag_columns: Vec<(String, bool)>,
     pub sql: String,
     pub params: BTreeMap<String, Value>,
+    /// Python CompiledQuery.input_parameters: caller placeholders and consumed inputs.
+    #[serde(skip)]
+    pub input_parameters: Vec<String>,
+    /// Public placeholders that can be rebound at execution.
+    #[serde(skip)]
+    pub value_parameters: Vec<String>,
+    #[serde(skip)]
+    pub collection_parameters: Vec<String>,
+    /// Placeholders without a value. The driver binds them as NULL; the names
+    /// let execution tell an omission from an explicit NULL.
+    #[serde(skip)]
+    pub missing_parameters: Vec<String>,
+}
+
+impl CompiledQuery {
+    /// Python CompiledQuery.require_parameters.
+    pub fn require_parameters(&self, supplied: &[&str]) -> Result<(), Error> {
+        let missing: Vec<_> = self
+            .missing_parameters
+            .iter()
+            .filter(|name| !supplied.contains(&name.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(Error::Query(format!(
+                "Missing query parameters: {}",
+                missing.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Driver-facing lock mode. An empty string represents a plain FOR UPDATE.
+    pub fn for_update(&self) -> Option<&str> {
+        self.for_update.as_deref()
+    }
+
+    /// Quoted physical identifiers for obtaining the SQLite write reservation
+    /// inside an existing transaction.
+    pub fn lock_target(&self) -> Option<(&str, &str)> {
+        self.lock_table.as_deref().zip(self.lock_column.as_deref())
+    }
 }
 
 /// The physical schema and table name come from the application's model.
 /// Column references in queries always use their logical names.
+#[derive(Clone)]
 pub struct Table {
+    methods: Option<BTreeMap<String, BTreeMap<String, Value>>>,
     environment: QueryEnvironment,
     dialect: Dialect,
-    pkey: Option<String>,
+    raw_sql: bool,
     model: TableModel,
     related: BTreeMap<String, Result<TableModel, String>>,
     relations: relations::Relations,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Dialect {
+    DuckDb,
+    Mysql,
+    Mssql,
     Postgres,
     Sqlite,
 }
 
-type FormulaMethod = Box<dyn Fn(&mut Map<String, Value>) -> Result<String, String> + Send + Sync>;
-
+#[derive(Clone)]
 enum Formula {
+    Composite(Vec<String>),
+    Subquery(Map<String, Value>),
+    BagItem {
+        bag: String,
+        path: String,
+        dtype: String,
+    },
     UnsupportedVirtual(String),
     Alias(String),
-    Sql(Option<String>),
-    Method {
-        attrs: Map<String, Value>,
-        callback: Option<FormulaMethod>,
-    },
-    /// A formulaColumn declared with a `select` mapping: a correlated scalar subquery.
-    Select(select::SubqueryDefinition),
-    Invalid(String),
+    Sql(Option<String>, Map<String, Value>),
+    Method,
 }
 
+mod bag_columns;
+pub use bag_columns::{BagRow, IntoBagRow};
 mod environment;
 pub use environment::QueryEnvironment;
 mod policies;
+#[derive(Clone)]
 struct TableModel {
+    remote_store: bool,
+    virtual_relations: BTreeMap<String, relations::VirtualRelation>,
+    pkey: Option<String>,
+    physical_keys: Vec<String>,
     policies: policies::Policies,
     dtypes: BTreeMap<String, String>,
+    vector_sizes: BTreeMap<String, usize>,
+    search_languages: BTreeMap<String, String>,
+    catalog_language: Option<String>,
     star_columns: Vec<String>,
+    all_columns: Vec<String>,
     order_by: Option<String>,
     fullname: String,
     schema: String,
+    implicit_schema: bool,
     name: String,
     columns: BTreeMap<String, String>,
     formulas: BTreeMap<String, Formula>,
     virtual_dtypes: BTreeMap<String, String>,
+    labels: BTreeMap<String, BTreeMap<String, String>>,
+    encryption: BTreeMap<String, String>,
 }
 
 fn ident(text: &str) -> Result<String, Error> {
@@ -115,6 +259,7 @@ fn ident(text: &str) -> Result<String, Error> {
     Ok(format!("\"{}\"", text.replace('"', "\"\"")))
 }
 
+/// Expression grammar WORD. Model identifiers use the narrower symbol rule.
 fn symbol(name: &str) -> bool {
     let mut chars = name.bytes();
     chars
@@ -133,7 +278,9 @@ impl TableModel {
         ident(schema)?;
         ident(physical_name)?;
         let mut mapping = BTreeMap::new();
+        let mut all_columns = Vec::new();
         for (logical, physical) in columns {
+            all_columns.push(logical.to_owned());
             if !symbol(logical) {
                 return Err(Error::Expression(logical.into()));
             }
@@ -144,15 +291,26 @@ impl TableModel {
         }
         Ok(Self {
             fullname,
+            pkey: None,
+            physical_keys: Vec::new(),
+            remote_store: false,
+            virtual_relations: Default::default(),
             policies: Default::default(),
             dtypes: Default::default(),
+            vector_sizes: Default::default(),
+            search_languages: Default::default(),
+            catalog_language: None,
             order_by: None,
             schema: schema.into(),
+            implicit_schema: schema.is_empty(),
             name: physical_name.into(),
-            star_columns: Vec::new(),
+            star_columns: all_columns.clone(),
+            all_columns,
             columns: mapping,
             formulas: BTreeMap::new(),
             virtual_dtypes: BTreeMap::new(),
+            labels: Default::default(),
+            encryption: Default::default(),
         })
     }
     fn from_nodes(pkg: &BagNode, table: &BagNode, default_schema: &str) -> Result<Self, Error> {
@@ -170,27 +328,123 @@ impl TableModel {
             &name,
             columns,
         )?;
+        model.remote_store =
+            !matches!(declaration::attr(pkg, "storename"), None | Some("_main_db"));
+        model.implicit_schema = [table, pkg]
+            .iter()
+            .all(|n| declaration::attr(n, "sqlschema").is_none_or(str::is_empty));
+        model.pkey = declaration::attr(table, "pkey").map(str::to_owned);
+        if let Some(key) = &model.pkey {
+            model.physical_keys = declaration::members(table, "composites")
+                .iter()
+                .find(|c| c.label == *key)
+                .map(|c| declaration::declared_members(c, "columns"))
+                .unwrap_or_else(|| declaration::declared_members(table, "pkey"));
+        }
+        for node in declaration::children(table)
+            .iter()
+            .filter(|n| n.node_tag.as_deref() == Some("virtualRelation"))
+        {
+            if let Some(name) = declaration::attr(node, "name") {
+                let attrs = node
+                    .attrs
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.clone(), declaration::json_data(v)?)))
+                    .collect();
+                declaration::validation::virtual_relation(&attrs).map_err(Error::InvalidModel)?;
+                model
+                    .virtual_relations
+                    .insert(name.to_owned(), relations::VirtualRelation::from_node(node));
+            }
+        }
         model.policies = policies::Policies::from_node(table);
-        model.dtypes.extend(
-            declaration::members(table, "columns")
-                .iter()
-                .map(|n| (n.label.clone(), declaration::column_dtype(n).to_owned())),
-        );
+        model.catalog_language = declaration::attr(table, "fts_catalog").map(str::to_owned);
+        if let Some(Value::Object(fields)) = table
+            .attrs
+            .get("fts_local")
+            .and_then(declaration::json_data)
+        {
+            for (name, language) in fields {
+                if let Some(language) = language.as_str() {
+                    model.search_languages.insert(name, language.into());
+                }
+            }
+        }
+        for node in ["columns", "virtual_columns", "composites"]
+            .into_iter()
+            .flat_map(|group| declaration::members(table, group))
+        {
+            for key in ["name_long", "name_short"] {
+                if let Some(label) = declaration::attr(node, key) {
+                    model
+                        .labels
+                        .entry(node.label.clone())
+                        .or_default()
+                        .insert(key.into(), label.into());
+                }
+            }
+        }
         model.order_by = declaration::attr(table, "order_by").map(str::to_owned);
-        model.star_columns.extend(
-            declaration::members(table, "columns")
-                .iter()
-                .filter(|col| declaration::attr(col, "dtype") != Some("X"))
-                .map(|col| col.label.clone()),
-        );
+        model.star_columns.clear();
+        for node in declaration::members(table, "columns") {
+            let dtype = declaration::column_dtype(node).to_owned();
+            if let Some(mode) = declaration::attr(node, "encrypted") {
+                if !matches!(mode, "R" | "Q" | "X") {
+                    return Err(Error::InvalidModel("encrypted must be R, Q or X".into()));
+                }
+                if !matches!(dtype.as_str(), "A" | "C" | "T" | "X") {
+                    return Err(Error::InvalidModel(
+                        "encrypted columns require text or Bag storage".into(),
+                    ));
+                }
+                if model.physical_keys.contains(&node.label) {
+                    return Err(Error::InvalidModel(
+                        "encrypted primary keys are unsupported".into(),
+                    ));
+                }
+                if node.attrs.keys().any(|key| {
+                    key == "sql_value"
+                        || key.starts_with("sql_")
+                            && (key.ends_with("_default") || key.ends_with("_generatedExpression"))
+                }) {
+                    return Err(Error::InvalidModel(
+                        "encrypted columns cannot have database-generated values".into(),
+                    ));
+                }
+                model.encryption.insert(node.label.clone(), mode.into());
+            }
+            if dtype == "VEC" {
+                if let Some(size) = declaration::attr(node, "size").and_then(|s| s.parse().ok()) {
+                    model.vector_sizes.insert(node.label.clone(), size);
+                }
+            }
+            if dtype != "X" {
+                model.star_columns.push(node.label.clone());
+            }
+            model.dtypes.insert(node.label.clone(), dtype);
+        }
+        for node in declaration::members(table, "composites") {
+            model.virtual_dtypes.insert(node.label.clone(), "JS".into());
+            let fields = declaration::declared_members(node, "columns");
+            model
+                .formulas
+                .insert(node.label.clone(), Formula::Composite(fields));
+        }
         for node in declaration::members(table, "virtual_columns") {
-            if let Some(dtype) = declaration::attr(node, "dtype") {
+            let dtype =
+                declaration::attr(node, "dtype").or_else(|| match node.node_tag.as_deref() {
+                    Some("formulaColumn") => Some("A"),
+                    Some("aliasColumn") => None,
+                    _ => Some(declaration::column_dtype(node)),
+                });
+            if let Some(dtype) = dtype {
                 model
                     .virtual_dtypes
                     .insert(node.label.clone(), dtype.to_owned());
             }
             if node.attrs.get("static") == Some(&true.into()) {
                 model.star_columns.push(node.label.clone());
+                model.all_columns.push(node.label.clone());
             }
             if node.node_tag.as_deref() == Some("aliasColumn") {
                 let path = declaration::attr(node, "relation_path")
@@ -198,32 +452,77 @@ impl TableModel {
                 model
                     .formulas
                     .insert(node.label.clone(), Formula::Alias(path.into()));
-            } else if node.node_tag.as_deref() == Some("formulaColumn")
-                && node.attrs.contains_key("select")
-            {
-                let label = format!("{}.{}", model.fullname, node.label);
-                let formula = select::SubqueryDefinition::from_attrs(node, &label)
-                    .map_or_else(Formula::Invalid, Formula::Select);
-                model.formulas.insert(node.label.clone(), formula);
-            } else if node.node_tag.as_deref() == Some("formulaColumn") {
-                let formula = if node.attrs.get("sql_formula") == Some(&true.into()) {
-                    let mut attrs = Map::new();
-                    for key in ["name", "dtype"] {
-                        if let Some(value) = declaration::attr(node, key) {
-                            attrs.insert(key.into(), value.into());
-                        }
+            } else if node.node_tag.as_deref() == Some("bagItemColumn") {
+                let text = |key| declaration::attr(node, key).unwrap_or("").to_owned();
+                model.formulas.insert(
+                    node.label.clone(),
+                    Formula::BagItem {
+                        bag: text("bagcolumn"),
+                        path: text("itempath"),
+                        dtype: dtype.unwrap_or_default().into(),
+                    },
+                );
+            } else if matches!(
+                node.node_tag.as_deref(),
+                Some("formulaColumn" | "subQueryColumn")
+            ) {
+                let mut attrs = Map::new();
+                for (key, value) in &node.attrs {
+                    if key.starts_with("var_")
+                        || key.starts_with("select_")
+                        || key.starts_with("exists_")
+                        || matches!(
+                            key.as_str(),
+                            "select" | "exists" | "query" | "aggr" | "mode"
+                        )
+                    {
+                        attrs.insert(
+                            key.clone(),
+                            declaration::json_data(value)
+                                .ok_or_else(|| Error::Parameter(key.clone()))?,
+                        );
                     }
-                    attrs.insert("sql_formula".into(), true.into());
-                    attrs.insert(
-                        "static".into(),
-                        (node.attrs.get("static") == Some(&true.into())).into(),
-                    );
-                    Formula::Method {
-                        attrs,
-                        callback: None,
+                }
+                // Imported trees can bypass ModelBuilder validation. Never
+                // discard an explicit formula in favor of a default subquery.
+                if node.node_tag.as_deref() == Some("formulaColumn") {
+                    attrs.retain(|k, v| !matches!(k.as_str(), "select" | "exists") || !v.is_null());
+                    let select = attrs.contains_key("select");
+                    let exists = attrs.contains_key("exists");
+                    if (select || exists)
+                        && node
+                            .attrs
+                            .get("sql_formula")
+                            .and_then(declaration::json_data)
+                            .is_some_and(|v| !v.is_null())
+                    {
+                        return Err(Error::InvalidModel(format!(
+                            "{}: sql_formula cannot be combined with select or exists",
+                            node.label
+                        )));
                     }
+                    if select && exists {
+                        return Err(Error::InvalidModel(format!(
+                            "{}: specify exactly one of sql_formula, select, exists",
+                            node.label
+                        )));
+                    }
+                }
+                let formula = if node.node_tag.as_deref() == Some("subQueryColumn") {
+                    Formula::Subquery(attrs)
+                } else if node.attrs.get("sql_formula") == Some(&true.into()) {
+                    // Python formula_definition calls sql_formula_<name>(attr) on the table.
+                    // Decision host-calls: the core runs no host code, so this is an error.
+                    Formula::Method
                 } else {
-                    Formula::Sql(declaration::attr(node, "sql_formula").map(str::to_owned))
+                    Formula::Sql(
+                        if attrs.contains_key("select") || attrs.contains_key("exists") {
+                            Some("#default".into())
+                        } else {
+                            declaration::attr(node, "sql_formula").map(str::to_owned)
+                        },
+                        attrs,
+                    )
                 };
                 model.formulas.insert(node.label.clone(), formula);
             } else {
@@ -238,6 +537,9 @@ impl TableModel {
     }
 
     fn qualified_name(&self) -> Result<String, Error> {
+        if self.schema.is_empty() {
+            return ident(&self.name);
+        }
         Ok(format!("{}.{}", ident(&self.schema)?, ident(&self.name)?))
     }
 
@@ -250,12 +552,30 @@ impl TableModel {
     }
 }
 
+fn source_dialect(source: &Bag) -> Result<(Dialect, &'static str), Error> {
+    let implementation = source
+        .get_node("db")
+        .and_then(|db| declaration::attr(db, "implementation"));
+    // Match package_sqlschema in Asqueel's common.py. This is a model
+    // default, independent of the database connection's search path.
+    Ok(match implementation.unwrap_or("sqlite").split(':').next() {
+        Some("postgres" | "postgres3") => (Dialect::Postgres, "public"),
+        Some("sqlite") => (Dialect::Sqlite, "main"),
+        Some("duckdb") => (Dialect::DuckDb, "public"),
+        Some("mysql") => (Dialect::Mysql, "public"),
+        // SQL Server reserves public for a database role (error 2714).
+        Some("mssql") => (Dialect::Mssql, "dbo"),
+        _ => return Err(Error::UnsupportedFeature("Unknown SQL dialect".into())),
+    })
+}
+
 impl Table {
     pub fn new(schema: &str, physical_name: &str, columns: &[(&str, &str)]) -> Result<Self, Error> {
         Ok(Self {
             environment: Default::default(),
             dialect: Dialect::Sqlite,
-            pkey: None,
+            raw_sql: false,
+            methods: None,
             model: TableModel::new(
                 format!("{schema}.{physical_name}"),
                 schema,
@@ -267,11 +587,22 @@ impl Table {
         })
     }
 
+    /// Keep correlated aggregates independent for a downstream SQL parser.
+    /// Reuse this table across queries. The dialect, model, environment and
+    /// parameter binding remain unchanged. Parol parses Asqueel expressions
+    /// in both modes. Raw mode emits SQL without a downstream optimization pass.
+    #[must_use]
+    pub fn into_raw_sql(mut self) -> Self {
+        self.raw_sql = true;
+        self
+    }
+
     /// The read compiler of the table's backend, as Python adapter.read_compiler.
     pub fn compiler(&self) -> &'static dyn QueryCompiler {
         match self.dialect {
+            Dialect::Postgres if self.raw_sql => &compiler::RAW_POSTGRES,
             Dialect::Postgres => &compiler::POSTGRES,
-            Dialect::Sqlite => &compiler::BASE,
+            Dialect::Sqlite | Dialect::DuckDb | Dialect::Mysql | Dialect::Mssql => &compiler::BASE,
         }
     }
 
@@ -286,39 +617,14 @@ impl Table {
             .map_err(|reason| Error::Relation(reason.clone()))
     }
 
-    /// Attach a table method to a column declared with `sql_formula: true`.
-    /// Each SELECT invokes it on first use with a fresh copy of the column attributes.
-    pub fn register_formula_method(
-        &mut self,
-        method: &str,
-        callback: impl Fn(&mut Map<String, Value>) -> Result<String, String> + Send + Sync + 'static,
-    ) -> Result<(), Error> {
-        let formula = method
-            .strip_prefix("sql_formula_")
-            .and_then(|column| self.model.formulas.get_mut(column));
-        match formula {
-            Some(Formula::Method { callback: slot, .. }) => {
-                *slot = Some(Box::new(callback));
-                Ok(())
-            }
-            _ => Err(Error::FormulaMethod {
-                method: method.into(),
-                reason: "no matching method-based formula on this table".into(),
-            }),
-        }
-    }
-
     /// Resolve physical columns, declarative formulas and both directions of declared single-column relations.
     pub fn from_source(source: &Bag, name: &str) -> Result<Self, Error> {
+        let (dialect, default_schema) = source_dialect(source)?;
+        let prepared = declaration::prepare(source, dialect)?;
+        let source = prepared.as_ref();
         let (pkg, table) = declaration::lookup_table(source, name)
             .ok_or_else(|| Error::UnknownTable(name.into()))?;
-        let implementation = source
-            .get_node("db")
-            .and_then(|db| declaration::attr(db, "implementation"));
-        let (dialect, default_schema) = match implementation.unwrap_or("sqlite").split(':').next() {
-            Some("postgres" | "postgres3") => (Dialect::Postgres, "public"),
-            _ => (Dialect::Sqlite, "main"),
-        };
+        declaration::validate_keys(source).map_err(Error::InvalidModel)?;
         declaration::validate_relation_names(source).map_err(Error::InvalidModel)?;
         let packages = declaration::packages(source);
         let model = TableModel::from_nodes(pkg, table, default_schema)?;
@@ -334,33 +640,45 @@ impl Table {
                 }
             }
         }
-        Ok(Self {
+        let mut relations = relations::Relations::build(packages)?;
+        let mut table = Self {
             environment: Default::default(),
             dialect,
-            pkey: declaration::attr(table, "pkey").map(str::to_owned),
+            raw_sql: false,
+            methods: None,
             model,
             related,
-            relations: relations::Relations::build(packages)?,
-        })
+            relations: Default::default(),
+        };
+        relations.inherit_aliases(packages, &mut table)?;
+        table.relations = relations;
+        Ok(table)
     }
 }
 
+mod application_inputs;
 pub mod cached_fetch;
+pub use application_inputs::ApplicationInputs;
+mod casefold;
 mod compiler;
 mod composition;
 pub use compiler::{BaseQueryCompiler, PostgresQueryCompiler, QueryCompiler};
 pub use composition::SqlQuery;
+pub use select::dependencies::{Clause, FieldUse, ManyUse, Reference, SelectDependencies};
 pub mod declaration;
 mod fetch;
 pub mod hooks;
 mod postgres_fetch;
 mod query;
+pub mod raw;
 mod relations;
+mod sql_lexer;
 mod sql_parameters;
 pub use query::QueryArg;
 pub mod deferred;
 mod postgres_session;
 mod select;
+pub use select::ResultColumn;
 pub mod session;
 mod sqlite;
 mod sqlite_session;
@@ -376,3 +694,6 @@ pub use genro_toolbox::{kw, Kwargs};
 pub mod prelude {
     pub use crate::{declaration::ModelBuilder, kw, QueryEnvironment, Table};
 }
+
+include!(concat!(env!("OUT_DIR"), "/asql_modules.rs"));
+mod asql_grammar;

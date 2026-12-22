@@ -86,7 +86,11 @@ fn compare_python_plans_and_native_rows() -> Result<(), Box<dyn std::error::Erro
     } else {
         None
     };
-    for case in fixture.cases {
+    let trace = std::env::var_os("ASQUEEL_PAROL_TRACE").is_some();
+    for (index, case) in fixture.cases.into_iter().enumerate() {
+        if trace {
+            eprintln!("relation-plan {index}");
+        }
         let options = || {
             let mut options =
                 kw! { columns: case.columns.clone(), order_by: case.order_by.clone() };
@@ -99,6 +103,11 @@ fn compare_python_plans_and_native_rows() -> Result<(), Box<dyn std::error::Erro
             options
         };
         let table = Table::from_source(&source, &case.table)?;
+        let table = if std::env::var("ASQUEEL_RAW_SQL").as_deref() == Ok("1") {
+            table.into_raw_sql()
+        } else {
+            table
+        };
         let result = table.plan_query(options());
         let (sql, expected_rows) = match case.expected {
             Expected::Plan { sql, rows } => (sql, rows),
@@ -132,6 +141,9 @@ fn compare_python_plans_and_native_rows() -> Result<(), Box<dyn std::error::Erro
             "plan bindings for {}",
             case.name
         );
+        if trace {
+            eprintln!("relation-bind {index}");
+        }
         let plan = table.query(options())?;
         assert_eq!(plan.sql, sql, "named SQL for {}", case.name);
         assert_eq!(
@@ -180,6 +192,9 @@ fn compare_python_plans_and_native_rows() -> Result<(), Box<dyn std::error::Erro
             }
         }
         assert_eq!(rows, expected_rows, "ordered rows for {}", case.name);
+        if trace {
+            eprintln!("relation-executed {index}");
+        }
     }
     Ok(())
 }

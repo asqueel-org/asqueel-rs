@@ -188,6 +188,14 @@ impl<S> Default for DeferredCalls<S> {
     }
 }
 impl<S> DeferredCalls<S> {
+    pub(crate) fn has_pending_work(&self) -> bool {
+        !self.exceptions.is_empty()
+            || [&self.before, &self.after]
+                .into_iter()
+                .flatten()
+                .any(|q| !lock(q).calls.is_empty())
+    }
+
     fn queue(&mut self, stage: CommitStage) -> &mut Queue<S> {
         match stage {
             CommitStage::Before => &mut self.before,
@@ -278,7 +286,7 @@ pub(crate) fn python_label(value: Value) -> String {
     python_repr(&value)
 }
 
-fn python_repr(value: &Value) -> String {
+pub(crate) fn python_repr(value: &Value) -> String {
     match value {
         Value::Null => "None".into(),
         Value::Bool(b) => if *b { "True" } else { "False" }.into(),

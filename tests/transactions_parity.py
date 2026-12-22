@@ -76,7 +76,7 @@ def python_trace(path):
     for col, dtype in [("id", "I"), ("name", "T"), ("parent_id", "I")]:
         table.column(col, dtype=dtype)
     shared = AsqueelDb(config)
-    db = shared.session()
+    db = shared.open()
     customer = db.table("sales.customer")
 
     def before(self, record):
@@ -118,7 +118,7 @@ def python_trace(path):
                 status = error_or_value(run, op, args)
                 writer = (
                     None
-                    if op == "close"
+                    if op == "close" and status is None
                     else error_or_value(
                         lambda: [
                             [r["id"], r["name"]]
@@ -137,7 +137,7 @@ def python_trace(path):
                     }
                 )
     finally:
-        db.close()
+        db.abort()
         shared.close()
     return config.source.to_tytx(), trace
 

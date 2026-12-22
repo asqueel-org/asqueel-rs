@@ -101,3 +101,48 @@ fn reference_errors_are_reported_at_their_owning_nodes() {
     .is_err());
     assert!(asqueel!(db[index { columns: "id" }]).is_err());
 }
+
+#[test]
+fn ordered_index_maps_and_structural_keys() {
+    let source = asqueel!(db[packages[package {name:"app"}[
+        table {name:"item",pkey:"pair"}[
+            column {name:"id",dtype:"L"},
+            column {name:"code",dtype:"T"},
+            compositeColumn {name:"pair",columns:"code,id"},
+            index {columns:serde_json::json!({"id":"DESC","code":null})},
+            index {columns:"code,id"}
+        ]
+    ]]])
+    .unwrap();
+    asqueel::declaration::validate_references(&source).unwrap();
+    assert!(source
+        .get_node("db.packages.app.tables.item.indexes.item_id_code_key")
+        .is_some());
+    let table = asqueel::Table::from_source(&source, "app.item")
+        .unwrap()
+        .into_raw_sql();
+    table.query(asqueel::kw! {columns:"$pair"}).unwrap();
+    let invalid = asqueel!(db[packages[package {name:"app"}[
+        table {name:"item",pkey:"pair"}[
+            column {name:"id",dtype:"L"},
+            compositeColumn {name:"pair",columns:"id,ghost,id"},
+            constraint {name:"uk",constraint_type:"UNIQUE",columns:"id,id"},
+            index {columns:serde_json::json!({"id":"ASC"})},
+            index {name:"duplicate",columns:"id"}
+        ]
+    ]]])
+    .unwrap();
+    let errors = asqueel::declaration::validate_references(&invalid).unwrap_err();
+    for message in [
+        "pkey repeats member(s): id",
+        "composite member 'ghost'",
+        "UNIQUE constraint repeats member(s): id",
+        "index order for 'id'",
+        "duplicate index structural key",
+    ] {
+        assert!(errors.contains(message), "{errors}");
+    }
+    assert!(
+        matches!(asqueel::Table::from_source(&invalid,"app.item"),Err(asqueel::Error::InvalidModel(reason)) if reason == errors)
+    );
+}

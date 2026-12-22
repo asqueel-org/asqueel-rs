@@ -1,0 +1,20 @@
+[package]
+name = "asqueel-optimizer"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sqlparser = {version = "0.64", features = ["serde"]}
+serde_json = "1"
+
+[dev-dependencies]
+asqueel = { path = "../.." }
+genro-bag = "0.2"
+
+[features]
+model = ["dep:asqueel"]
+
+[dependencies.asqueel]
+path = "../.."
+optional = true

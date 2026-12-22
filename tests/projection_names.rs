@@ -1,4 +1,4 @@
-use crate::{kw, Table};
+use asqueel::{kw, Table};
 use genro_bag::{
     genro_tytx::{Encoded, Transport},
     Bag,
@@ -6,7 +6,7 @@ use genro_bag::{
 
 #[test]
 fn relation_paths_preserve_hops_and_explicit_aliases() {
-    let model = crate::asqueel!(db [packages [package {name:"invc"} [
+    let model = asqueel::asqueel!(db [packages [package {name:"invc"} [
         table {name:"customer"} [
             column {name:"state"} [relation {related_column:"invc.state.code"}],
             column {name:"_state_name"},
@@ -44,7 +44,7 @@ fn relation_paths_preserve_hops_and_explicit_aliases() {
 fn invoice_relation_projection() -> Result<(), Box<dyn std::error::Error>> {
     let text = std::fs::read_to_string(std::env::var("INVOICE_MODEL")?)?;
     let source = Bag::from_tytx(
-        &crate::declaration::registry(),
+        &asqueel::declaration::registry(),
         &Encoded::from(text.as_str()),
         Transport::Json,
         true,

@@ -37,7 +37,7 @@ def check(schema, dsn=None):
     invoice.index("customer_id")
     invoice.aliasColumn("client", "@customer_id.name")
     invoice.formulaColumn("customer_name", "@customer_id.name", dtype="T")
-    invoice.formulaColumn("adjusted_amount", True, dtype="N")
+    invoice.formulaColumn("adjusted_amount", "$amount * :env_multiplier", dtype="N")
     invoice.formulaColumn("double_amount", "$amount * 2", dtype="N")
     invoice.formulaColumn("quad_amount", "$double_amount * 2", dtype="N")
 
@@ -57,7 +57,7 @@ def check(schema, dsn=None):
         query = rust["query"]
         assert query == {"sql": plan.get_sqltext(db.adapter), "params": dict(plan.params)}
         if dsn:
-            session = db.session()
+            session = db.open()
             try:
                 check_fetch(session, dsn)
             finally:

@@ -179,7 +179,7 @@ def config(schema, dsn=None, protected=False):
 
 def python_case(schema, dsn, observer, target, steps, protected):
     shared = AsqueelDb(config(schema, dsn, protected))
-    db = shared.session()
+    db = shared.open()
     customer = db.table("sales.customer")
     assert customer.model.sqlschema == schema
     customer.events = []

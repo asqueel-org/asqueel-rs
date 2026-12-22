@@ -1,9 +1,9 @@
 """Compare invoice relation and formula queries on the same SQLite rows."""
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
-from types import MethodType
 
 from asqueel import AsqueelDb, SqlDatabaseConfig
 
@@ -36,25 +36,19 @@ def check(database):
     invoice.column("id", dtype="I")
     invoice.column("amount", dtype="I", sqlname="net_amount")
     invoice.formulaColumn("customer_name", "@customer_id.name", dtype="T")
-    invoice.formulaColumn("adjusted_amount", sql_formula=True, dtype="I")
+    invoice.formulaColumn("adjusted_amount", "$amount * :env_multiplier", dtype="I")
     invoice.formulaColumn("double_amount", "$amount * 2", dtype="I")
     invoice.formulaColumn("quad_amount", "$double_amount * 2", dtype="I")
     invoice.column("customer_id", dtype="I", sqlname="customer_ref").relation("sales.customer.id")
 
     shared = AsqueelDb(config)
-    db = shared.session()
+    if os.getenv("ASQUEEL_RAW_SQL") == "1":
+        from asqueel.compiler import _TreeContext
+        shared.compiler.context_class = _TreeContext
+    db = shared.open()
     try:
         db.migrate()
         customers, invoices = db.table("sales.customer"), db.table("sales.invoice")
-        method_calls = []
-
-        def sql_formula_adjusted_amount(self, attr):
-            assert attr["name"] == "adjusted_amount" and "var_factor" not in attr
-            attr["var_factor"] = self.db.currentEnv.get("multiplier", 2)
-            method_calls.append(attr["var_factor"])
-            return "$amount * :factor"
-
-        invoices.sql_formula_adjusted_amount = MethodType(sql_formula_adjusted_amount, invoices)
         for key, name in [(1, "Ada"), (2, "O'Neil")]:
             customers.insert({"id": key, "name": name})
         for key, owner, amount in [(1, 1, 8), (2, 2, 8), (3, 1, 20), (4, None, None)]:
@@ -120,8 +114,7 @@ def check(database):
                 compare(query, database, name, [
                     {"id": key, "customer": customer, "adjusted_amount": amount}
                     for key, customer, amount in expected
-                ], "--adjusted-amount", str(multiplier), formula_params={"f1_factor": multiplier})
-        assert method_calls == [2, 3, 3, 3]
+                ], "--adjusted-amount", str(multiplier), formula_params={"env_multiplier": multiplier})
     finally:
         db.close()
         shared.close()

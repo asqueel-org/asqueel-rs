@@ -8,6 +8,8 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
+    #[error("work not committed: call commit() or abort() first")]
+    PendingWork,
     #[error("Cannot reenter transaction completion from a commit callback")]
     ReentrantCompletion,
     #[error(transparent)]
@@ -131,6 +133,14 @@ impl<D: SessionDriver> Session<D> {
     pub fn clear_current_env(&mut self) {
         self.environment.clear();
         self.deferred = DeferredCalls::default();
+    }
+
+    pub(crate) fn ensure_idle(&self, busy: impl FnOnce(&D) -> bool) -> Result<(), SessionError> {
+        self.check_completion()?;
+        if self.deferred.has_pending_work() || (self.pending && busy(&self.driver)) {
+            return Err(SessionError::PendingWork);
+        }
+        Ok(())
     }
 
     fn check_completion(&self) -> Result<(), SessionError> {

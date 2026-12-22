@@ -11,19 +11,26 @@ categories = ["database"]
 # Tests, examples and docs need fixtures or sibling checkouts. They stay in the repository.
 exclude = [".github/", ".coverage", "tests/", "docs/", "examples/"]
 
+[build-dependencies]
+parol = "=5.0.6"
+
 [dependencies]
+parol_runtime = "=5.0.4"
+scnr2 = "=0.5.3"
+num-bigint = "0.4"
 uuid = { version = "1", features = ["v4"] }
-genro-toolbox = "0.1"
+genro-toolbox = { version = "0.1", features = ["dates"] }
 indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
-genro-bag = "0.1"
-rusqlite = { version = "0.32.1", features = ["column_decltype"] }
+genro-bag = "0.2"
+rusqlite = { version = "0.32.1", features = ["column_decltype", "functions"] }
 postgres = { version = "0.19", features = ["with-serde_json-1", "with-uuid-1"] }
 bytes = "1"
 sha2 = "0.11"
 regex = "1"
+roxmltree = "0.21"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]

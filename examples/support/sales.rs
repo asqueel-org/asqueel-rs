@@ -33,7 +33,11 @@ pub fn model(implementation: &str, schema: &str) -> Result<Bag, String> {
     invoice.index("customer_id", kw! {})?;
     invoice.alias_column("client", "@customer_id.name", kw! {})?;
     invoice.formula_column("customer_name", "@customer_id.name", kw! { dtype: "T" })?;
-    invoice.formula_column("adjusted_amount", true, kw! { dtype: "N" })?;
+    invoice.formula_column(
+        "adjusted_amount",
+        "$amount * :env_multiplier",
+        kw! { dtype: "N" },
+    )?;
     invoice.formula_column("double_amount", "$amount * 2", kw! { dtype: "N" })?;
     invoice.formula_column("quad_amount", "$double_amount * 2", kw! { dtype: "N" })?;
     model.finish()

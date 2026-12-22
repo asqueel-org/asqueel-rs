@@ -80,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => println!(
             "{}",
-            json!({"source": source.to_tytx(&asqueel::declaration::registry(), genro_bag::genro_tytx::Transport::Json, false)?.cast_str(), "query": query})
+            json!({"source": source.to_tytx(&asqueel::declaration::registry(), genro_bag::genro_tytx::Transport::Json)?.cast_str(), "query": query})
         ),
     }
     Ok(())

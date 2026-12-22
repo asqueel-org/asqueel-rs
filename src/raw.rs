@@ -1,0 +1,380 @@
+//! Language-neutral Base reading contract. Model input is TYTX, never a connection.
+use crate::{CompiledQuery, Dialect, Error, Kwargs, QueryArg, QueryEnvironment, Table};
+use genro_bag::{
+    genro_tytx::{Encoded, Transport},
+    Bag,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+/// Physical schema, table, optional scalar primary key and DATE columns.
+pub type PostgresColumns = (String, String, Option<String>, Vec<String>);
+
+pub struct RawCompiler {
+    source: Bag,
+    tables: BTreeMap<String, Table>,
+    dialect: &'static str,
+}
+
+const OPTIONS: &[&str] = &[
+    "columns",
+    "where",
+    "sqlparams",
+    "order_by",
+    "limit",
+    "offset",
+    "group_by",
+    "having",
+    "distinct",
+    "bagFields",
+    "addPkeyColumn",
+    "for_update",
+    "ignore_partition",
+    "exclude_logical_deleted",
+    "exclude_draft",
+    "ignorePartition",
+    "excludeLogicalDeleted",
+    "excludeDraft",
+];
+
+// A postorder traversal. Consume ordinary operands once. Only named CTEs
+// can be referenced repeatedly, retaining the shared Arc in SqlQuery.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Step {
+    Table {
+        table: String,
+        options: serde_json::Map<String, Value>,
+    },
+    Search {
+        table: String,
+        method: SearchMethod,
+        options: serde_json::Map<String, Value>,
+    },
+    Derived {
+        parent: usize,
+        options: serde_json::Map<String, Value>,
+    },
+    Set {
+        op: String,
+        left: usize,
+        right: usize,
+    },
+    Cte {
+        parent: usize,
+        name: String,
+        materialized: Option<bool>,
+    },
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+enum SearchMethod {
+    #[serde(rename = "tsQuery")]
+    Text,
+    #[serde(rename = "vectorQuery")]
+    Vector,
+    #[serde(rename = "hybridQuery")]
+    Hybrid,
+}
+
+impl SearchMethod {
+    fn build(
+        self,
+        table: &Table,
+        mut args: serde_json::Map<String, Value>,
+    ) -> Result<crate::SqlQuery<'_>, Error> {
+        for name in args.keys() {
+            if matches!(name.as_str(), "where" | "for_update")
+                || (name == "order_by" && !matches!(self, Self::Text))
+            {
+                return Err(Error::Query(format!("Unsupported search option {name}")));
+            }
+        }
+        let mut field = || match args.remove("field") {
+            Some(Value::String(field)) => Ok(field),
+            _ => Err(Error::Query("Expected search field".into())),
+        };
+        let (mut query, bindings) = match self {
+            Self::Text => {
+                let text = args.remove("querystring").unwrap_or(Value::Null);
+                let (opts, bindings) =
+                    split_options(args, &["condition", "field", "language", "rank", "snippet"]);
+                (table.ts_query(text, opts)?, bindings)
+            }
+            Self::Vector => {
+                let field = field()?;
+                let vector = args
+                    .remove("vector")
+                    .ok_or_else(|| Error::Query("Expected vector".into()))?;
+                let (opts, bindings) = split_options(args, &["condition"]);
+                (table.vector_query(&field, vector, opts)?, bindings)
+            }
+            Self::Hybrid => {
+                let field = field()?;
+                let text = args
+                    .remove("querystring")
+                    .ok_or_else(|| Error::Query("Expected querystring".into()))?;
+                let vector = args.remove("vector").filter(|v| !v.is_null());
+                let (opts, bindings) =
+                    split_options(args, &["condition", "language", "mode", "candidates"]);
+                (table.hybrid_query(text, &field, vector, opts)?, bindings)
+            }
+        };
+        query.bind_search_inputs(&bindings);
+        Ok(query)
+    }
+}
+
+fn split_options(
+    args: serde_json::Map<String, Value>,
+    extra: &[&'static str],
+) -> (Kwargs<QueryArg>, Vec<(String, Value)>) {
+    let mut options = Vec::new();
+    let mut bindings = Vec::new();
+    for (name, value) in args {
+        if let Some(key) = OPTIONS.iter().chain(extra).copied().find(|k| *k == name) {
+            options.push((key, QueryArg::Json(value)));
+        } else {
+            // Validate reserved names, duplicates and actual use in compile_scope,
+            // where the projection, predicates and named subqueries are known.
+            bindings.push((name, value));
+        }
+    }
+    (options, bindings)
+}
+
+fn with_options<'a>(
+    args: serde_json::Map<String, Value>,
+    build: impl FnOnce(Kwargs<QueryArg>) -> crate::SqlQuery<'a>,
+) -> crate::SqlQuery<'a> {
+    let (options, bindings) = split_options(args, &[]);
+    let mut query = build(options);
+    query.bindings = bindings;
+    query
+}
+
+struct Operand<'a> {
+    query: Option<crate::SqlQuery<'a>>,
+    shared: bool,
+    referenced: bool,
+}
+
+fn operand<'a>(built: &mut [Operand<'a>], index: usize) -> Result<crate::SqlQuery<'a>, Error> {
+    built
+        .get_mut(index)
+        .and_then(|item| {
+            item.referenced = true;
+            if item.shared {
+                item.query.clone()
+            } else {
+                item.query.take()
+            }
+        })
+        .ok_or_else(|| Error::Composition("Invalid composition operand".into()))
+}
+
+impl RawCompiler {
+    pub fn new(tytx: &str) -> Result<Self, Error> {
+        let source = Bag::from_tytx(
+            &crate::declaration::registry(),
+            &Encoded::from(tytx),
+            Transport::Json,
+            true,
+        )
+        .map_err(|e| Error::InvalidModel(e.to_string()))?;
+        let dialect = match crate::source_dialect(&source)?.0 {
+            Dialect::Postgres => "postgres",
+            Dialect::Sqlite => "sqlite",
+            Dialect::Mysql => "mysql",
+            Dialect::DuckDb => "duckdb",
+            Dialect::Mssql => "mssql",
+        };
+        Ok(Self {
+            source,
+            tables: BTreeMap::new(),
+            dialect,
+        })
+    }
+
+    /// Build a fresh environment per request. Never retain one tenant's keys for the next read.
+    fn resolve(&mut self, request: Value) -> Result<(crate::SqlQuery<'_>, bool), Error> {
+        let Value::Object(mut args) = request else {
+            return Err(Error::Query("Expected a query object".into()));
+        };
+        let operation = args.remove("operation").unwrap_or(json!("select"));
+        if let Some(d) = args.remove("dialect") {
+            if d != self.dialect {
+                return Err(Error::Query("Model and adapter dialect differ".into()));
+            }
+        }
+        let env = QueryEnvironment::default();
+        if let Some(values) = args.remove("environment") {
+            let Value::Object(values) = values else {
+                return Err(Error::Query("Expected an environment object".into()));
+            };
+            env.update(values);
+        }
+        let steps: Vec<Step> = if let Some(value) = args.remove("steps") {
+            if !args.is_empty() {
+                return Err(Error::Composition("Unexpected outer query options".into()));
+            }
+            serde_json::from_value(value).map_err(|e| Error::Composition(e.to_string()))?
+        } else {
+            let Some(Value::String(table)) = args.remove("table") else {
+                return Err(Error::Query("Expected a table".into()));
+            };
+            vec![Step::Table {
+                table,
+                options: args,
+            }]
+        };
+        if steps.is_empty() || steps.len() > 256 {
+            return Err(Error::Composition("Expected 1 to 256 query steps".into()));
+        }
+        for step in &steps {
+            if let Step::Table { table, .. } | Step::Search { table, .. } = step {
+                let t = match self.tables.entry(table.clone()) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let t = Table::from_source(&self.source, e.key())?.into_raw_sql();
+                        e.insert(t)
+                    }
+                };
+                t.environment = env.clone();
+            }
+        }
+        let mut built = Vec::with_capacity(steps.len());
+        for step in steps {
+            let shared = matches!(step, Step::Cte { .. });
+            let query = match step {
+                Step::Table {
+                    table,
+                    options: opts,
+                } => with_options(opts, |args| self.tables[&table].sql_query(args)),
+                Step::Search {
+                    table,
+                    method,
+                    options,
+                } => method.build(&self.tables[&table], options)?,
+                Step::Derived {
+                    parent,
+                    options: opts,
+                } => {
+                    let parent = operand(&mut built, parent)?;
+                    with_options(opts, |args| parent.query(args))
+                }
+                Step::Cte {
+                    parent,
+                    name,
+                    materialized,
+                } => operand(&mut built, parent)?.cte(&name, materialized)?,
+                Step::Set { op, left, right } => {
+                    let a = operand(&mut built, left)?;
+                    let b = operand(&mut built, right)?;
+                    match op.as_str() {
+                        "UNION" => a.union(b)?,
+                        "UNION ALL" => a.union_all(b)?,
+                        "INTERSECT" => a.intersect(b)?,
+                        "EXCEPT" => a.except(b)?,
+                        _ => return Err(Error::Composition("Unknown set operation".into())),
+                    }
+                }
+            };
+            built.push(Operand {
+                query: Some(query),
+                shared,
+                referenced: false,
+            });
+        }
+        let query = built.pop().unwrap().query.unwrap();
+        // Every edge points backwards. Requiring a later use of every
+        // non-root step also rules out disconnected chains of shared CTEs.
+        if built.iter().any(|item| !item.referenced) {
+            return Err(Error::Composition("Unused composition operand".into()));
+        }
+        let count = match operation.as_str() {
+            Some("select") => false,
+            Some("count") => true,
+            _ => return Err(Error::UnsupportedFeature("Expected select or count".into())),
+        };
+        Ok((query, count))
+    }
+
+    /// Prepare a query for the native Rust driver.
+    pub fn query(&mut self, request: Value) -> Result<CompiledQuery, Error> {
+        let (q, count) = self.resolve(request)?;
+        if count {
+            q.count()
+        } else {
+            q.compiled()
+        }
+    }
+
+    /// Return a named plan for adapter preparation in the embedding language.
+    pub fn compile(&mut self, request: Value) -> Result<Value, Error> {
+        let (query, count) = self.resolve(request)?;
+        let p = query.read_plan(count)?;
+        let scopes = p
+            .scoped
+            .as_ref()
+            .map(|s| json!({"targets":s.targets,"missing":s.missing,"fixed":s.fixed}));
+        let mut response = json!({"compiler":"asqueel-rust-raw/1","dialect":self.dialect,
+            "sql":p.sql,"params":p.params,"columns":p.columns,
+            "input_parameters":p.input_parameters,"local_parameters":p.local_parameters(),
+            "environment_keys":p.environment_keys,"evaluate_bag_columns":p.evaluate_bag_columns,
+            "for_update":p.for_update,"lock_table":p.lock_table,"lock_column":p.lock_column,
+            "scopes":scopes,"dependencies":p.dependencies});
+        if !p.warnings.is_empty() {
+            response["warnings"] = json!(p.warnings);
+        }
+        Ok(response)
+    }
+}
+
+impl RawCompiler {
+    /// Physical PostgreSQL keys declared by the prepared model. Skip remote
+    /// stores, ambiguous physical mappings and non-scalar keys.
+    pub fn scalar_primary_keys(&self) -> Result<Vec<(String, String, String)>, Error> {
+        Ok(self
+            .postgres_columns()?
+            .into_iter()
+            .filter_map(|(schema, table, key, _)| Some((schema, table, key?)))
+            .collect())
+    }
+
+    /// Physical schema, table, scalar primary key and plain DATE columns.
+    pub fn postgres_columns(&self) -> Result<Vec<PostgresColumns>, Error> {
+        use crate::declaration;
+        if self.dialect != "postgres" {
+            return Ok(Vec::new());
+        }
+        let (dialect, schema) = crate::source_dialect(&self.source)?;
+        let prepared = declaration::prepare(&self.source, dialect)?;
+        let mut keys = BTreeMap::new();
+        for pkg in declaration::packages(prepared.as_ref()) {
+            for table in declaration::members(pkg, "tables") {
+                let model = crate::TableModel::from_nodes(pkg, table, schema)?;
+                if model.remote_store || model.schema.is_empty() {
+                    continue;
+                }
+                let key = match model.physical_keys.as_slice() {
+                    [k] => model.columns.get(k).cloned(),
+                    _ => None,
+                };
+                let dates = model
+                    .dtypes
+                    .iter()
+                    .filter(|(_, dtype)| dtype.as_str() == "D")
+                    .filter_map(|(column, _)| model.columns.get(column).cloned())
+                    .collect();
+                keys.entry((model.schema, model.name))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some((key, dates)));
+            }
+        }
+        Ok(keys
+            .into_iter()
+            .filter_map(|((s, t), metadata)| metadata.map(|(key, dates)| (s, t, key, dates)))
+            .collect())
+    }
+}

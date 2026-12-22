@@ -6,6 +6,24 @@ All notable changes to asqueel (Rust) are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Shared native read compiler, raw ABI, Parol expression parser and PostgreSQL optimizer.
+- SQLite and PostgreSQL parity drivers for Python, Rust and JavaScript.
+
+### Changed
+
+- Updated `genro-bag` to 0.2. Applications passing a `Bag` to
+  `Table::from_source` must also use `genro-bag` 0.2. Rust treats the
+  0.1 and 0.2 types as distinct.
+
+### Fixed
+
+- Restored the standalone AST inspector and its UTF-8 byte offsets for
+  ordered aggregates. The inspector and compiler share the SQL lexer.
+- Preserved dollar signs in quoted output names and aligned missing
+  relation diagnostics after a row selector across compilation modes.
+
 ## [0.10.0] — 2026-12-03
 
 First release on crates.io. The version number follows the minor version of

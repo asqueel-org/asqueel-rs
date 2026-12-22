@@ -164,7 +164,10 @@ def python_cases(db, dialect):
 
 def compare(dialect, target, schema, rust_args):
     owner = AsqueelDb(model(dialect, target, schema))
-    session = owner.session()
+    session = owner.open()
+    if os.getenv("ASQUEEL_RAW_SQL") == "1":
+        from asqueel.compiler import _TreeContext
+        session.compiler.context_class = _TreeContext
     try:
         python = python_cases(session, dialect)
     finally:
@@ -177,7 +180,7 @@ def compare(dialect, target, schema, rust_args):
     for name in differences:
         print(f"{dialect} {name}:\n  python {python[name]}\n  rust   {rust[name]}")
     lateral = "LEFT JOIN LATERAL" in python["shared aggregates"]["sql"]
-    assert lateral == (dialect == "postgres"), python["shared aggregates"]["sql"]
+    assert lateral == (dialect == "postgres" and os.getenv("ASQUEEL_RAW_SQL") != "1"), python["shared aggregates"]["sql"]
     assert python["written names"]["rows"] == [[["Contact", 1]]], python["written names"]
     assert python["parts lose their order"]["sql"].count("ORDER BY") == 2
     assert all("error" in python[name] for name in ("ambiguous navigation", "ambiguous navigation of three"))

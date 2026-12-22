@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -40,7 +41,8 @@ def check(db):
         table.insert(dict(id=key, account_name=name, suburb="Roma" if key else None,
                           state="IT" if key % 2 else None))
     db.commit()
-    provider = AsqueelSelect(db.shared)
+    # Gramlot still names its session factory session(). Asqueel exposes open().
+    provider = AsqueelSelect(SimpleNamespace(session=db.shared.open))
     provider.register("customers", "app.customer", identifier="id", caption="account_name",
                       columns=("suburb",))
     with psycopg.connect(db.conninfo) as connection:

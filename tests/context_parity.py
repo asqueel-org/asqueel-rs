@@ -22,7 +22,7 @@ def python_case(path):
     customer.column("created_by", dtype="T", onInserting="setCurrentUser")
 
     shared = AsqueelDb(config)
-    db = shared.session()
+    db = shared.open()
     try:
         db.migrate()
         db.commit()

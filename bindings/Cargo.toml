@@ -1,0 +1,16 @@
+[package]
+name = "asqueel-raw"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+asqueel-optimizer = { path = "optimizer", features = ["model"] }
+asqueel = { path = ".." }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.32.1", features = ["column_decltype"] }

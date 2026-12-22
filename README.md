@@ -1,5 +1,13 @@
 # asqueel-rs
 
+[![crates.io](https://img.shields.io/crates/v/asqueel)](https://crates.io/crates/asqueel)
+[![CI on develop](https://github.com/asqueel-org/asqueel-rs/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/asqueel-org/asqueel-rs/actions/workflows/ci.yml?query=branch%3Adevelop)
+[![API documentation](https://docs.rs/asqueel/badge.svg)](https://docs.rs/asqueel/latest/asqueel/)
+
+[Released Rust API](https://docs.rs/asqueel/latest/asqueel/) · [Python comparisons](#compare-with-python) · [Rust migration manual](https://github.com/asqueel-org/asqueel-migration-rs/blob/main/README.md#library)
+
+The CI badge tracks `develop`. This checkout can include changes beyond the published crate. CI runs the Rust suite and the PostgreSQL cache test. Cross-language parity checks require separate fixtures.
+
 [Syntax review on invoices and customers](docs/syntax-review.md) · [Comparison with Diesel and SeaORM](docs/orm-comparison.md)
 
 Rust implementation of a first Asqueel read query, derived from the Python SQLite products example. The crate exposes a model-aware compiler. The query refers to logical columns such as `$name`. The compiler resolves physical names from a declaration or an explicit mapping. The compiler returns SQL and named parameters separately.
@@ -45,6 +53,28 @@ The same escape works for a leading `@`. Python checks only the first segment
 to recognize a relation expression. When a value is meant as literal user text,
 escape the leading model marker. `plan_query()` exposes the named SQL, original
 values and consumed input names. `query()` prepares the values for execution.
+Use trusted SQL expressions for projections and ordering. The compiler resolves
+model references and leaves SQL syntax validation to the database. Bind user
+values through `sqlparams`. A formula inherits its calling scope, then adds
+`var_*` bindings. Each nested SELECT inherits that scope and can shadow names
+with its own `sqlparams` in all five clauses.
+
+```rust
+let page = customers.query(kw! {
+    columns: "$id+1 AS next_id", order_by: "abs($id) DESC NULLS LAST",
+    limit: 20, offset: 40
+})?;
+let cities = customers.sql_query(kw! {columns: "$city", distinct: true});
+let count_query = cities.count()?;
+```
+
+`SqlQuery::count()` returns a compiled query. For a plain base query, read
+`gnr_row_count`. For grouped or distinct base queries, count the returned rows.
+A composition uses an outer count. `for_update: true` locks the base table rows
+on PostgreSQL, where `"NOWAIT"` and `"SKIP LOCKED"` are also available. Execute
+inside a transaction to retain the locks. SQLite takes a write reservation.
+It starts `BEGIN IMMEDIATE` if needed and leaves commit or rollback to the caller.
+
 
 The [sales model](examples/support/sales.rs) includes both tables, a foreign key,
 an index, an alias and the invoice formulas. `finish()` validates forward
@@ -167,13 +197,125 @@ let rows = query.fetch(&mut client)?;
 ```
 
 `plan_query()` exposes `environment_keys`. The compiled SQL and its parameter
-map remain available for inspection. Fetch re-reads those environment keys.
+map remain available for inspection. Native fetch re-reads scalar bindings.
+Partition decisions, expanded lists and symbolic periods can also change
+the SQL itself. In those cases the compiled read
+retains a copy of the input query and model. When a relevant value changes,
+fetch rebuilds the read with one environment snapshot, preserving shared CTEs,
+the translation mode and explicit rebindings. A SELECT keeps its original
+`#ENV` literals during a refresh. A count re-evaluates them when their
+inputs change. A refresh error fails the read.
+The SQL and values inspected on the original object remain the initial plan.
+For drivers executing exported SQL directly, compile again after session
+changes.
+
 SQLite writes read the environment of their `WriteHooks` handle. Its
 `*_sqlite_with_options` methods accept `kw! { ignore_partition: true }` for an
 explicit bypass. For raw named statements use `CompiledQuery::new(sql, params)`.
 The [parity audit](docs/parity-audit.md) includes the comparison with Python.
 
+## Formula macros and XML columns
+
+`#THIS` resolves a field relative to the formula owner. In a correlated query
+it refers to the outer row. `#ENV(user)` reads the compilation snapshot and
+quotes the result. `#ENV(nick,user)` tries the second key if the first is absent.
+A key absent from the snapshot is an error. The compiler runs no host method.
+
+```rust
+person.formula_column("parent_name", "#THIS.@parent_id.name", kw! {dtype: "T"})?;
+person.formula_column("label", "#TEMPLATE('${n}: ${p}', $name AS n, $parent_name AS p)", kw! {dtype: "T"})?;
+let child = serde_json::json!({"table": "app.person", "where": "$parent_id=#THIS.id"});
+person.formula_column("has_children", serde_json::Value::Null, kw! {exists: child.clone(), dtype: "B"})?;
+person.formula_column("status", "CASE WHEN #kids THEN 1 ELSE 0 END", kw! {exists_kids: child})?;
+```
+
+A named `select_total` inserts a scalar subquery at `#total`. An `exists_kids`
+inserts a boolean test at `#kids`. Supply a mapping, or register a
+`subquery_<name>` method and supply its name without the prefix.
+`#TEMPLATE` supports named SQL expressions, repeated placeholders and
+`$$` for a dollar sign. A NULL expression contributes empty text.
+
+```rust
+let query = table.query(kw! {
+    columns: "$id,#BAG($payload) AS doc,#BAGCOLS($payload)", order_by: "$id"
+})?;
+let rows = query.fetch_bags(&connection)?;
+```
+
+The example uses SQLite. Pass `&mut client` on PostgreSQL. `fetch_bags()`
+returns ordered maps of Genro values. `doc` contains a Bag. Its XML source
+can be NULL (an empty Bag), a document or sibling elements. `#BAGCOLS`
+sets the original field to NULL and adds fields such as `payload_sub_x`.
+A missing leaf is NULL. PostgreSQL conversion supports the record scalar
+types and bytea. The existing `fetch()` returns driver-native rows with raw
+XML. A separate executor can use `evaluate_bag_columns` on the compiled plan.
+
+Run `cargo test --test macros` and
+`PYTHONPATH=../asqueel/src ../asqueel/venv/bin/python tests/macros_parity.py`.
+For a live PostgreSQL test, set `ASQUEEL_TEST_DSN` to a disposable database
+and run `cargo test --test macros postgres_macros -- --ignored`.
+
+## Inclusive ranges in WHERE and formula columns
+
+```rust
+let plan = invoice.plan_query(kw! {
+    columns: "$id", r#where: "#IN_RANGE($total,:low,:high)",
+    sqlparams: kw! {low: 0, high: 9}
+})?;
+```
+
+Both ends are inclusive. A NULL bound leaves that end open. With two NULL
+bounds every row matches, including rows with a NULL value. Otherwise a NULL
+value is excluded by WHERE. In a formula column, declare local parameters
+with `var_low` and `var_high`. As in Python, use simple operands such as
+fields, relation paths and parameters. Put casts outside the macro.
+
+Run `cargo test --test in_range` for SQLite checks and
+`PYTHONPATH=../asqueel/src ../asqueel/venv/bin/python tests/in_range_parity.py`
+to compare compiled SQL, bindings and environment keys with Python.
+
+## Symbolic dates in WHERE
+
+The Rust compiler expands `#PERIOD` with the Genro Toolbox period parser.
+Set the work date (ISO) and locale explicitly for reproducible results.
+
+```rust
+invoice.update_env([("workdate", serde_json::json!("2026-10-14")),
+                    ("locale", serde_json::json!("it"))]);
+let plan = invoice.plan_query(kw! {
+    columns: "$id", r#where: "#PERIOD($issued,:period)",
+    sqlparams: kw! {period: "mese scorso"}
+})?;
+```
+
+This binds the inclusive dates 2026-09-01 and 2026-09-30 as ISO strings.
+A single day uses equality. Open periods use one comparison, and an empty
+period matches every row. Recompile to use a new work date. Standalone compilation requires both keys in the snapshot. For application
+defaults, create tables with `QueryEnvironment::application().table(&source, name)`.
+This resolves absent work dates to today and checks `GNR_LOCALE`, process
+locale variables and finally `en_GB`. Set the locale explicitly to match Python
+sessions that change their locale at runtime.
+
+Run `cargo test --test period` for SQLite and compiler checks. With the sibling
+Genro Toolbox checkout, run
+`PYTHONPATH=../asqueel/src ../asqueel/venv/bin/python tests/period_parity.py`
+to compare plans and the rows selected at and around each date boundary.
+
 ## Compare with Python
+
+Run `PYTHONPATH=../asqueel/src ../asqueel/venv/bin/python tests/select_parity.py`
+for both dialects. This executes the SQLite queries in memory. Set
+`ASQUEEL_TEST_DSN` to a disposable PostgreSQL database to execute the PostgreSQL
+queries as well. The two drivers use separate temporary tables with the same data.
+
+Run [tests/virtual_parity.py](tests/virtual_parity.py) with the same environment
+to compare virtual relations, SQL expressions and result metadata. Rust reads
+both the authored TYTX recipe and the model prepared by Python. The table
+builder accepts `table.sys_fields(kw!{draft:true})`. SELECT model preparation
+expands the generated fields and infers foreign key types on an owned copy.
+Both plans execute on one
+connection per dialect so duplicate output names can be compared by position.
+Without `ASQUEEL_TEST_DSN`, PostgreSQL checks cover compilation only.
 
 From this directory, with the sibling Asqueel checkout and its Python environment installed:
 
@@ -197,14 +339,30 @@ prints the model without opening a database.
 This first slice covers `db`, `connection`, `packages`, `package`, `tables`,
 `table`, `columns`, and `column`, with the scalar fields used by the customer
 and products examples. The builder inserts the `tables` and `columns`
-collections for the usual shorthand declarations. Recipe overlays, other virtual column types and full semantic model validation are future work.
+collections for the usual shorthand declarations. The table builder also
+supports `alias_column`, `formula_column`, `composite_column`, `virtual_relation`,
+`sub_query_column` and `bag_item_column`. See the [executable example](tests/virtual_parity.rs).
+The package builder accepts `pkg.column_type("money", "N", kw!{size:"14,2"})`.
+Use `plan.columns` after a successful `table.plan_query(...)` to inspect the output
+names, types, sources, labels and encryption modes. These modes participate
+in projection and set operation checks. Fetching raw SQL results does not
+decrypt them. XPath extraction requires PostgreSQL.
+
+Recipe overlays and full semantic model
+validation are future work.
 
 The build reads [the Python grammar export](grammar/configuration-grammar.json).
 Run `PYTHONPATH=../asqueel/src ../asqueel/venv/bin/python tests/python_grammar.py`
 to check it against the Python checkout. Use `--update` to regenerate it.
 Set `ASQUEEL_CONFIG_GRAMMAR` to select another copy.
 The [algorithm parity audit](docs/parity-audit.md) covers the ORM modules and their current limits.
-The crate uses `genro-bag` and `genro-toolbox` from crates.io. To build
+This checkout uses `genro-bag` 0.2 and `genro-toolbox` from crates.io.
+If your application passes a `Bag` to `Table::from_source`, use
+`genro-bag = "0.2"` in your application too. When serializing models,
+call `source.to_tytx(&registry, Transport::Json)` without the old
+`compact` argument.
+
+To build
 against local checkouts, add a `[patch.crates-io]` table with `path` entries
 to `.cargo/config.toml` in your user or project directory. Do not commit it.
 
@@ -420,7 +578,10 @@ table and alias, each hop looks up the declared relation, extends the path with
 its foreign-key table and column, then reuses or allocates an alias for that path and
 base alias. Resolving an alias column starts from its owning table.
 Each SELECT has its own join aliases. The model registers both directions of
-each single-column foreign key. For example, a profile can declare its owner
+each foreign key. Declare composite endpoints with
+`table.composite_column("pair", "part_a,part_b", kw! {})?` and attach the
+relation to the composite. A declared `join_on`, `cnd` or `between` predicate
+replaces the default key comparison. For example, a profile can declare its owner
 and give the customer a scalar inverse path:
 
 ```rust
@@ -440,7 +601,7 @@ projection syntax:
 
 ```rust
 let totals = customer.query(kw! {
-    columns: "$id, @invoices.aggr(count() AS n, sum($amount) AS total, avg($amount) AS mean, min($amount) AS low, max($amount) AS high)",
+    columns: "$id, @invoices.aggregate(count() AS n, sum($amount) AS total, avg($amount) AS mean, min($amount) AS low, max($amount) AS high)",
     order_by: "$id"
 })?;
 ```
@@ -450,15 +611,15 @@ foreign key and the customer key. `count()` compiles to `COUNT(*)` and counts
 every matching invoice, including those with a NULL amount. SUM, AVG, MIN and
 MAX operate on non-NULL values and accept a model field, a formula or a scalar
 relation path. A customer without invoices gets one row with count zero and
-NULL for the four amount aggregates. Python and Rust both reject the direct
-`@invoices.sum($amount)` spelling during compilation.
+NULL for the four amount aggregates. A scalar measure also accepts the direct
+`@invoices.sum($amount)` spelling in projections, filters and ordering.
 
 Use `join` to return invoice codes as a string. The inner ordering sorts
 invoices within each customer. The outer ordering sorts the customers.
 
 ```rust
 let codes = customer.query(kw! {
-    columns: "$id, @invoices.order_by('$id ASC').aggr(join($code, :sep, :missing) AS codes)",
+    columns: "$id, @invoices.order_by('$id ASC').aggregate(join($code, :sep, :missing) AS codes)",
     sqlparams: kw! { sep: " | ", missing: "(empty)" },
     order_by: "$id DESC"
 })?;
@@ -473,7 +634,7 @@ Use `to_json` to return one object per invoice in an ordered array:
 
 ```rust
 let query = customer.query(kw! {
-    columns: "$id, @invoices.order_by('$id ASC').aggr(to_json($id, $code, $amount AS net) AS invoices)",
+    columns: "$id, @invoices.order_by('$id ASC').aggregate(to_json($id, $code, $amount AS net) AS invoices)",
     order_by: "$id DESC"
 })?;
 for row in query.fetch(&mut client)? {
@@ -487,8 +648,10 @@ amount produces `"net": null`; a customer without invoices gets `[]`.
 (dtype X), followed by the static virtual fields in declaration order.
 
 The [PostgreSQL parity test](tests/multihop_parity.py) gives both compilers the
-same declaration, compares the named SQL and bindings, then fetches the same
-committed rows through the native drivers. It also checks branching paths,
+same declaration and compares the named SQL, bindings and join counts before
+PostgreSQL-specific optimizations. By default it checks Rust's ordered rows
+against the optimized Python query on the same committed data. Set
+`ASQUEEL_RAW_SQL=1` to execute both raw plans. It also checks branching paths,
 a self-relation, alias expansion, inverse cardinality and compiler errors.
 
 ```sh
@@ -514,12 +677,149 @@ by `$double_amount DESC, $id ASC`. Its `formulaColumn` declares
 field or another formula on the same table by a nonnegative integer literal.
 
 With `--adjusted-amount 3`, the example compiles `$adjusted_amount` in the
-projection and ordering. Its declaration sets `sql_formula: true`.
-`Table::register_formula_method` attaches `sql_formula_adjusted_amount` to
-the invoice table. The method sets `var_factor` on its local copy of the
-column attributes and returns `$amount * :factor`. Each SELECT invokes the
-method once and reuses the generated parameter in both clauses.
+projection and ordering. Its declaration is `$amount * :env_multiplier`.
+The example puts `multiplier` in the table environment with `update_env`.
+Each fetch reads the value again from the environment.
+A column declared with `sql_formula: true` is an error: the compiler runs no
+`sql_formula_<name>` table method.
 
 ```sh
 PYTHONPATH=../asqueel/src ../asqueel/venv/bin/python tests/invoice_query_parity.py
 ```
+
+### Raw SQL for a downstream parser
+
+Use `Table::from_source(&source, name)?.into_raw_sql()` once per table,
+then call `plan_query` on that table for each request. The plan retains
+named placeholders, bindings and column metadata. PostgreSQL correlated
+aggregates remain independent. Apply the same mode to every set operand.
+The normal compiler remains the default. Expression parsing runs through
+[Parol generated from the canonical EBNF](docs/parol.md) in both modes.
+See the [production and branch matrix](docs/parol-coverage.md). Use `@invoices.aggregate(count() AS n)` for collection projections.
+
+With raw SQL, a valid unused keyword such as `limt=2` is a binding, so
+the query runs without a limit. Check `SelectPlan::warnings` or
+`CompiledQuery::warnings` before execution. Each warning names the
+unused keyword and the inputs used by that SELECT. Direct JSON responses
+include `warnings` only when nonempty. Use `sqlparams` to supply a shared
+mapping whose unused entries should produce no warning. Duplicate
+declarations, reserved options and invalid clause values still fail.
+
+For the raw application API, `table.query(kw!{columns:"$id", where:"$id=:rowidx", rowidx:2})`
+binds the value 2. This also applies to `sql_query` and direct JSON reads.
+The lower-level `plan_query` and `plan_count` compiler calls reject
+`rowidx` as an option. Pass `sqlparams:kw!{rowidx:2}` there instead.
+Only a named snapshot requests the internal `_rowidx` column.
+
+Run `ASQUEEL_RAW_SQL=1 python tests/virtual_parity.py` with the sibling
+Python package on PYTHONPATH to compare unoptimized plans. Without a test
+DSN, SQLite runs the queries and PostgreSQL checks compilation only.
+
+See [raw SQL coverage](docs/raw-coverage.md) for the EBNF inventory and
+positive and negative test families. Run `python tests/coverage_matrix.py`
+to check that the inventory matches the sibling grammar. The inventory
+distinguishes declaration checks from database execution.
+
+`SqlQuery::cte("sales", Some(true))` creates a materialized CTE. Clone
+the returned query to share a definition and its bindings in one statement.
+`Some(false)` requests NOT MATERIALIZED and `None` leaves the choice to the engine.
+The collection tests exercise per-owner limits, aggregate pivots, row
+selection and projected groups with both SQLite and PostgreSQL.
+
+    cargo test --test raw_collections
+    cargo test --test raw_collections postgres_collections -- --ignored
+
+Set ASQUEEL_TEST_DSN to an isolated PostgreSQL database for the ignored test.
+Run `python tests/raw_dialects.py` for DuckDB. Set ASQUEEL_MYSQL_PORT
+and ASQUEEL_MYSQL_PASSWORD only for a disposable MySQL server on loopback.
+The script creates and drops a randomly named database as root. SQL Server
+defaults to compilation only. For an authorized Developer edition run, set
+`ASQUEEL_TEST_MSSQL=1` to run a disposable SQL Server 2022 container with
+the locally installed Docker image and pymssql. See the [Parol runbook](docs/parol.md)
+for the license setting, isolation, executed cases and remaining differences.
+
+The optional pytest bridge builds the raw_fixture Rust example and routes
+SqlQuery compilation and rebinding to it. Run from the sibling Python
+checkout with its virtual environment active and ASQUEEL_TEST_DSN pointing
+to a disposable PostgreSQL cluster. For example
+
+    PYTHONPATH=../asqueel-rs/tests/support:src python -m pytest -o addopts= -p raw_plugin tests/many_aggregations tests/test_virtual_relation_grammar.py
+
+The summary separates tests that never reached Rust. Some tests assert
+specific optimized SQL shapes such as a single LEFT JOIN LATERAL. Keep
+those failures visible when comparing the unoptimized translator.
+
+### Application model inputs
+
+To compile columns provided by an application, construct an
+`ApplicationInputs` for one model and environment snapshot and call
+`table.with_application_inputs(inputs)?.into_raw_sql()`. The columns map
+holds dynamic formula declarations per fully qualified table. The methods
+map uses the same table keys and stores named model inputs.
+
+- `sql_formula_*` takes the updated attribute map, including the returned
+  expression, local variables and any named subqueries.
+- `subquery_*` takes an Asqueel query mapping on the current SELECT root.
+  Correlated references still use the owner of the column.
+- `env_*` takes a model expression. Environment keys take precedence.
+
+These inputs have the same trust requirements as the model itself. Bind
+caller values separately. Build a fresh snapshot after application methods
+change their results. An absent input in this mode yields
+`Error::MissingModelInput` with the table, method and original diagnostic.
+The Rust compiler does not execute application code. The optional pytest
+bridge obtains the model declarations from the fixture's application
+methods and sends them to Rust. It never uses the Python SQL compiler to
+resolve a missing declaration.
+
+    cargo test --test application_inputs
+    cargo test --test application_inputs scoped_inputs_postgres -- --ignored
+
+Use a disposable ASQUEEL_TEST_DSN for the second command.
+
+### Raw SELECT probes for generated columns and search
+
+Use a fresh disposable PostgreSQL database for each test. Set
+`ASQUEEL_TEST_DSN` accordingly. The first test creates a private fixture
+inside a transaction, including the `_asql_` schema, and rolls it back.
+It checks reads of generated columns and relations, including attachment
+ordering and optional files. It does not test the production DDL generator.
+
+    cargo test --locked --test grammar_matrix postgres_catalog -- --ignored
+
+The second test requires the vector extension in the test database.
+It uses temporary tables and checks native PostgreSQL types as well as
+NULL handling, stale embeddings and hybrid ranking.
+
+    cargo test --locked --test search_options postgres_search -- --ignored
+
+For Python integration, point `GNR_TEST_PG_HOST`, `GNR_TEST_PG_PORT` and
+`GNR_TEST_PG_USER` at a disposable cluster with database creation rights
+and pgvector available. The fixtures create and drop databases. From the
+Python checkout with its virtual environment active, run
+
+    PYTHONPATH=../asqueel-rs/tests/support:src python -m pytest -o addopts= -p raw_plugin tests/test_postgres_embeddings.py tests/test_postgres_fulltext.py
+
+
+### Row policies and locks
+
+    cargo test --locked --test policy_lock
+    cargo test --locked --test policy_lock postgres_ -- --ignored
+    python tests/raw_dialects.py
+
+Use a disposable `ASQUEEL_TEST_DSN` with permission to create schemas for
+the second command. It uses two connections and checks NOWAIT, SKIP LOCKED
+and the count before and after releasing a row. PostgreSQL rejects locking
+an aggregate directly. The raw count therefore locks the matching base rows
+in a subquery and counts them in the outer query. SQLite tests cover both
+a new transaction and a pre-existing deferred transaction.
+
+The Python driver checks policy results on DuckDB. Set `ASQUEEL_MYSQL_PORT`
+and `ASQUEEL_MYSQL_PASSWORD` for the additional loopback MySQL 8 probes
+using two connections and an isolated random database.
+
+For syntax checks, set `ASQUEEL_RAW_SYNTAX` to an output JSON file when
+running `tests/raw_dialects.py`. Use that file as standard input to
+`cargo run --locked --example dialect_syntax` in the sibling
+`asqueel-optimizer-rs` directory. The example uses sqlparser only.
+This checks SQL Server syntax without opening a SQL Server connection.

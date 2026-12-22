@@ -184,7 +184,7 @@ def oracle(path, steps):
     )
     model.column("id", dtype="I")
     shared = AsqueelDb(config)
-    db = shared.session()
+    db = shared.open()
     db.currentEnv["onCommittingStep"] = False
     customer = db.table("sales.customer")
     trace = []

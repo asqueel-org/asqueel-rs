@@ -1,0 +1,199 @@
+[
+  {
+    "name": "Proiezione",
+    "request": {
+      "table": "app.customer",
+      "columns": "$id,$name",
+      "order_by": "$id"
+    },
+    "reference": "SELECT t.id,t.name FROM customer t ORDER BY t.id"
+  },
+  {
+    "name": "Formula",
+    "request": {
+      "table": "app.invoice",
+      "columns": "$id,$double_amount",
+      "order_by": "$id"
+    },
+    "reference": "SELECT t.id,t.amount * 2 AS double_amount FROM invoice t ORDER BY t.id"
+  },
+  {
+    "name": "Relazione diretta",
+    "request": {
+      "table": "app.invoice",
+      "columns": "$id,@customer_id.name AS client",
+      "order_by": "$id"
+    },
+    "reference": "SELECT t.id,(select name from customer where id=t.customer_id) AS client FROM invoice t ORDER BY t.id"
+  },
+  {
+    "name": "Parametro",
+    "request": {
+      "table": "app.invoice",
+      "columns": "$id,$amount + :extra AS total",
+      "order_by": "$id",
+      "sqlparams": {
+        "extra": 7
+      }
+    },
+    "reference": "SELECT t.id,t.amount + 7 AS total FROM invoice t ORDER BY t.id"
+  },
+  {
+    "name": "Predicato",
+    "request": {
+      "table": "app.invoice",
+      "columns": "$id,$amount > 100 AS big",
+      "order_by": "$id"
+    },
+    "reference": "SELECT t.id,t.amount > 100 AS big FROM invoice t ORDER BY t.id"
+  },
+  {
+    "name": "Conteggio inverso",
+    "request": {
+      "table": "app.customer",
+      "columns": "$id,@invoices.count() AS n",
+      "order_by": "$id"
+    },
+    "reference": "SELECT t.id,(select count(*) from invoice where customer_id=t.id) AS n FROM customer t ORDER BY t.id"
+  },
+  {
+    "name": "Somma inversa",
+    "request": {
+      "table": "app.customer",
+      "columns": "$id,@invoices.sum($amount) AS total",
+      "order_by": "$id"
+    },
+    "reference": "SELECT t.id,(select sum(amount) from invoice where customer_id=t.id) AS total FROM customer t ORDER BY t.id"
+  },
+  {
+    "name": "Esistenza",
+    "request": {
+      "table": "app.customer",
+      "columns": "$id,@invoices.exists($amount > 100) AS ok",
+      "order_by": "$id"
+    },
+    "reference": "SELECT t.id,exists(select 1 from invoice where customer_id=t.id and amount>100) AS ok FROM customer t ORDER BY t.id"
+  },
+  {
+    "name": "Aggregazione",
+    "request": {
+      "table": "app.customer",
+      "columns": "$id,@invoices.aggregate(count() AS n,sum($amount) AS total)",
+      "order_by": "$id"
+    },
+    "reference": "SELECT t.id,(select count(*) from invoice where customer_id=t.id) AS n,(select sum(amount) from invoice where customer_id=t.id) AS total FROM customer t ORDER BY t.id"
+  },
+  {
+    "name": "Scelta di riga",
+    "request": {
+      "table": "app.customer",
+      "columns": "$id,@invoices.@max($id).amount AS latest",
+      "order_by": "$id"
+    },
+    "reference": "SELECT t.id,(select amount from invoice where customer_id=t.id order by id desc limit 1) AS latest FROM customer t ORDER BY t.id"
+  },
+  {
+    "name": "Gruppi e HAVING",
+    "request": {
+      "table": "app.invoice",
+      "columns": "$customer_id,sum($amount) AS total",
+      "group_by": "$customer_id",
+      "having": "sum($amount)>100",
+      "order_by": "$customer_id"
+    },
+    "reference": "SELECT customer_id, sum(amount) AS total FROM invoice GROUP BY customer_id HAVING sum(amount)>100 ORDER BY customer_id"
+  },
+  {
+    "name": "Pagina",
+    "request": {
+      "table": "app.invoice",
+      "columns": "$id",
+      "order_by": "$id DESC",
+      "limit": 2,
+      "offset": 1
+    },
+    "reference": "SELECT id FROM invoice ORDER BY id DESC LIMIT 2 OFFSET 1"
+  },
+  {
+    "name": "Filtro NULL",
+    "request": {
+      "table": "app.invoice",
+      "columns": "$id",
+      "where": "$amount IS NULL",
+      "order_by": "$id"
+    },
+    "reference": "SELECT id FROM invoice WHERE amount IS NULL ORDER BY id"
+  },
+  {
+    "name": "Parametro ripetuto",
+    "request": {
+      "table": "app.invoice",
+      "columns": "$id",
+      "where": "$amount>:v OR $amount=:v",
+      "sqlparams": {
+        "v": 100
+      },
+      "order_by": "$id"
+    },
+    "reference": "SELECT id FROM invoice WHERE amount>100 OR amount=100 ORDER BY id"
+  },
+  {
+    "name": "Filtro su relazione diretta",
+    "request": {
+      "table": "app.invoice",
+      "columns": "$id",
+      "where": "@customer_id.id IS NOT NULL AND $amount>100",
+      "order_by": "$id"
+    },
+    "reference": "SELECT id FROM invoice WHERE customer_id IS NOT NULL AND amount>100 ORDER BY id"
+  },
+  {
+    "name": "Relazione virtuale filtrata",
+    "request": {
+      "table": "app.customer",
+      "columns": "$id,@large.count() AS n",
+      "order_by": "$id"
+    },
+    "reference": "SELECT t.id,(select count(*) from invoice where customer_id=t.id AND amount>130) AS n FROM customer t ORDER BY t.id"
+  },
+  {
+    "name": "Alias automatico",
+    "request": {
+      "table": "app.invoice",
+      "columns": "$id,@customer_id.name",
+      "order_by": "$id"
+    },
+    "reference": "SELECT i.id,c.name AS _at_customer_id_name FROM invoice i LEFT JOIN customer c ON c.id=i.customer_id ORDER BY i.id"
+  },
+  {
+    "name": "Minimo di riga",
+    "request": {
+      "table": "app.customer",
+      "columns": "$id,@invoices.@min($id).amount AS first_amount",
+      "order_by": "$id"
+    },
+    "reference": "SELECT c.id,(SELECT amount FROM invoice WHERE customer_id=c.id ORDER BY id LIMIT 1) AS first_amount FROM customer c ORDER BY c.id"
+  },
+  {
+    "name": "Pivot",
+    "request": {
+      "table": "app.customer",
+      "columns": "$id,@invoices.aggregate(count() AS n,pivot=($id,[10:12]))",
+      "order_by": "$id"
+    },
+    "reference": "SELECT c.id,count(i.id) FILTER(WHERE i.id=10) AS n_10,count(i.id) FILTER(WHERE i.id=11) AS n_11 FROM customer c LEFT JOIN invoice i ON i.customer_id=c.id GROUP BY c.id ORDER BY c.id"
+  },
+  {
+    "name": "Parametro Unicode",
+    "request": {
+      "table": "app.customer",
+      "columns": "$id,$name",
+      "order_by": "$id",
+      "where": "$name=:wanted",
+      "sqlparams": {
+        "wanted": "Léo"
+      }
+    },
+    "reference": "SELECT id,name FROM customer WHERE name='Léo' ORDER BY id"
+  }
+]
