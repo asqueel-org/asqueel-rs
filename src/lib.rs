@@ -222,7 +222,9 @@ enum Formula {
     Method,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 mod bag_columns;
+#[cfg(not(target_arch = "wasm32"))]
 pub use bag_columns::{BagRow, IntoBagRow};
 mod environment;
 pub use environment::QueryEnvironment;
@@ -657,6 +659,7 @@ impl Table {
 }
 
 mod application_inputs;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cached_fetch;
 pub use application_inputs::ApplicationInputs;
 mod casefold;
@@ -666,28 +669,42 @@ pub use compiler::{BaseQueryCompiler, PostgresQueryCompiler, QueryCompiler};
 pub use composition::SqlQuery;
 pub use select::dependencies::{Clause, FieldUse, ManyUse, Reference, SelectDependencies};
 pub mod declaration;
+#[cfg(not(target_arch = "wasm32"))]
 mod fetch;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod hooks;
+#[cfg(not(target_arch = "wasm32"))]
 mod postgres_fetch;
 mod query;
 pub mod raw;
 mod record_plan;
 mod relations;
+mod representation;
 mod sql_lexer;
 mod sql_parameters;
 pub use query::QueryArg;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod deferred;
+#[cfg(not(target_arch = "wasm32"))]
 mod postgres_session;
 mod select;
 pub use select::ResultColumn;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod session;
+#[cfg(not(target_arch = "wasm32"))]
 mod sqlite;
+#[cfg(not(target_arch = "wasm32"))]
 mod sqlite_session;
+#[cfg(not(target_arch = "wasm32"))]
 pub use postgres_session::{PostgresDriver, PostgresSession};
+#[cfg(not(target_arch = "wasm32"))]
 pub use session::{Session, SessionError};
+#[cfg(not(target_arch = "wasm32"))]
 pub use sqlite_session::{SqliteDriver, SqliteSession};
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use fetch::{FetchConnection, FetchError};
+#[cfg(not(target_arch = "wasm32"))]
 pub use sqlite::FetchRow;
 
 pub use genro_toolbox::{kw, Kwargs};

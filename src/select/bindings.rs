@@ -32,6 +32,7 @@ pub(super) struct State {
     // Rendered in the owner scope, opaque until the child's binding pass.
     owner_expressions: BTreeMap<String, String>,
     pub counter: usize,
+    host_calls: BTreeMap<(String, String), usize>,
     pub names: BTreeSet<String>,
     pub generated: BTreeSet<String>,
     pub context_keys: BTreeSet<crate::environment::ContextKey>,
@@ -166,6 +167,16 @@ impl SqlBindings {
             keys.into_iter()
                 .map(crate::environment::ContextKey::Literal),
         );
+    }
+
+    pub fn next_host_call(&self, table: &str, method: &str) -> usize {
+        let mut state = self.state.borrow_mut();
+        let n = state
+            .host_calls
+            .entry((table.into(), method.into()))
+            .or_default();
+        *n += 1;
+        *n
     }
 
     pub fn state(&self) -> Ref<'_, State> {

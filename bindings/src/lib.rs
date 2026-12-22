@@ -4,6 +4,9 @@ use serde_json::{json, Value};
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+#[cfg(target_arch = "wasm32")]
+type Keys = ();
+#[cfg(not(target_arch = "wasm32"))]
 use asqueel_optimizer::{inspect_with_keys, Keys};
 
 pub struct Handle(Result<RawCompiler, String>, Option<Keys>);
@@ -50,6 +53,11 @@ unsafe fn compile(handle: *mut Handle, request: *const c_char, optimize: bool) -
         let input = serde_json::from_slice(CStr::from_ptr(request).to_bytes())
             .map_err(|e| e.to_string())?;
         let mut output = compiler.compile(input).map_err(|e| e.to_string())?;
+        #[cfg(target_arch = "wasm32")]
+        if optimize {
+            return Err("WebAssembly uses the raw compiler".into());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if optimize {
             if output["dialect"] != "postgres" {
                 return Err("Optimized reads require PostgreSQL".into());
@@ -84,4 +92,19 @@ pub unsafe extern "C" fn asql_v1_free(data: *mut c_char) {
 #[no_mangle]
 pub unsafe extern "C" fn asql_v1_close(handle: *mut Handle) {
     drop(Box::from_raw(handle));
+}
+
+// JS copies UTF-8 bytes here before invoking the same ABI as native clients.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn asql_alloc(len: usize) -> *mut u8 {
+    Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut u8
+}
+
+/// # Safety
+/// Caller must pass an unreleased buffer and its exact original length.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub unsafe extern "C" fn asql_dealloc(ptr: *mut u8, len: usize) {
+    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
 }

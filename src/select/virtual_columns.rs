@@ -44,7 +44,7 @@ fn xpath_index(raw: &str) -> Result<String, Error> {
     if !INTEGER.is_match(text) {
         return Err(Error::Query(format!(
             "invalid literal for int() with base 10: {}",
-            crate::deferred::python_repr(&raw.into())
+            crate::representation::python_repr(&raw.into())
         )));
     }
     let mut normalized = String::new();

@@ -86,6 +86,12 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
         let next = at(1);
         let mode = enc.stack.last().map_or(role, |f| f.0);
         let prev = enc.previous;
+        // An environment fallback can be a qualified table name.
+        if mode == "#ENV" && next == "." && crate::symbol(word) && crate::symbol(at(2)) {
+            enc.put("ENV_KEY", token.start()..tokens[i + 2].end())?;
+            i += 3;
+            continue;
+        }
         let mut code = "SQL_TOKEN";
         if word == "#"
             && next

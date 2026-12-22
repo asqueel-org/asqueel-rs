@@ -78,10 +78,15 @@ pub(super) fn environment_value(
         .get(name)
         .or_else(|| fallback.and_then(|k| snapshot.get(k)))
     {
+        if value.is_object() {
+            return Err(Error::Query("#ENV value is not portable".into()));
+        }
         return Ok(format!("'{}'", env_text(value).replace('\'', "''")));
     }
     let target = match fallback {
-        Some(t) => table.relation_target(t)?,
+        Some(t) => table
+            .relation_target(t)
+            .map_err(|e| Error::Query(format!("#ENV({name},{t}): {e}")))?,
         None => owner,
     };
     let method = format!("env_{name}");
