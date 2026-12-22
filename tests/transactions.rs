@@ -94,10 +94,7 @@ fn compare_session_boundaries() -> Result<(), Box<dyn Error>> {
                     .map(drop)
                     .map_err(Into::into)
             }
-            "close" => {
-                session.take();
-                Ok(())
-            }
+            "close" => SqliteSession::close(&mut session).map_err(Into::into),
             _ => return Err(format!("unknown step {op}").into()),
         };
         let writer = session.as_mut().map(|db| {
@@ -137,5 +134,30 @@ fn failed_commit_preserves_the_in_memory_database_on_recovery() -> Result<(), Bo
         db.query_map(&query("SELECT id FROM t"), |r| r.get::<_, i64>(0))?,
         [1]
     );
+    Ok(())
+}
+
+#[test]
+fn explicit_close_preserves_pending_changes() -> Result<(), Box<dyn Error>> {
+    let mut slot = Some(SqliteSession::open(":memory:"));
+    let query = |s: &str| CompiledQuery::new(s.into(), Default::default());
+    query("CREATE TABLE t(id integer)").fetch(slot.as_mut().unwrap())?;
+    query("INSERT INTO t VALUES (1)").fetch(slot.as_mut().unwrap())?;
+    assert!(matches!(
+        SqliteSession::close(&mut slot),
+        Err(SessionError::PendingWork)
+    ));
+    assert_eq!(
+        query("SELECT * FROM t")
+            .fetch(slot.as_mut().unwrap())?
+            .len(),
+        1
+    );
+    slot.as_mut().unwrap().rollback()?;
+    assert!(query("SELECT * FROM t")
+        .fetch(slot.as_mut().unwrap())?
+        .is_empty());
+    SqliteSession::close(&mut slot)?;
+    assert!(slot.is_none());
     Ok(())
 }

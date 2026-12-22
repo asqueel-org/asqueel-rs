@@ -234,7 +234,7 @@ def replay_uuid(key, start_us, end_us):
 
 def reference(config, backend, group, rust, start_us, end_us):
     shared = AsqueelDb(config)
-    db = shared.session()
+    db = shared.open()
     customer = db.table("sales.customer")
     statements, events = [], []
     if group.get("custom"):

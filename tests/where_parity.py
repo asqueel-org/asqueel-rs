@@ -46,6 +46,9 @@ def declare(pkg):
 
 
 def compare(db, tmp, backend):
+    if os.getenv("ASQUEEL_RAW_SQL") == "1":
+        from asqueel.compiler import _TreeContext
+        db.compiler.context_class = _TreeContext
     table = db.table("app.customer")
     table.insert(dict(id=1, name="$absent", literal="@absent.name", expr="$id + 1",
                       escaped=r"\$id", pkey_text="$pkey"))
@@ -81,7 +84,13 @@ def compare(db, tmp, backend):
 
     case("original audit", "$id=:other", {"other": "$id"}, [1, 2])
     case("unused explicit sqlparam", "$id=:active", {"other": "$id", "active": 1}, [1])
-    case("missing scalar defaults to NULL", "$name=:other", {}, [])
+    try:
+        table.query("$id", where="$name=:other").fetch()
+    except ValueError as exc:
+        assert str(exc) == "Missing query parameters: other"
+    else:
+        raise AssertionError("Missing query binding accepted")
+    case("explicit NULL", "$name=:other", {"other":None}, [])
     case("virtual column", "$id<:other", {"other": "$twice"}, [1, 2])
     case("relation on right", "$parent_id=:other", {"other": "@parent_id.id"}, [2])
     case("relation checked on first segment", "$id=:other", {"other": "@parent_id.id + 1"}, [2])
@@ -114,7 +123,7 @@ def compare(db, tmp, backend):
     valid = len(cases)
     for name, value in [("unknown relation tail", "@parent_id.absent"),
                         ("inverse collection as scalar", "@children.id"),
-                        ("aggregate in WHERE", "@children.aggr(sum($id))")]:
+                        ("aggregate in WHERE", "@children.aggregate(sum($id))")]:
         opts = dict(columns="$id", where="$id=:other", sqlparams={"other": value}, order_by="$id")
         try:
             db.compiler.plan_select("app.customer", **opts)

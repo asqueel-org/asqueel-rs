@@ -44,6 +44,33 @@ impl ToSql for Scalar<'_> {
             Value::String(_) => return Err("PostgreSQL text cannot contain NUL".into()),
             Value::Number(n) => out.extend_from_slice(n.to_string().as_bytes()),
             Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+            Value::Array(values) => {
+                // PostgreSQL array input syntax, transmitted as one bound parameter.
+                out.extend_from_slice(b"{");
+                for (i, item) in values.iter().enumerate() {
+                    if i > 0 {
+                        out.extend_from_slice(b",")
+                    }
+                    match item {
+                        Value::Null => out.extend_from_slice(b"NULL"),
+                        Value::String(s) if !s.contains('\0') => {
+                            out.extend_from_slice(b"\"");
+                            for byte in s.bytes() {
+                                if matches!(byte, b'\\' | b'"') {
+                                    out.extend_from_slice(b"\\")
+                                }
+                                out.extend_from_slice(&[byte])
+                            }
+                            out.extend_from_slice(b"\"");
+                        }
+                        Value::Number(_) | Value::Bool(_) => {
+                            out.extend_from_slice(item.to_string().as_bytes())
+                        }
+                        _ => return Err("Expected scalar PostgreSQL array elements".into()),
+                    }
+                }
+                out.extend_from_slice(b"}")
+            }
             _ => return Err("expected a scalar PostgreSQL parameter".into()),
         }
         Ok(IsNull::No)
@@ -62,7 +89,7 @@ pub(crate) fn bindings(query: &CompiledQuery) -> Result<(String, Vec<Scalar<'_>>
     let mut sql = String::with_capacity(query.sql.len());
     let mut params = IndexMap::new();
     let mut pos = 0;
-    for m in crate::sql_parameters::parameter_matches(&query.sql, crate::Dialect::Postgres) {
+    for m in crate::sql_parameters::parameter_matches(&query.sql, crate::Dialect::Postgres, None) {
         let name = &query.sql[m.start + 1..m.end];
         let value = query
             .params
@@ -115,11 +142,10 @@ mod tests {
             let Some(native_sql) = case["native_sql"].as_str() else {
                 continue;
             };
-            let query = CompiledQuery {
-                live: None,
-                sql: case["sql"].as_str().unwrap().into(),
-                params: serde_json::from_value(case["prepared_params"].clone())?,
-            };
+            let query = CompiledQuery::new(
+                case["sql"].as_str().unwrap().into(),
+                serde_json::from_value(case["prepared_params"].clone())?,
+            );
             let (sql, values) = bindings(&query)?;
             assert_eq!(sql, native_sql, "{}", case["name"]);
             let values: Vec<_> = values.iter().map(|scalar| scalar.0).collect();
@@ -130,11 +156,10 @@ mod tests {
 
     #[test]
     fn bind_in_sql_order_reusing_slots_and_skipping_quoted_text_and_comments() {
-        let query = CompiledQuery {
-            live: None,
-            sql: r#"SELECT :z::int, "id:a", ':z', $$:a$$, /* :z */ :a, :z -- :absent"#.into(),
-            params: [("a".into(), json!("O'Neil")), ("z".into(), json!(1))].into(),
-        };
+        let query = CompiledQuery::new(
+            r#"SELECT :z::int, "id:a", ':z', $$:a$$, /* :z */ :a, :z -- :absent"#.into(),
+            [("a".into(), json!("O'Neil")), ("z".into(), json!(1))].into(),
+        );
         let (sql, values) = bindings(&query).unwrap();
         assert_eq!(
             sql,

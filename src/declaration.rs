@@ -42,6 +42,23 @@ pub(crate) fn scalar_json(value: &TytxValue) -> Option<Json> {
     })
 }
 
+pub(crate) fn json_data(value: &Value) -> Option<Json> {
+    match value {
+        Value::Scalar(s) => scalar_json(s),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| Some((k.clone(), json_data(v)?)))
+            .collect::<Option<Map<_, _>>>()
+            .map(Json::Object),
+        Value::List(items) => items
+            .iter()
+            .map(json_data)
+            .collect::<Option<Vec<_>>>()
+            .map(Json::Array),
+        _ => None,
+    }
+}
+
 /// Declare one configuration recipe. Values can be Rust expressions.
 /// The result is a SqlSourceBag on the TYTX wire. Construction can report a
 /// grammar error, including when an attribute value is supplied at runtime.
@@ -71,63 +88,30 @@ pub fn source(build: impl FnOnce(&mut Bag) -> Result<(), String>) -> Result<Bag,
     Ok(root)
 }
 
+/// The literal exported for options.type is Python's DTYPE.
+pub(crate) fn builtin_dtype(name: &str) -> bool {
+    static TYPES: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
+        let dtype = GRAMMAR["elements"]["type"]["attributes"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "dtype")
+            .unwrap();
+        serde_json::from_value(dtype["annotation"]["values"].clone()).expect("DTYPE literals")
+    });
+    TYPES.contains(name)
+}
+
+pub(crate) mod validation;
+
 fn allowed_field(tag: &str, key: &str) -> bool {
-    match tag {
-        "db" => matches!(key, "name" | "implementation"),
-        "connection" => matches!(key, "name" | "database" | "implementation"),
-        "package" => matches!(key, "name" | "sqlschema" | "sqlprefix"),
-        "table" => matches!(
-            key,
-            "name"
-                | "pkey"
-                | "sqlname"
-                | "sqlschema"
-                | "order_by"
-                | "pkey_columns"
-                | "pkey_columns_joiner"
-                | "draftField"
-                | "logicalDeletionField"
-        ),
-        "column" => matches!(
-            key,
-            "name"
-                | "dtype"
-                | "size"
-                | "notnull"
-                | "unique"
-                | "sqlname"
-                | "readOnly"
-                | "unmodifiable"
-                | "default"
-                | "sql_default"
-                | "sql_pg_default"
-                | "sql_sqlite_default"
-                | "sql_value"
-                | "sql_generatedExpression"
-                | "sql_pg_generatedExpression"
-                | "sql_sqlite_generatedExpression"
-                | "onInserted"
-                | "onInserting"
-                | "onUpdating"
-                | "onUpdated"
-                | "onDeleting"
-                | "onDeleted"
-                | "group"
-                | "trigger_table"
-        ),
-        "colgroup" => matches!(key, "name" | "name_long" | "name_short" | "comment"),
-        "aliasColumn" => matches!(key, "name" | "relation_path" | "dtype" | "group" | "static"),
-        "formulaColumn" => matches!(
-            key,
-            "name" | "sql_formula" | "select" | "dtype" | "group" | "static"
-        ),
-        "relation" => matches!(
-            key,
-            "related_column" | "foreign_key" | "one_one" | "relation_name" | "name"
-        ),
-        "index" => matches!(key, "name" | "columns" | "unique" | "method" | "where"),
-        _ => false,
-    }
+    GRAMMAR["elements"][tag]["attributes"]["parameters"]
+        .as_array()
+        .is_some_and(|params| {
+            params
+                .iter()
+                .any(|p| p["role"] == "attribute" && p["name"] == key)
+        })
 }
 
 fn accepts(annotation: &Json, value: &Json) -> bool {
@@ -137,16 +121,54 @@ fn accepts(annotation: &Json, value: &Json) -> bool {
             .unwrap()
             .iter()
             .any(|t| accepts(t, value)),
+        Some("generic") => {
+            let item = &annotation["arguments"][0];
+            let homogeneous = match annotation["origin"]["name"].as_str() {
+                Some("list") => true,
+                Some("tuple") => annotation["arguments"][1]["kind"] == "ellipsis",
+                _ => false,
+            };
+            homogeneous
+                && value
+                    .as_array()
+                    .is_some_and(|a| a.iter().all(|v| accepts(item, v)))
+        }
         Some("type") => match annotation["name"].as_str() {
-            Some("object" | "str") => value.is_string(),
+            Some("object") => value.is_string(),
+            Some("str") => value.is_string(),
+            Some("float") => value.is_number(),
+            Some("list" | "tuple") => value.is_array(),
+            Some("NoneType") => value.is_null(),
             Some("bool") => value.is_boolean(),
+            Some("int") => value.is_i64() || value.is_u64(),
             Some("dict") => value.is_object(),
             _ => false,
         },
+        Some("custom") => match annotation["name"].as_str() {
+            Some("positiveInt") => value.as_u64().is_some_and(|n| n > 0),
+            Some("nonNegativeInt") => value.is_u64(),
+            Some("nonNegativeNumber") => value.as_f64().is_some_and(|n| n >= 0.),
+            Some("sqlPrefix") => value
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && !s.ends_with('_')),
+            _ => false,
+        },
         Some("literal") => annotation["values"].as_array().unwrap().contains(value),
-        // The initial physical model supports the boolean variant of sqlprefix.
+
         _ => false,
     }
+}
+
+pub(crate) fn dynamic_attributes(values: Map<String, Json>) -> Result<Map<String, Json>, String> {
+    let fields = values
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.clone()))
+        .collect::<Vec<_>>();
+    attributes(
+        "formulaColumn",
+        &GRAMMAR["elements"]["formulaColumn"],
+        &fields,
+    )
 }
 
 fn attributes(
@@ -157,6 +179,47 @@ fn attributes(
     let parameters = spec["attributes"]["parameters"].as_array().unwrap();
     let mut attrs = Map::new();
     for &(key, ref value) in fields {
+        if tag == "column" && key == "encrypted" {
+            let mode = if value == &Json::Bool(true) {
+                "R"
+            } else {
+                value
+                    .as_str()
+                    .filter(|s| matches!(*s, "R" | "Q" | "X"))
+                    .ok_or_else(|| "encrypted must be R, Q or X".to_owned())?
+            };
+            if attrs.insert(key.into(), mode.into()).is_some() {
+                return Err(format!("Duplicate {tag}.{key}"));
+            }
+            continue;
+        }
+        if tag == "formulaColumn"
+            && ["select_", "exists_"]
+                .iter()
+                .any(|prefix| key.strip_prefix(prefix).is_some_and(crate::symbol))
+        {
+            if !value.is_object() && !value.is_string() {
+                return Err(format!("{tag}.{key} requires a subquery"));
+            }
+            if attrs.insert(key.into(), value.clone()).is_some() {
+                return Err(format!("Duplicate {tag}.{key}"));
+            }
+            continue;
+        }
+        if matches!(tag, "formulaColumn" | "virtualRelation" | "subQueryColumn")
+            && key.strip_prefix("var_").is_some_and(crate::symbol)
+        {
+            if tag == "virtualRelation" && value.as_str().is_none_or(|s| s.trim().is_empty()) {
+                return Err(format!("{tag}.{key} requires a parent expression"));
+            }
+            if value.is_array() || value.is_object() {
+                return Err(format!("{tag}.{key} requires a scalar"));
+            }
+            if attrs.insert(key.into(), value.clone()).is_some() {
+                return Err(format!("Duplicate {tag}.{key}"));
+            }
+            continue;
+        }
         if tag == "table" && key.strip_prefix("partition_").is_some_and(crate::symbol) {
             if !value.is_string() {
                 return Err(format!("{tag}.{key} requires a partition path"));
@@ -199,11 +262,13 @@ fn attributes(
             }
             _ => value,
         };
+        if owner == "sysFields" {
+            validation::system_field(attribute, value)?;
+        }
         // Python's column.default takes any object. The Rust record carries JSON values.
         let column_default = owner == "column" && attribute == "default";
-        if !allowed_field(owner, attribute)
-            || !(column_default || accepts(&param["annotation"], value))
-        {
+        let ordered_index = owner == "index" && attribute == "columns" && value.is_object();
+        if !(column_default || ordered_index || accepts(&param["annotation"], value)) {
             return Err(format!("Unsupported {tag}.{key} value: {value}"));
         }
         let value = match (tag, key, value.as_str()) {
@@ -251,33 +316,68 @@ fn insert<'a>(
     fields: &[(&str, Json)],
     build: impl FnOnce(&mut Bag, &str) -> Result<(), String>,
 ) -> Result<&'a mut BagNode, String> {
-    if !matches!(
-        tag,
-        "db" | "connection"
-            | "packages"
-            | "package"
-            | "tables"
-            | "table"
-            | "columns"
-            | "column"
-            | "virtual_columns"
-            | "formulaColumn"
-            | "aliasColumn"
-            | "colgroup"
-            | "relation"
-            | "indexes"
-            | "index"
-    ) {
+    if validation::option_level(tag).is_none()
+        && !matches!(
+            tag,
+            "extensions"
+                | "extension"
+                | "constraints"
+                | "constraint"
+                | "reset"
+                | "pyColumn"
+                | "db"
+                | "connection"
+                | "sysFields"
+                | "options"
+                | "type"
+                | "packages"
+                | "package"
+                | "tables"
+                | "table"
+                | "columns"
+                | "virtualRelation"
+                | "composites"
+                | "compositeColumn"
+                | "column"
+                | "virtual_columns"
+                | "formulaColumn"
+                | "bagItemColumn"
+                | "subQueryColumn"
+                | "aliasColumn"
+                | "colgroup"
+                | "relation"
+                | "indexes"
+                | "index"
+        )
+    {
         return Err(format!("Unsupported declarative element {tag}"));
     }
     let spec = &GRAMMAR["elements"][tag];
     let expected = spec["parent_tags"].as_str().unwrap_or("");
     let mut attrs = attributes(tag, spec, fields)?;
+    if tag == "virtualRelation" {
+        validation::virtual_relation(&attrs)?;
+    }
+    if tag == "requires" || validation::option_level(tag) == Some("table") {
+        validation::option(tag, parent, &attrs)?;
+    }
     if tag == "formulaColumn" {
-        let select = attrs.contains_key("select");
+        let select = attrs.contains_key("select") || attrs.contains_key("exists");
+        if attrs.contains_key("select") && attrs.contains_key("exists") {
+            return Err("formulaColumn: specify exactly one of sql_formula, select, exists".into());
+        }
+        if select
+            && attrs
+                .keys()
+                .any(|k| k.starts_with("select_") || k.starts_with("exists_"))
+        {
+            return Err("formulaColumn: named subqueries require sql_formula".into());
+        }
         let formula = attrs.get("sql_formula");
         if select && formula.is_some() {
-            return Err("formulaColumn: sql_formula cannot be combined with select".into());
+            return Err(
+                "formulaColumn: sql_formula cannot be combined with select or exists".into(),
+            );
         }
         if !select
             && formula != Some(&Json::Bool(true))
@@ -295,20 +395,38 @@ fn insert<'a>(
         attrs.entry("foreign_key").or_insert(json!(true));
     }
     if tag == "index" && !attrs.contains_key("name") {
-        let columns = attrs.get("columns").and_then(Json::as_str).unwrap_or("");
-        let suffix = column_names(columns).collect::<Vec<_>>().join("_");
+        let suffix = split_members(attrs.get("columns")).join("_");
         attrs.insert("name".into(), json!(format!("{table_name}_{suffix}_key")));
     }
     let name = attrs.get("name").and_then(Json::as_str);
-    if (tag != "connection" || attrs.contains_key("database"))
+    let named_connection = tag == "connection"
+        && (attrs.contains_key("database")
+            || attrs.contains_key("dsn")
+            || name.is_some_and(|n| {
+                let label = if n == "main" {
+                    "connection".to_owned()
+                } else {
+                    format!("connection_{n}")
+                };
+                bag.nodes().iter().any(|c| {
+                    c.label == label
+                        && (c.attrs.contains_key("database") || c.attrs.contains_key("dsn"))
+                })
+            }));
+    if (tag != "connection" || named_connection)
         && name.is_some_and(|s| s.trim().is_empty() || s.contains(['.', '@', '$', '/', '\\']))
     {
         return Err(format!("Invalid {tag} name"));
     }
     let bag = match (parent, tag) {
         ("db", "package")
-        | ("package", "table")
-        | ("table", "column" | "formulaColumn" | "aliasColumn" | "index") => {
+        | ("package", "table" | "type")
+        | ("table", "sysFields" | "constraint")
+        | (
+            "table",
+            "column" | "compositeColumn" | "formulaColumn" | "aliasColumn" | "bagItemColumn"
+            | "subQueryColumn" | "index" | "pyColumn",
+        ) => {
             // The shorthand methods select their canonical collection.
             if bag.get_node(expected).is_none() {
                 let mut section = BagNode::new(expected, source_bag());
@@ -326,9 +444,25 @@ fn insert<'a>(
     };
     let label = if tag == "connection" {
         match name {
-            Some(n) if n != "main" && attrs.contains_key("database") => format!("connection_{n}"),
+            Some(n) if n != "main" && named_connection => format!("connection_{n}"),
             _ => "connection".into(),
         }
+    } else if matches!(tag, "fullText" | "numbering" | "embedding") {
+        let field = attrs
+            .get("field")
+            .and_then(Json::as_str)
+            .filter(|s| !s.is_empty() && !s.contains('.'))
+            .ok_or("Invalid option identifier")?;
+        format!("{tag}_{field}")
+    } else if matches!(tag, "embeddingProfile" | "reset") {
+        format!("{tag}_{}", name.ok_or("Missing option name")?)
+    } else if tag == "type" {
+        format!("type_{}", name.ok_or("Missing type name")?)
+    } else if tag == "virtualRelation" {
+        format!(
+            "virtualRelation_{}",
+            name.ok_or("Missing virtual relation name")?
+        )
     } else if tag == "colgroup" {
         format!("colgroup_{}", name.ok_or("Missing colgroup name")?)
     } else if tag == "relation" {
@@ -343,7 +477,7 @@ fn insert<'a>(
     let mut children = source_bag();
     let singleton = matches!(
         tag,
-        "packages" | "tables" | "columns" | "virtual_columns" | "indexes"
+        "packages" | "options" | "tables" | "columns" | "virtual_columns" | "indexes"
     );
     if let Some(previous) = bag.nodes().iter().find(|n| n.label == label) {
         if tag == "colgroup" {
@@ -355,8 +489,21 @@ fn insert<'a>(
             }
             return Err(format!("Conflicting definition of {label}"));
         }
-        if !singleton {
+        if named_connection {
+            for (key, value) in &previous.attrs {
+                let value = json_data(value).ok_or("Unsupported connection value")?;
+                if attrs.get(key).is_some_and(|v| v != &value) {
+                    return Err(format!("Conflicting connection attribute {key}"));
+                }
+                attrs.insert(key.clone(), value);
+            }
+        } else if !singleton && tag != "reset" {
             return Err(format!("Repeated declaration of {tag} {label}"));
+        }
+        if tag == "options" {
+            if let Some(meta) = previous.attrs.get("_meta").and_then(json_data) {
+                attrs.insert("_meta".into(), meta);
+            }
         }
         if let Some(existing) = previous.value.as_bag() {
             children = existing.clone();
@@ -366,6 +513,51 @@ fn insert<'a>(
         &mut children,
         if tag == "table" { &label } else { table_name },
     )?;
+    if tag == "reset" {
+        let target = attrs
+            .get("name")
+            .and_then(Json::as_str)
+            .ok_or("Missing option name")?;
+        if validation::option_level(target).is_none() {
+            return Err(format!(
+                "Cannot reset unknown option '{target}' at this level"
+            ));
+        }
+        if !children.is_empty() {
+            return Err("reset does not accept children".into());
+        }
+        // Work in the staged options bag. Later declarations in this block
+        // can immediately use the same labels, including named options.
+        let removed = bag
+            .nodes()
+            .iter()
+            .filter(|node| node.node_tag.as_deref() == Some(target))
+            .map(|node| node.label.clone())
+            .collect::<Vec<_>>();
+        for label in removed {
+            bag.pop_node(&label);
+        }
+    }
+    if tag == "connection"
+        && attrs.get("dsn").is_some_and(|v| !v.is_null())
+        && ["database", "host", "port", "user", "password"]
+            .iter()
+            .any(|k| attrs.contains_key(*k))
+    {
+        return Err("dsn and individual connection fields cannot be combined".into());
+    }
+    if tag == "db" {
+        validation::driver_options(
+            &children,
+            attrs
+                .get("implementation")
+                .and_then(Json::as_str)
+                .unwrap_or("sqlite"),
+        )?;
+    }
+    if tag == "options" {
+        finish_options(parent, &mut children, &mut attrs)?;
+    }
     let value = if children.is_empty() && tag != "colgroup" {
         Value::default()
     } else {
@@ -376,6 +568,63 @@ fn insert<'a>(
     node.attrs = attrs.into_iter().map(|(k, v)| (k, v.into())).collect();
     bag.append_node(node);
     Ok(bag.get_node_mut(&label).expect("inserted node"))
+}
+
+/// Consume reset markers before publishing the options container. Retain
+/// the reset history in its metadata when the container is reopened.
+fn finish_options(
+    owner: &str,
+    children: &mut Bag,
+    attrs: &mut Map<String, Json>,
+) -> Result<(), String> {
+    let mut resets = std::collections::BTreeSet::new();
+    let mut markers = vec![];
+    for opt in children.nodes() {
+        let key = opt.node_tag.as_deref().unwrap_or_default();
+        if key == "reset" {
+            let name = attr(opt, "name").ok_or("Missing option name")?;
+            if validation::option_level(name) != Some(owner) {
+                return Err(format!(
+                    "Cannot reset unknown option '{name}' at this level"
+                ));
+            }
+            resets.insert(name.to_owned());
+            markers.push(opt.label.clone());
+        } else if validation::option_level(key).is_some_and(|level| level != owner) {
+            return Err(format!("{key}: option is not available at this level"));
+        }
+    }
+    if !markers.is_empty() {
+        for label in markers {
+            children.pop_node(&label);
+        }
+        let meta = attrs
+            .entry("_meta")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or("Invalid options metadata")?;
+        if let Some(previous) = meta.get("option_resets").and_then(Json::as_array) {
+            resets.extend(previous.iter().filter_map(Json::as_str).map(str::to_owned));
+        }
+        meta.insert("option_resets".into(), json!(resets));
+    }
+    Ok(())
+}
+
+fn split_members(value: Option<&Json>) -> Vec<String> {
+    match value {
+        Some(Json::String(s)) => column_names(s).map(str::to_owned).collect(),
+        Some(Json::Object(m)) => m.keys().cloned().collect(),
+        Some(Json::Array(a)) => a
+            .iter()
+            .map(|x| x.as_str().unwrap_or("").trim().to_owned())
+            .collect(),
+        _ => vec![],
+    }
+}
+
+pub(crate) fn declared_members(node: &BagNode, key: &str) -> Vec<String> {
+    split_members(node.attrs.get(key).and_then(json_data).as_ref())
 }
 
 fn column_names(columns: &str) -> impl Iterator<Item = &str> {
@@ -453,9 +702,11 @@ pub use builder::{
     ColumnBuilder, ColumnDeclarations, DbBuilder, ModelBuilder, PackageBuilder, TableBuilder,
 };
 
+mod prepare;
 mod references;
+pub(crate) use prepare::prepare;
 pub use references::validate_references;
-pub(crate) use references::{resolve_target, validate_relation_names};
+pub(crate) use references::{resolve_target, validate_keys, validate_relation_names};
 
 /// Apply SQL naming defaults from a native package's config_attributes method.
 /// Explicit attributes in the recipe take precedence, as in Python package layouts.

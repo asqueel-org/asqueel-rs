@@ -1,175 +1,244 @@
-//! Projection expressions and ORDER BY in a correlated row source.
-use super::{field_reference, SelectContext};
-use crate::{
-    select::{clause_fields, discover},
-    symbol, Error,
-};
-use indexmap::IndexSet;
-use std::borrow::Cow;
-
-impl<'model> SelectContext<'model> {
-    pub(super) fn prepare_row_source<'a, 'b: 'a>(
-        &mut self,
-        expressions: impl Iterator<Item = &'a Expression<'b>> + Clone,
-        order_by: Option<&'a str>,
-        clauses: &mut String,
-    ) -> Result<(), Error>
-    where
-        'model: 'a,
-    {
-        let order = order_by
-            .or(self.root.order_by.as_deref())
-            .filter(|s| !s.is_empty());
-        let mut references = IndexSet::new();
-        discover(&mut references, expressions.flat_map(Expression::fields));
-        if let Some(order) = order {
-            discover(&mut references, clause_fields(order));
-        }
-        for reference in references {
-            let field = self.resolve_field(reference)?;
-            self.resolved.insert(reference.into(), field);
-        }
-        if let Some(order) = order {
-            let terms = order
-                .split(',')
-                .map(|term| self.order(term))
-                .collect::<Result<Vec<_>, _>>()?;
-            clauses.push_str(&format!("\nORDER BY {}", terms.join(", ")));
-        }
-        Ok(())
-    }
-}
-enum Part<'a> {
-    Text(&'a str),
-    Field(Cow<'a, str>),
-    Parameter(&'a str),
+//! Dialect wrappers over a fully compiled child SELECT (Python child_expression).
+use crate::{ident, Dialect, Error};
+#[derive(Clone, Copy)]
+pub(crate) enum RowMode {
+    Join,
+    Json,
+    Xml,
 }
 
-pub(super) struct Expression<'a>(Vec<Part<'a>>);
+/// A correlated LIMIT can lose its physical order before DuckDB aggregates
+/// the rows. Order the aggregate by output fields where possible. Only sort
+/// keys outside the projection require an internal rank.
+#[derive(Default)]
+pub(crate) struct CollectionOrder {
+    columns: Vec<String>,
+    rank: Option<String>,
+}
 
-impl<'a> Expression<'a> {
-    // Keep authored spacing, operators and literals. Model fields and named
-    // parameters are resolved separately in the child scope.
-    pub(super) fn field(name: &str) -> Self {
-        Self(vec![Part::Field(Cow::Owned(format!("${name}")))])
-    }
-
-    pub(super) fn parse(text: &'a str) -> Result<Self, Error> {
-        let invalid = || Error::Expression(text.into());
-        let mut rest = text;
-        let mut parts = Vec::new();
-        let mut literal_start = 0;
-        let mut depth = 0;
-        while let Some(c) = rest.chars().next() {
-            let offset = text.len() - rest.len();
-            let length = match c {
-                '\'' | '"' => {
-                    // A doubled delimiter belongs to the quoted text.
-                    let mut quotes = rest[1..].match_indices(c).peekable();
-                    loop {
-                        let (i, _) = quotes.next().ok_or_else(invalid)?;
-                        if quotes.next_if(|(next, _)| *next == i + 1).is_none() {
-                            break i + 2;
-                        }
-                    }
+impl CollectionOrder {
+    pub(crate) fn prepare(&mut self, sql: &str, projection: &[String]) -> Result<String, Error> {
+        use crate::select::{split_alias, terms};
+        use regex::Regex;
+        use std::sync::LazyLock;
+        static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)(?:\s+(?:ASC|DESC))?(?:\s+NULLS\s+(?:FIRST|LAST))?$").unwrap()
+        });
+        let fields = projection
+            .iter()
+            .map(|p| split_alias(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut window = Vec::new();
+        let mut projected = Vec::new();
+        for term in terms(sql)? {
+            let (expr, suffix) = term.split_at(SUFFIX.find(term).unwrap().start());
+            let field = crate::select::dialects::projected_key(expr, &fields)?;
+            if let Some((value, alias)) = field {
+                window.push(format!("{value}{suffix}"));
+                if let Some(name) = alias {
+                    projected.push(format!("{name}{suffix}"));
                 }
-                ':' if rest.starts_with("::") => 2,
-                '$' | '@' | ':' => {
-                    let end = rest[1..]
-                        .find(|ch: char| {
-                            !(ch.is_ascii_alphanumeric()
-                                || ch == '_'
-                                || (c == '@' && matches!(ch, '@' | '.')))
-                        })
-                        .map_or(rest.len(), |i| i + 1);
-                    let token = &rest[..end];
-                    if literal_start < offset {
-                        parts.push(Part::Text(&text[literal_start..offset]));
-                    }
-                    parts.push(if c == ':' {
-                        if !symbol(&token[1..]) {
-                            return Err(invalid());
-                        }
-                        Part::Parameter(&token[1..])
-                    } else {
-                        field_reference(token)?;
-                        Part::Field(Cow::Borrowed(token))
-                    });
-                    literal_start = offset + end;
-                    end
-                }
-                '(' => {
-                    depth += 1;
-                    1
-                }
-                ')' if depth > 0 => {
-                    depth -= 1;
-                    1
-                }
-                ')' | ';' => return Err(invalid()),
-                ',' if depth == 0 => return Err(invalid()),
-                _ if rest.starts_with("--") || rest.starts_with("/*") => return Err(invalid()),
-                _ => c.len_utf8(),
-            };
-            rest = &rest[length..];
-        }
-        if depth != 0 || text.trim().is_empty() {
-            return Err(invalid());
-        }
-        if literal_start < text.len() {
-            parts.push(Part::Text(&text[literal_start..]));
-        }
-        Ok(Self(parts))
-    }
-
-    pub(super) fn projection_name(&self) -> String {
-        // Python names expressions after replacing @paths with their logical field aliases.
-        let mut logical = String::new();
-        for part in &self.0 {
-            match part {
-                Part::Field(field) if field.starts_with('@') => {
-                    logical.push('$');
-                    logical.push_str(&super::label(field));
-                }
-                Part::Field(field) => logical.push_str(field),
-                Part::Parameter(name) => {
-                    logical.push(':');
-                    logical.push_str(name);
-                }
-                Part::Text(text) => logical.push_str(text),
+            } else {
+                window.push(term.to_string());
             }
         }
-        if let Some(name) = logical.strip_prefix('$').filter(|s| symbol(s)) {
-            return name.into();
+        if projected.len() == window.len() {
+            self.columns = projected;
+            return Ok(String::new());
         }
-        let name = super::label(&logical);
-        if name.starts_with(|c: char| c.is_ascii_digit()) {
-            format!("_{name}")
-        } else {
-            name
+        let mut name = String::from("__asqueel_order");
+        while projection
+            .iter()
+            .any(|p| p.to_ascii_lowercase().contains(&name))
+        {
+            name.push('_');
         }
+        let extra = format!(
+            ", dense_rank() OVER (ORDER BY {}) AS {name}",
+            window.join(", ")
+        );
+        self.columns = vec![name.clone()];
+        self.rank = Some(name);
+        Ok(extra)
     }
 
-    fn fields(&self) -> impl Iterator<Item = &str> + Clone {
-        self.0.iter().filter_map(|part| match part {
-            Part::Field(field) => Some(field.as_ref()),
-            _ => None,
-        })
+    fn clause(&self, row: &str) -> String {
+        if self.columns.is_empty() {
+            return String::new();
+        }
+        let keys = self
+            .columns
+            .iter()
+            .map(|key| format!("{row}.{key}"))
+            .collect::<Vec<_>>();
+        format!(" ORDER BY {}", keys.join(", "))
     }
 
-    pub(super) fn render(&self, ctx: &mut SelectContext<'_>) -> Result<String, Error> {
-        let mut sql = String::new();
-        for part in &self.0 {
-            match part {
-                Part::Text(text) => sql.push_str(text),
-                Part::Field(field) => sql.push_str(&ctx.field(field)?.0),
-                Part::Parameter(name) => {
-                    ctx.use_input(name)?;
-                    sql.push(':');
-                    sql.push_str(name);
+    fn list(&self, row: &str) -> String {
+        let value = match &self.rank {
+            Some(key) => format!("struct_pack(*COLUMNS(* EXCLUDE ({key})))"),
+            None => row.to_owned(),
+        };
+        format!("list({value}{})", self.clause(row))
+    }
+}
+
+impl RowMode {
+    pub fn render(
+        self,
+        dialect: Dialect,
+        prefix: &str,
+        sql: &str,
+        projection: &[String],
+        ordering: &CollectionOrder,
+    ) -> Result<String, Error> {
+        let row = ident(&format!("{prefix}0_rows"))?;
+        let order = ordering.clause(&row);
+        match (self,dialect) {
+            (mode,Dialect::Mysql)=>Err(Error::UnsupportedFeature(match mode {
+                Self::Join => "mysql: a join aggregate needs a per-row separator; GROUP_CONCAT takes only a literal separator",
+                Self::Json => "mysql: JSON_ARRAYAGG does not keep the row order of the subquery",
+                Self::Xml => "mysql: to_xml (Bag XML) is not available",
+            }.into())),
+            (mode,Dialect::Mssql)=>Err(Error::UnsupportedFeature(match mode {
+                Self::Join => "SQL Server does not support ordered join aggregates",
+                Self::Json => "SQL Server does not support to_json subqueries",
+                Self::Xml => "SQL Server does not support to_xml (Bag XML)",
+            }.into())),
+            (Self::Xml,Dialect::DuckDb)=>Err(Error::UnsupportedFeature("DuckDB does not support to_xml (Bag XML)".into())),
+            (Self::Json,Dialect::DuckDb)=>Ok(format!("(SELECT coalesce(to_json({}), '[]') FROM ({sql}) AS {row})",ordering.list(&row))),
+            (Self::Join,Dialect::DuckDb)=>Ok(format!("(SELECT coalesce(substr(string_agg(concat({row}.separator, {row}.value), ''{order}), 1 + length(coalesce(first({row}.separator{order}), ''))), '') FROM ({sql}) AS {row} WHERE {row}.value IS NOT NULL)")),
+            (Self::Xml,Dialect::Sqlite)=>Err(Error::UnsupportedFeature("SQLite does not support to_xml (Bag XML)".into())),
+            (Self::Xml,Dialect::Postgres)=>bag_xml(sql,&format!("{prefix}0_rows"),projection),
+            (Self::Join,_)=>{
+                let function=match dialect {Dialect::Postgres=>"string_agg",_=>"group_concat"};
+                Ok(format!("(SELECT COALESCE({function}({row}.value, {row}.separator), '') FROM ({sql}) AS {row})"))
+            }
+            (Self::Json,Dialect::Postgres)=>Ok(format!("COALESCE((SELECT jsonb_agg(row_to_json({row})) FROM ({sql}) AS {row}), '[]'::jsonb)")),
+            (Self::Json,Dialect::Sqlite)=>{
+                let mut pairs=Vec::new();
+                for column in projection{
+                    let (_,alias)=crate::select::split_alias(column)?;
+                    let alias=alias.unwrap_or(column);
+                    let name=alias.strip_prefix('"').and_then(|s|s.strip_suffix('"')).unwrap_or(alias).replace("\"\"","\"");
+                    pairs.push(format!("'{}', {row}.{}",name.replace('\'',"''"),ident(&name)?));
                 }
+                Ok(format!("(SELECT json_group_array(json_object({})) FROM ({sql}) AS {row})",pairs.join(", ")))
             }
         }
-        Ok(sql)
     }
+}
+
+pub(crate) fn legacy_rows(
+    dialect: Dialect,
+    mode: &str,
+    alias: &str,
+    plan: &crate::SelectPlan,
+    ordering: &CollectionOrder,
+) -> Result<String, Error> {
+    if dialect == Dialect::DuckDb && mode == "json" {
+        let row = ident(alias)?;
+        return Ok(format!(
+            "(SELECT to_json({}) FROM ({}) AS {row})",
+            ordering.list(&row),
+            plan.sql
+        ));
+    }
+    match dialect {
+        Dialect::Mssql => {
+            return Err(Error::UnsupportedFeature(format!(
+                "SQL Server does not support legacy subQueryColumn mode='{mode}'"
+            )))
+        }
+        Dialect::Mysql => {
+            return Err(Error::UnsupportedFeature(format!(
+                "mysql: subQueryColumn mode='{mode}' is not available"
+            )))
+        }
+        Dialect::DuckDb => {
+            return Err(Error::UnsupportedFeature(format!(
+                "DuckDB does not support subQueryColumn mode='{mode}'"
+            )))
+        }
+        _ => {}
+    }
+    if dialect == Dialect::Sqlite {
+        return Err(Error::UnsupportedFeature(format!(
+            "SQLite does not support legacy subQueryColumn mode='{mode}'"
+        )));
+    }
+    let row = ident(alias)?;
+    let aggregate = if mode == "json" {
+        format!("jsonb_agg(row_to_json({row}))")
+    } else {
+        let fields = plan
+            .columns
+            .iter()
+            .map(|column| {
+                let name = ident(&column.name)?;
+                Ok(format!("{row}.{name} AS {name}"))
+            })
+            .collect::<Result<Vec<_>, Error>>()?
+            .join(", ");
+        format!("CAST(xmlagg(xmlelement(name {row}, xmlforest({fields}))) AS text)")
+    };
+    Ok(format!("(SELECT {aggregate} FROM ({}) AS {row})", plan.sql))
+}
+
+// Python adapters/_bag_xml.py. Keep conversion in PostgreSQL so XML escaping
+// and the type marker refer to the actual SQL result, including NULL.
+fn field_xml(name: &str, row: &str) -> Result<String, Error> {
+    const MAPPING:&str=concat!(
+        "WHEN 'smallint' THEN 'L' WHEN 'integer' THEN 'L' WHEN 'bigint' THEN 'L' WHEN 'numeric' THEN 'N' ",
+        "WHEN 'real' THEN 'R' WHEN 'double precision' THEN 'R' WHEN 'boolean' THEN 'B' WHEN 'date' THEN 'D' ",
+        "WHEN 'time without time zone' THEN 'H' WHEN 'time with time zone' THEN 'H' ",
+        "WHEN 'timestamp without time zone' THEN 'DH' WHEN 'timestamp with time zone' THEN 'DHZ' ",
+        "WHEN 'json' THEN 'JS' WHEN 'jsonb' THEN 'JS'");
+    let value = format!("{row}.{}", ident(name)?);
+    let mut tag = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' {
+            tag.push(ch)
+        } else if !tag.ends_with('_') {
+            tag.push('_')
+        }
+    }
+    if tag.starts_with(|c: char| c.is_ascii_digit()) {
+        tag.insert(0, '_');
+    }
+    let kind = format!("pg_typeof({value})::text");
+    let marker = format!("CASE WHEN {value} IS NULL THEN 'NN' ELSE CASE {kind} {MAPPING} END END");
+    let mut attrs = Vec::new();
+    if tag != name {
+        attrs.push(format!("'{}' AS \"_tag\"", name.replace('\'', "''")));
+    }
+    attrs.push(format!("{marker} AS \"_T\""));
+    let content=format!("CASE WHEN {kind}='boolean' THEN CASE {value}::text WHEN 'true' THEN 'True' WHEN 'false' THEN 'False' END ELSE to_json({value}) #>> '{{}}' END");
+    Ok(format!(
+        "xmlelement(NAME {}, xmlattributes({}), {content})",
+        ident(&tag)?,
+        attrs.join(", ")
+    ))
+}
+
+fn bag_xml(sql: &str, alias: &str, projection: &[String]) -> Result<String, Error> {
+    let row = ident(alias)?;
+    let mut fields = Vec::new();
+    for column in projection {
+        let (_, alias) = crate::select::split_alias(column)?;
+        let name = alias.unwrap_or(column);
+        let name = name
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .map(|s| s.replace("\"\"", "\""))
+            .unwrap_or_else(|| name.to_lowercase());
+        fields.push(field_xml(&name, &row)?);
+    }
+    let numbered = ident(&format!("{alias}_xml"))?;
+    let rows = format!(
+        "SELECT row_number() OVER () - 1 AS n, xmlconcat({}) AS fields FROM ({sql}) AS {row}",
+        fields.join(", ")
+    );
+    let node=format!("xmlparse(CONTENT '<r_' || {numbered}.n::text || '>' || {numbered}.fields::text || '</r_' || {numbered}.n::text || '>')");
+    Ok(format!("(SELECT xmlelement(NAME \"GenRoBag\", xmlagg({node} ORDER BY {numbered}.n))::text FROM ({rows}) AS {numbered})"))
 }

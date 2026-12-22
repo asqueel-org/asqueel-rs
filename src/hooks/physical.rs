@@ -116,14 +116,24 @@ fn execute<D: WriteDriver>(
 
 fn prepare_write<D: WriteDriver>(sql: String, params: Record) -> CompiledQuery {
     let plan = crate::SelectPlan {
+        dependencies: Default::default(),
+        scoped: None,
+        warnings: Vec::new(),
+        for_update: None,
+        lock_table: None,
+        lock_column: None,
+        evaluate_bag_columns: Vec::new(),
         sql,
         params: params.into_iter().collect(),
         input_parameters: Vec::new(),
+        local_parameters: Vec::new(),
         environment_keys: Default::default(),
+        context: Default::default(),
         columns: Vec::new(),
         projected_terms: 0,
     };
     plan.prepare_arguments(D::DIALECT, None)
+        .expect("write statements have no collection placeholders")
 }
 
 fn write_returning<D: WriteDriver>(

@@ -3,6 +3,8 @@ use indexmap::IndexSet;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
+    #[error("Bag conversion: {0}")]
+    Bag(String),
     #[error(transparent)]
     Session(#[from] crate::SessionError),
     #[error("duplicate result column {0:?}; use unique column names")]
@@ -24,7 +26,11 @@ pub trait FetchConnection {
 impl CompiledQuery {
     /// Execute the current plan and return owned rows in database order.
     pub fn fetch<C: FetchConnection>(&self, connection: C) -> Result<Vec<C::Row>, FetchError> {
-        connection.fetch_query(&self.for_execution())
+        connection.fetch_query(
+            self.for_execution()
+                .map_err(|e| FetchError::Binding(e.to_string()))?
+                .as_ref(),
+        )
     }
 }
 

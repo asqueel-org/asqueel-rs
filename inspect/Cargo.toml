@@ -1,0 +1,19 @@
+[package]
+name="asqueel-inspect"
+edition="2021"
+publish=false
+version="0.1.0"
+[dependencies]
+parol_runtime="=5.0.4"
+scnr2="=0.5.3"
+regex="1"
+genro-bag="=0.2.0"
+[build-dependencies]
+parol="=5.0.6"
+
+[dev-dependencies]
+serde_json = "1"
+
+[[bin]]
+name="asqueel-inspect"
+path="../src/inspect.rs"

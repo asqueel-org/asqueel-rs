@@ -16,9 +16,10 @@ pub(crate) fn truthy(v: &Value) -> bool {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Policies {
     pub partition: Option<(String, String)>,
+    catalog: Option<(String, Vec<(String, String)>)>,
     draft: Option<String>,
     deleted: Option<String>,
 }
@@ -31,6 +32,14 @@ impl Policies {
         });
         Self {
             partition,
+            catalog: attr(table,"fts_catalog").map(|_| {
+                let read=|name:&str|table.attrs.get(name).and_then(crate::declaration::json_data).unwrap_or_default();
+                let fields:Vec<[String;3]>=serde_json::from_value(read("fts_fields")).unwrap_or_default();
+                let targets:Result<Vec<(String,String)>,_>=serde_json::from_value(read("fts_targets"));
+                let mut filter=fields.iter().map(|[fk,field,lang]|format!("($source_fkey='{fk}' AND ${fk} IS NOT NULL AND $source_column='{field}' AND $document_language='{lang}')")).collect::<Vec<_>>().join(" OR ");
+                if filter.is_empty() || targets.is_err(){filter="FALSE".into();}
+                (filter,targets.unwrap_or_default())
+            }),
             draft: attr(table, "draftField").map(str::to_owned),
             deleted: attr(table, "logicalDeletionField").map(str::to_owned),
         }
@@ -112,20 +121,68 @@ impl Table {
         keys: &mut std::collections::BTreeSet<String>,
     ) -> Result<(String, String), Error> {
         let p = &model.policies;
+        let visible_draft = |field: &str| {
+            if self.dialect == crate::Dialect::Mssql {
+                format!("({field} = 0 OR {field} IS NULL)")
+            } else {
+                format!("{field} IS NOT TRUE")
+            }
+        };
         let mut columns = columns.to_string();
         let mut conditions = Vec::new();
         if let Some(sql) = predicate.filter(|s| !s.is_empty()) {
             conditions.push(sql.to_string());
         }
-        if !opts.ignore_partition {
-            if let Some((field, path)) = &p.partition {
-                let current = format!("current_{path}");
-                let allowed = format!("allowed_{path}");
-                keys.extend([current.clone(), allowed.clone()]);
-                if snapshot.get(&current).is_some_and(truthy) {
-                    conditions.push(format!("${field} = :env_{current}"));
-                } else if snapshot.get(&allowed).is_some_and(truthy) {
-                    conditions.push(format!("${field} IS NULL OR ${field} IN :env_{allowed}"));
+        let mut partition = |p: &Policies, conditions: &mut Vec<String>| {
+            if !opts.ignore_partition {
+                if let Some((field, path)) = &p.partition {
+                    let current = format!("current_{path}");
+                    let allowed = format!("allowed_{path}");
+                    keys.extend([current.clone(), allowed.clone()]);
+                    if snapshot.get(&current).is_some_and(truthy) {
+                        conditions.push(format!("${field} = :env_{current}"));
+                    } else if snapshot.get(&allowed).is_some_and(truthy) {
+                        conditions.push(format!("${field} IS NULL OR ${field} IN :env_{allowed}"));
+                    }
+                }
+            }
+        };
+        partition(p, &mut conditions);
+        if let Some((filter, links)) = &p.catalog {
+            conditions.push(filter.clone());
+            for (fk, target) in links {
+                let source = self.relation_target(target)?;
+                let rules = &source.policies;
+                let mut filters = Vec::new();
+                partition(rules, &mut filters);
+                if let Some(field) = rules
+                    .deleted
+                    .as_ref()
+                    .filter(|s| !s.is_empty() && (!opts.include_deleted || opts.mark_deleted))
+                {
+                    filters.push(format!("${} IS NULL", field.trim_start_matches('$')));
+                }
+                if let Some(field) = rules
+                    .draft
+                    .as_ref()
+                    .filter(|s| !s.is_empty() && !opts.include_draft)
+                {
+                    filters.push(visible_draft(&format!(
+                        "${}",
+                        field.trim_start_matches('$')
+                    )));
+                }
+                if !filters.is_empty() {
+                    let mut checks = vec![format!(
+                        "@{fk}.{} IS NOT NULL",
+                        source.pkey.as_deref().unwrap_or_default()
+                    )];
+                    checks.extend(
+                        filters
+                            .iter()
+                            .map(|expr| format!("({})", expr.replace('$', &format!("@{fk}.")))),
+                    );
+                    conditions.push(format!("${fk} IS NULL OR ({})", checks.join(" AND ")));
                 }
             }
         }
@@ -139,10 +196,12 @@ impl Table {
         }
         if !opts.include_draft {
             if let Some(raw) = p.draft.as_ref().filter(|s| !s.is_empty()) {
-                conditions.push(format!(
-                    "{} IS NOT TRUE",
-                    self.policy_field(model, raw, "draftField", true)?
-                ));
+                conditions.push(visible_draft(&self.policy_field(
+                    model,
+                    raw,
+                    "draftField",
+                    true,
+                )?));
             }
         }
         Ok((

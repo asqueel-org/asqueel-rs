@@ -1,0 +1,159 @@
+columns	valid	@invoices.exists($total > :minimum)
+columns	valid	@invoices.max($total)
+columns	valid	@invoices.@max($total).id
+columns	valid	@invoices.aggregate(count() AS n, sum($total) AS amount)
+columns	valid	@invoices.exists($total > :minimum)
+columns	valid	@invoices.order_by('$id DESC').aggregate(join($code, ',', '-') AS codes)
+columns	valid	@invoices.aggregate(count() AS n, pivot=(EXTRACT(YEAR FROM $date), [2022:2026]))
+columns	valid	$id, @customer_id.name AS client
+columns	valid	@invoices.@($total > :minimum, order_by=$id DESC).code
+columns	valid	@invoices.@max($id).@lines.@min($qty).id
+columns	valid	#BAG($details) AS details
+columns	valid	#TSRANK_a([0.1,0.2,0.4,1],8)
+columns	valid	#TSHEADLINE_a($text)
+columns	valid	#VECRANK
+columns	valid	@invoices.aggregate(sum($total AS t, $qty AS q))
+columns	valid	@invoices.aggregate(to_json($id AS num, $total))
+columns	valid	@invoices.order_by('$id').aggregate(count() AS n)
+where	valid	@invoices.exists($total > :minimum)
+where	valid	#IN_RANGE($total,:low,:high)
+where	valid	#PERIOD($date,:period)
+where	valid	#TSQUERY_a($title_tsv,:q,:lang)
+where	valid	#VECQUERY($embedding,:target)
+where	valid	$id = #THIS.@owner.id
+order_by	valid	@invoices.sum($total) DESC NULLS LAST, $id
+having	valid	SUM($total)>:min
+group_by	valid	$category, @owner.id
+formula	valid	#TEMPLATE('${n}', $name AS n)
+formula	valid	COALESCE(#amount,0)
+formula	valid	#ENV(region,fallback)
+formula	valid	@invoices.avg(@lines.sum($amount))
+columns	invalid	@invoices.exists($id, $total)
+columns	invalid	@invoices.sum($total, $qty)
+columns	invalid	@invoices.@max($total)
+columns	invalid	@invoices.aggregate(count($id))
+columns	semantic	@invoices.aggregate(count(), pivot=($qty, [3:3]))
+columns	invalid	@invoices.aggr(count())
+columns	invalid	@invoices.order_by('$id').aggr(count())
+formula	broken	$total + * 2
+where	broken	$id = :id AND
+columns	postgres	EXTRACT(YEAR FROM $date)::int AS year
+columns	shadow	@invoices.count()
+columns	shadow	@invoices.sum
+columns	shadow	@a.@b.@max($id).id
+where	shadow	@invoices.exists($total > :minimum)
+columns	demo	@invoices.sum($total)
+columns	probe	@invoices.aggr($total)
+columns	probe	@invoices.sum()
+columns	probe	@invoices.avg(@lines.sum($amount))
+columns	probe	@invoices.sum(DISTINCT $total)
+columns	probe	@invoices.aggregate(count() AS n, pivot=($qty, [1:3]))
+columns	probe	$_id
+columns	probe	@invoices.@(order_by=$id, limit=1).code
+columns	probe	@invoices.sum($total + 1)
+columns	extended	*
+columns	extended	$id AS "customer id"
+columns	extended	@invoices.aggregate(count() AS n,pivot=($qty,[2,3,4]))
+columns	extended	@invoices.aggregate(count() AS n,pivot=($category,['A','B']))
+columns	extended	@invoices.aggregate(count() AS n,pivot=($category,[A,B]))
+columns	extended	@invoices.aggregate(count() AS n,pivot=($qty,[-1,1]))
+columns	extended	@invoices.aggregate(to_xml($id,$code) AS doc)
+columns	extended	@invoices.count(DISTINCT $code) AS codes
+columns	extended	@invoices.avg(@lines.sum($amount)) AS mean
+columns	extended	@invoices.min($date)
+columns	extended	@invoices.@min($date,$id).code
+columns	extended	@invoices.@(condition=$qty>2,order_by=$date DESC,limit=1).code
+columns	extended	@invoices.@().id
+columns	extended	@invoices.@max($id).@lines.sum($amount) AS net
+columns	extended	@invoices.@min($date).@customer_id.name
+columns	extended	@invoices.exists()
+columns	extended	#BAGCOLS($details)
+columns	extended	#TSRANK_a(8)
+columns	extended	#TSHEADLINE_a($text,'MaxWords=10')
+columns	extended	@invoices.sum($total) AS spent, @invoices.count() AS n
+columns	extended	@invoices.aggregate(sum($total),avg($qty),min($date),max($amount))
+columns	extended	@invoices.aggregate(join($code,',') AS codes)
+columns	extended	@invoices.aggregate(count() AS n,pivot=($qty,[2:5]))
+columns	extended	@invoices.@max($date).code
+columns	extended	@invoices.sum($total + 1) AS gross
+columns	extended	$id AS key, $name AS client, $date
+columns	extended	@invoices.@max($date).@lines.@min($qty).amount
+columns	extended	@invoices.aggregate(count() AS n,pivot=(EXTRACT(MONTH FROM $date),[2,3,4]))
+where	extended	#IN_RANGE($id,:low,:high)
+order_by	extended	$name ASC NULLS FIRST, $date DESC
+formula	extended	COALESCE($qty,0) + $total
+columns	sql	$total * $qty AS gross
+columns	sql	$total / NULLIF($qty,0) AS ratio
+columns	sql	CASE WHEN $total >= 100 THEN 1 ELSE 0 END AS flag
+where	sql	$name LIKE :prefix AND $qty <> 0
+columns	sql	COUNT(*) AS n
+columns	sql	$name || '!' AS label
+columns	sql	@invoices.sum($total) as spent
+columns	sql	($total - 1) * 2 AS net
+where	sql	($id IN (1,2,3) OR $id IS NULL)
+columns	reject	@invoices.sum()
+columns	reject	@invoices.aggr($total)
+columns	reject	@invoices.@min().id
+columns	reject	@invoices.aggregate()
+columns	reject	@invoices.sum($qty
+columns	reject	@invoices.@max($qty).
+columns	reject	@invoices.count($id,$qty)
+columns	reject	@invoices.sum(*)
+columns	reject	@invoices.aggregate(count(),)
+columns	stress	@invoices.sum($total) + 1 AS gross
+columns	stress	COALESCE(@invoices.sum($total),0) AS gross
+columns	stress	@invoices.count() + @invoices.sum($total) AS mixed
+columns	stress	@invoices.sum($total) AS "totale €", @invoices.count() AS n
+columns	stress	@invoices.count() AS n, @invoices.aggregate(sum($qty) AS qty)
+columns	stress	@invoices.sum($total) AS a, @invoices.sum($total) AS b
+columns	stress	@invoices.@max($date).@lines.sum($amount) AS net
+columns	stress	@invoices.aggregate(count() AS n, pivot=(EXTRACT(YEAR FROM $date), [2023:2025]))
+columns	stress	@invoices.sum($total) * @invoices.count() AS scaled
+columns	stress	@invoices.exists($total > :minimum) AS active, $name
+columns	stress	@invoices.@($total > :minimum, order_by=$date DESC).total AS latest
+columns	stress	@invoices.sum($total) AS grand, @invoices.@min($id).id AS first_id
+columns	control	#TSHEADLINE_a($text,'MaxWords=10, MinWords=3')
+columns	valid	NOW() AS ts
+columns	valid	@invoices.@(condition='$qty > 0', order_by='$id').id
+columns	valid	@invoices.@(condition="$qty > 0", order_by="$id").id
+columns	valid	@invoices.order_by("$id").aggregate(join($code,','))
+columns	valid	@invoices.aggregate(to_json() AS rows)
+columns	valid	@invoices.aggregate(count(),pivot=(EXTRACT(DAY FROM $date),[1,2]))
+columns	valid	@invoices.aggregate(count(),pivot=(EXTRACT(HOUR FROM $stamp),[1,2]))
+columns	valid	@invoices.aggregate(count(),pivot=(EXTRACT(MINUTE FROM $stamp),[1,2]))
+columns	valid	@invoices.aggregate(count(),pivot=(EXTRACT(SECOND FROM $stamp),[1,2]))
+formula	valid	#ENV(region)
+where	valid	$id = #THIS.id
+where	valid	#PERIOD(date,period)
+where	valid	#TSQUERY($title_tsv,$text)
+where	valid	#VECQUERY_a($embedding,$embedding)
+columns	valid	#TSRANK
+columns	valid	#TSRANK()
+columns	valid	#TSHEADLINE($text)
+columns	valid	#TSRANK_a([0.1,0.2,0.4,1])
+columns	valid	#VECRANK_a
+columns	valid	@invoices.aggregate(count() AS n,pivot=($category,['A','B']))
+columns	valid	@invoices.sum(DISTINCT $total) AS distinct_total
+columns	valid	@invoices.avg(@lines.sum($amount)) AS avg_lines
+where	invalid	#IN_RANGE($id,:low)
+where	invalid	#PERIOD($date)
+where	invalid	#TSQUERY($title_tsv)
+where	invalid	#VECQUERY_a($embedding,)
+columns	invalid	#TSRANK_a([0.1,0.2],8)
+columns	invalid	#TSHEADLINE()
+columns	invalid	#BAG()
+formula	invalid	#ENV()
+formula	invalid	#TEMPLATE()
+columns	invalid	@invoices.@(limit=2).id
+columns	invalid	@invoices.aggregate(sum())
+columns	invalid	@invoices.aggregate(count(),pivot=($qty,[]))
+order_by	invalid	$id DESC NULLS
+group_by	invalid	$id,
+having	invalid	@invoices.max()
+columns	valid	@owner.@owner.id AS grandparent
+columns	valid	@invoices.@(condition=$qty>0,order_by=$date DESC,$id ASC,limit=1).code AS first_code
+columns	valid	@invoices.@(order_by='COALESCE($qty,0) DESC, $id ASC').id AS first_id
+columns	valid	@invoices.@max(COALESCE($total,0) ASC,$id DESC).code AS chosen_code
+order_by	valid	$category ASC, "id", $date DESC
+columns	semantic	@invoices.@(order_by=$date,order_by=$id).code
+columns	semantic	@invoices.@(order_by='$date DESC ASC').code

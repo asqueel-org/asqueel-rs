@@ -83,7 +83,38 @@ fn add<'a>(
     )
 }
 
+fn option(owner: &mut BagNode, name: &str, fields: Attributes) -> Result<(), String> {
+    let level = owner.node_tag.as_deref().ok_or("Missing option owner")?;
+    if name != "reset" && super::validation::option_level(name) != Some(level) {
+        return Err(format!("{name}: option is not available at this level"));
+    }
+    let apply = |bag: &mut Bag| {
+        insert(bag, level, &owner.label, "options", &[], |opts, table| {
+            super::append(opts, "options", table, name, &fields, |_, _| Ok(()))
+        })
+        .map(|_| ())
+    };
+    if let Some(bag) = owner.value.as_bag_mut() {
+        apply(bag)
+    } else {
+        let mut bag = source_bag();
+        apply(&mut bag)?;
+        owner.value = bag.into();
+        Ok(())
+    }
+}
+
 impl DbBuilder<'_> {
+    /// Declare an option in this owner's scope.
+    pub fn option(&mut self, name: &str, fields: Attributes) -> Result<(), String> {
+        option(self.0, name, fields)
+    }
+
+    /// Remove every declaration of an option before applying defaults.
+    pub fn reset_option(&mut self, name: &str) -> Result<(), String> {
+        self.option("reset", vec![("name", name.into())])
+    }
+
     pub fn package(
         &mut self,
         name: &str,
@@ -95,6 +126,28 @@ impl DbBuilder<'_> {
 }
 
 impl PackageBuilder<'_> {
+    /// Declare an option in this owner's scope.
+    pub fn option(&mut self, name: &str, fields: Attributes) -> Result<(), String> {
+        option(self.0, name, fields)
+    }
+
+    /// Remove every declaration of an option before applying defaults.
+    pub fn reset_option(&mut self, name: &str) -> Result<(), String> {
+        self.option("reset", vec![("name", name.into())])
+    }
+
+    /// Declare a package-local type under options, as in Python options().type().
+    pub fn column_type(
+        &mut self,
+        name: &str,
+        dtype: &str,
+        mut options: Attributes,
+    ) -> Result<(), String> {
+        options.push(("name", name.into()));
+        options.push(("dtype", dtype.into()));
+        add(self.0, "type", &options).map(|_| ())
+    }
+
     pub fn table(
         &mut self,
         name: &str,
@@ -119,6 +172,21 @@ impl DerefMut for TableBuilder<'_> {
 }
 
 impl TableBuilder<'_> {
+    /// Declare an option in this owner's scope.
+    pub fn option(&mut self, name: &str, fields: Attributes) -> Result<(), String> {
+        option(self.0.table, name, fields)
+    }
+
+    /// Remove every declaration of an option before applying defaults.
+    pub fn reset_option(&mut self, name: &str) -> Result<(), String> {
+        self.option("reset", vec![("name", name.into())])
+    }
+
+    /// Declare the sysFields option. SELECT model preparation expands its fields.
+    pub fn sys_fields(&mut self, options: Attributes) -> Result<(), String> {
+        add(self.0.table, "sysFields", &options).map(|_| ())
+    }
+
     pub fn colgroup(
         &mut self,
         name: &str,
@@ -158,6 +226,11 @@ impl TableBuilder<'_> {
         })
     }
 
+    pub fn virtual_relation(&mut self, name: &str, mut options: Attributes) -> Result<(), String> {
+        options.push(("name", name.into()));
+        add(self.0.table, "virtualRelation", &options).map(|_| ())
+    }
+
     pub fn index(&mut self, columns: &str, mut options: Attributes) -> Result<(), String> {
         options.push(("columns", columns.into()));
         add(self.0.table, "index", &options).map(|_| ())
@@ -171,6 +244,35 @@ impl ColumnDeclarations<'_> {
         name: &str,
         mut options: Attributes,
     ) -> Result<&mut BagNode, String> {
+        if let Some(group) = &self.group {
+            let section = if tag == "column" {
+                "columns"
+            } else {
+                "virtual_columns"
+            };
+            let path = format!("{section}.{name}");
+            let existing = self.table.value.as_bag().and_then(|b| b.get_node(&path));
+            if let Some(old) = existing {
+                if old.node_tag.as_deref() != Some(tag)
+                    || attr(old, "group")
+                        .and_then(|s| s.rsplit_once('.'))
+                        .map(|(g, _)| g)
+                        != Some(&group.name)
+                    || options
+                        .iter()
+                        .any(|(key, v)| old.attrs.get(*key) != Some(&Value::from(v.clone())))
+                {
+                    return Err(format!("Conflicting column group for {name}"));
+                }
+                return Ok(self
+                    .table
+                    .value
+                    .as_bag_mut()
+                    .unwrap()
+                    .get_node_mut(&path)
+                    .unwrap());
+            }
+        }
         options.push(("name", name.into()));
         let mut fields: Vec<(&str, Json)> = options;
         if let Some(group) = &self.group {
@@ -202,6 +304,17 @@ impl ColumnDeclarations<'_> {
         Ok(node)
     }
 
+    pub fn composite_column(
+        &mut self,
+        name: &str,
+        columns: &str,
+        mut options: Attributes,
+    ) -> Result<ColumnBuilder<'_>, String> {
+        options.push(("columns", columns.into()));
+        self.declare("compositeColumn", name, options)
+            .map(ColumnBuilder)
+    }
+
     pub fn column(&mut self, name: &str, options: Attributes) -> Result<ColumnBuilder<'_>, String> {
         self.declare("column", name, options).map(ColumnBuilder)
     }
@@ -218,6 +331,28 @@ impl ColumnDeclarations<'_> {
             options.push(("sql_formula", formula));
         }
         self.declare("formulaColumn", name, options).map(|_| ())
+    }
+
+    pub fn sub_query_column(
+        &mut self,
+        name: &str,
+        query: impl Into<Json>,
+        mut options: Attributes,
+    ) -> Result<(), String> {
+        options.push(("query", query.into()));
+        self.declare("subQueryColumn", name, options).map(|_| ())
+    }
+
+    pub fn bag_item_column(
+        &mut self,
+        name: &str,
+        bag: &str,
+        path: &str,
+        mut options: Attributes,
+    ) -> Result<(), String> {
+        options.push(("bagcolumn", bag.into()));
+        options.push(("itempath", path.into()));
+        self.declare("bagItemColumn", name, options).map(|_| ())
     }
 
     pub fn alias_column(

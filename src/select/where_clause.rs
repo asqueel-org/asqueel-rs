@@ -1,31 +1,27 @@
-//! Port of _legacy_sql.embed_field_parameters and the WHERE part of FieldReferences.
+//! Port of _legacy_sql.embed_field_parameters.
 use super::{Kind, SelectContext};
 use crate::{Error, Table};
 use indexmap::{IndexMap, IndexSet};
 use regex::{Captures, Regex};
 use serde_json::Value;
-use std::sync::LazyLock;
-
-// Python regex \w means Unicode alphanumerics and underscore.
-static COLUMN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([^\p{L}\p{N}_]|^)\$([\p{L}\p{N}_]+)").unwrap());
-static RELATION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([^A-Za-z0-9_]|^)(@[\p{L}\p{N}_][\p{L}\p{N}_.@:]+)").unwrap());
-static TEMPLATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\$(?:\$|([A-Za-z_][A-Za-z_0-9]*)|\{([A-Za-z_][A-Za-z_0-9]*)\})").unwrap()
-});
 
 fn embed_field_parameters(
     sql: &str,
     params: &IndexMap<String, Value>,
     table: &Table,
-) -> (String, IndexSet<String>) {
-    embed_recognized(sql, params, |value| {
+    model: &crate::TableModel,
+    lower: impl FnMut(&str) -> Result<String, Error>,
+) -> Result<(String, IndexSet<String>), Error> {
+    embed_recognized(sql, params, table, lower, |value| {
         if let Some(path) = value.strip_prefix('@') {
             let first = path.split('.').next().unwrap_or("");
-            table.relations.contains(&table.model.fullname, first)
+            table.relations.contains(&model.fullname, first)
         } else if let Some(field) = value.strip_prefix('$') {
-            table.model.columns.contains_key(field) || table.model.formulas.contains_key(field)
+            model.columns.contains_key(field)
+                || model
+                    .formulas
+                    .get(field)
+                    .is_some_and(|f| !matches!(f, crate::Formula::Composite(_)))
         } else {
             false
         }
@@ -35,8 +31,10 @@ fn embed_field_parameters(
 fn embed_recognized(
     sql: &str,
     params: &IndexMap<String, Value>,
+    table: &Table,
+    mut lower: impl FnMut(&str) -> Result<String, Error>,
     recognize: impl Fn(&str) -> bool,
-) -> (String, IndexSet<String>) {
+) -> Result<(String, IndexSet<String>), Error> {
     let mut sql = sql.to_owned();
     let mut consumed = IndexSet::new();
     for (name, value) in params {
@@ -47,7 +45,42 @@ fn embed_recognized(
         if recognized {
             let pat =
                 Regex::new(&format!(r":{}([^\p{{L}}\p{{N}}_]|$)", regex::escape(name))).unwrap();
-            if pat.is_match(&sql) {
+            if table.raw_sql {
+                // Process one input at a time: an embedded relation expression
+                // may itself introduce a placeholder for a later input.
+                let mut regions =
+                    crate::sql_parameters::field_parameter_regions(&sql, table.dialect)
+                        .filter(|region| {
+                            let token = &sql[region.clone()];
+                            match token.strip_prefix(':') {
+                                Some(key) => key == name,
+                                None => pat.is_match(token),
+                            }
+                        })
+                        .peekable();
+                if regions.peek().is_none() {
+                    continue;
+                }
+                let field = lower(value)?;
+                let mut output = String::with_capacity(sql.len());
+                let mut end = 0;
+                for region in regions {
+                    let token = &sql[region.clone()];
+                    output.push_str(&sql[end..region.start]);
+                    if token.starts_with(':') {
+                        output.push_str(&field);
+                    } else {
+                        output.push_str(
+                            &pat.replace_all(token, |m: &Captures<'_>| format!("{field}{}", &m[1])),
+                        );
+                    }
+                    end = region.end;
+                }
+                output.push_str(&sql[end..]);
+                sql = output;
+                consumed.insert(name.clone());
+            } else if pat.is_match(&sql) {
+                let value = lower(value)?;
                 sql = pat
                     .replace_all(&sql, |m: &Captures<'_>| format!("{value}{}", &m[1]))
                     .into_owned();
@@ -55,117 +88,82 @@ fn embed_recognized(
             }
         }
     }
-    (sql, consumed)
+    Ok((sql, consumed))
 }
 
-pub(super) struct WhereClause {
-    text: String,
-    paths: IndexMap<String, String>,
-}
-
-impl WhereClause {
-    pub fn discover(
+impl SelectContext<'_> {
+    /// Python _TreeContext.embed_where_parameters and
+    /// _DerivedContext.embed_where_parameters.
+    pub(super) fn embed_where_parameters(
+        &self,
         sql: &str,
-        params: &IndexMap<String, Value>,
-        context: &mut SelectContext<'_>,
-    ) -> Result<Self, Error> {
-        let table = context.table;
-        let (text, consumed) = if let Kind::Derived(derived) = context.kind {
-            // Python _DerivedContext.embed_where_parameters: exposed columns and
-            // the heads that have a projected relation.
-            embed_recognized(sql, params, |value| {
+        lower: impl FnMut(&str) -> Result<String, Error>,
+    ) -> Result<(String, IndexSet<String>), Error> {
+        let table = self.table;
+        let embed_values = self.bindings.scope().embed_values.clone();
+        if let Kind::Derived(derived) = self.kind {
+            // The exposed columns and the heads that have a projected relation.
+            return embed_recognized(sql, &embed_values, table, lower, |value| {
                 if let Some(path) = value.strip_prefix('@') {
                     let head = path.split('.').next().unwrap_or("");
                     derived.relation(table, head).is_ok()
                 } else {
                     value.strip_prefix('$').is_some_and(|f| derived.exposes(f))
                 }
-            })
-        } else {
-            context.check_many_clause(sql)?;
-            embed_field_parameters(sql, params, table)
-        };
-        for name in consumed {
-            context.unused_inputs.remove(&name);
+            });
         }
-        if !matches!(context.kind, Kind::Derived(_)) {
-            context.check_many_clause(&text)?;
-        }
-        Ok(Self::field_references(&text))
-    }
-
-    pub(super) fn field_references(text: &str) -> Self {
-        let mut paths = IndexMap::new();
-        for m in COLUMN.captures_iter(text) {
-            paths
-                .entry(m[2].to_owned())
-                .or_insert_with(|| format!("${}", &m[2]));
-        }
-        let mut normalized = text.to_owned();
-        for m in RELATION.captures_iter(text) {
-            let path = &m[2];
-            let alias = path.replace(|ch: char| !ch.is_alphanumeric() && ch != '_', "_");
-            paths.insert(alias.clone(), path.into());
-            normalized = normalized.replacen(path, &format!("${alias}"), 1);
-        }
-        Self {
-            text: normalized,
-            paths,
-        }
-    }
-
-    pub fn fields(&self) -> impl Iterator<Item = &str> {
-        self.paths.values().map(String::as_str)
-    }
-
-    pub fn bind(&self, context: &mut SelectContext<'_>) -> Result<(), Error> {
-        // SqlBindings.substitute consumes value bindings on the discovered text;
-        // embedded names were consumed independently before field discovery.
-        for m in crate::sql_parameters::parameter_matches(&self.text, context.table.dialect) {
-            context.use_input(&self.text[m.start + 1..m.end])?;
-        }
-        Ok(())
-    }
-
-    pub fn render(&self, context: &SelectContext<'_>) -> Result<String, Error> {
-        if !self.text.contains('$') || context.resolved.is_empty() {
-            return Ok(self.text.clone());
-        }
-        // _legacy_sql.template_replace applies conditional blocks before string.Template.
-        static BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{([^}]*)\}").unwrap());
-        static FIELD: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\$([_a-zA-Z@][_a-zA-Z0-9.@]*)").unwrap());
-        let text = BLOCK.replace_all(&self.text, |m: &Captures<'_>| {
-            let content = &m[1];
-            match FIELD.captures(content) {
-                Some(field) if self.paths.contains_key(&field[1]) => content.to_owned(),
-                _ => String::new(),
-            }
-        });
-        let mut output = String::new();
-        let mut pos = 0;
-        for m in TEMPLATE.captures_iter(&text) {
-            let whole = m.get(0).unwrap();
-            output.push_str(&text[pos..whole.start()]);
-            if let Some(name) = m.get(1).or_else(|| m.get(2)) {
-                let reference = self
-                    .paths
-                    .get(name.as_str())
-                    .ok_or_else(|| Error::Expression(whole.as_str().into()))?;
-                output.push_str(&context.field(reference)?.0);
-            } else {
-                output.push('$');
-            }
-            pos = whole.end();
-        }
-        output.push_str(&text[pos..]);
-        Ok(output)
+        embed_field_parameters(sql, &embed_values, table, self.root, lower)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_embedding_tracks_only_visible_parameters() {
+        use crate::Dialect::*;
+        let mut table = Table::from_source(
+            &crate::asqueel!(
+                db {
+                    implementation: "sqlite"
+                }[packages[package { name: "app" }[table {
+                    name: "t",
+                    pkey: "id"
+                }[column { name: "id" }]]]]
+            )
+            .unwrap(),
+            "app.t",
+        )
+        .unwrap()
+        .into_raw_sql();
+        let params = IndexMap::from([("p".to_owned(), Value::String("$id".into()))]);
+        for (dialect, protected) in [
+            (Postgres, r#""a"" :p" /* :p /* :p */ :p */ 1::p -- :p"#),
+            (Postgres, "$tag$:p$tag$ $$:p$$"),
+            (DuckDb, r#""x:p" 2::p"#),
+            (Sqlite, "[x:p] `:p` /* :p */"),
+            (Mysql, "`:p` # :p"),
+            (Mssql, "[x]]:p] /* :p */"),
+        ] {
+            table.dialect = dialect;
+            let mut calls = 0;
+            let mut lower = |value: &str| {
+                calls += 1;
+                Ok(value.to_owned())
+            };
+            let (out, used) =
+                embed_recognized(protected, &params, &table, &mut lower, |_| true).unwrap();
+            assert_eq!(out, protected);
+            assert!(used.is_empty());
+            let text = format!(":p = :p AND ':p' <> :p2 AND {protected}");
+            let (out, used) =
+                embed_recognized(&text, &params, &table, &mut lower, |_| true).unwrap();
+            assert_eq!(out, format!("$id = $id AND '$id' <> :p2 AND {protected}"));
+            assert_eq!(used.into_iter().collect::<Vec<_>>(), ["p"]);
+            assert_eq!(calls, 1);
+        }
+    }
 
     // The cross-language runner supplies the canonical vectors from the Python checkout.
     #[test]
@@ -188,8 +186,13 @@ mod tests {
                 .clone()
                 .into_iter()
                 .collect();
-            let (text, used) =
-                embed_field_parameters(case["where"].as_str().unwrap(), &params, &table);
+            let (text, used) = embed_field_parameters(
+                case["where"].as_str().unwrap(),
+                &params,
+                &table,
+                &table.model,
+                |v| Ok(v.to_owned()),
+            )?;
             assert_eq!(text, case["text"], "{}", case["name"]);
             let mut used = used.into_iter().collect::<Vec<_>>();
             used.sort();

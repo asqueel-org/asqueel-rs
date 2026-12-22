@@ -1,4 +1,5 @@
-"""Compare the plans byte for byte and the ordered rows on the same PostgreSQL tables."""
+"""Compare equivalent SQL stages and verify the default PostgreSQL execution too."""
+from copy import copy
 from decimal import Decimal
 import json
 import os
@@ -77,6 +78,14 @@ def invalid_models():
 
 
 def run(db, tmp):
+    from asqueel.compiler import _TreeContext
+
+    # Rust emits correlated subqueries here. Count joins and compare SQL at
+    # that same stage, before PostgreSQL folds measures into a shared join.
+    reference = copy(db.compiler)
+    reference.context_class = _TreeContext
+    if os.getenv("ASQUEEL_RAW_SQL") == "1":
+        db.compiler.context_class = _TreeContext
     customers, invoices, lines = (db.table("app." + name) for name in ("customer", "invoice", "line"))
     for key, name, manager in [(1, "Ada", None), (2, "O'Neil", 1), (3, None, 2), (4, "No bills", None)]:
         customers.insert(dict(id=key, name=name, manager_id=manager))
@@ -101,10 +110,12 @@ def run(db, tmp):
 
     def case(name, fields, order, joins, predicate=None, params=None, table="app.line"):
         options = dict(columns=fields, order_by=order, where=predicate, sqlparams=params or {})
-        plan = db.compiler.plan_select(table, **options)
+        plan = reference.plan_select(table, **options)
         assert dict(plan.params) == (params or {})
         sql = plan.get_sqltext(db.adapter)
         assert sql.count("LEFT JOIN") == joins, (name, sql)
+        # Keep the normal Python execution path as the independent row oracle.
+        # Rust executes the exact reference SQL and checks every ordered row.
         rows = [dict(row) for row in db.table(table).query(**options).fetch()]
         # Fixed-point text preserves PostgreSQL NUMERIC scale, including for Decimal("0E-20").
         cases.append(dict(name=name, table=table, columns=fields, order_by=order, predicate=predicate,
@@ -148,27 +159,35 @@ def run(db, tmp):
     case("forward then inverse", "$id, @customer_id.@contact.nickname AS nick",
          "$id", 2, table="app.invoice")
 
-    aggregate = "@invoices.aggr(sum($amount))"
+    aggregate = "@invoices.aggregate(sum($amount))"
     totals = [(1, Decimal("80.25")), (2, Decimal("0.00")), (3, None), (4, None)]
     rows = case("correlated sum", "$id, " + aggregate, "$id", 0, table="app.customer")
-    assert [(r["id"], r["_invoices_amount_sum"]) for r in rows] == totals
+    assert [(r["id"], r["_at_invoices_amount_sum"]) for r in rows] == totals
     for key, total in totals:
-        rows = case(f"bound sum for customer {key}", "$id, @invoices.aggr(sum(amount) AS total)",
+        rows = case(f"bound sum for customer {key}", "$id, @invoices.aggregate(sum(amount) AS total)",
                     "$id", 0, "$id = :customer", {"customer": key}, table="app.customer")
         assert rows == [{"id": key, "total": total}]
     case("formula and related field in independent child scopes",
-         "$id, @invoices.aggr(sum($double_amount AS doubled, @customer_id.id AS owners))",
+         "$id, @invoices.aggregate(sum($double_amount AS doubled, @customer_id.id AS owners))",
          "$id", 1, table="app.customer")
-    case("last sum with the same result name wins", "$id, @invoices.aggr(sum(id) AS n, sum(amount) AS n)",
+    case("last sum with the same result name wins", "$id, @invoices.aggregate(sum(id) AS n, sum(amount) AS n)",
          "$id", 0, table="app.customer")
     case("sum after a scalar prefix reused in outer ordering",
-         "$id, @customer_id.@invoices.aggr(sum($amount) AS total)",
+         "$id, @customer_id.@invoices.aggregate(sum($amount) AS total)",
          "@customer_id.name, $id", 1, table="app.invoice")
 
-    stats = "$id, @invoices.aggr(count(), avg($amount), min($amount), max($amount))"
+    peers = case("ordered bundle after a nullable scalar prefix",
+                 "$id, @customer_id.@invoices.order_by('$id DESC').aggregate("
+                 "join($id, :sep) AS ids, count() AS n)",
+                 "$id", 1, params={"sep": "|"}, table="app.invoice")
+    assert [(r["id"], r["ids"], r["n"]) for r in peers] == [
+        (1, "6|5|1", 3), (2, "2", 1), (3, "", 0), (4, "4", 1),
+        (5, "6|5|1", 3), (6, "6|5|1", 3)]
+
+    stats = "$id, @invoices.aggregate(count(), avg($amount), min($amount), max($amount))"
     rows = case("inverse statistics in descending customer order", stats, "$id DESC", 0,
                 table="app.customer")
-    keys = ("id", "_invoices_count", "_invoices_amount_avg", "_invoices_amount_min", "_invoices_amount_max")
+    keys = ("id", "_at_invoices_count", "_at_invoices_amount_avg", "_at_invoices_amount_min", "_at_invoices_amount_max")
     assert [tuple(row[key] for key in keys) for row in rows] == [
         (4, 0, None, None, None),  # No matching invoices
         (3, 1, None, None, None),  # One invoice with a NULL amount
@@ -181,17 +200,17 @@ def run(db, tmp):
         assert filtered == [r for r in rows if r["id"] == key]
 
     case("multiple fields, formula and related field",
-         "$id, @invoices.aggr(CoUnT() AS n, AVG(amount AS mean, $double_amount AS doubled), "
+         "$id, @invoices.aggregate(CoUnT() AS n, AVG(amount AS mean, $double_amount AS doubled), "
          "min(@customer_id.id) AS owner, max(amount))", "$id", 1, table="app.customer")
     case("inverse statistics after a shared scalar prefix",
-         "$id, @customer_id.@invoices.aggr(count(), max($amount))",
+         "$id, @customer_id.@invoices.aggregate(count(), max($amount))",
          "@customer_id.name, $id", 1, table="app.invoice")
 
-    rows = case("join in invoice table order", "$id, @invoices.aggr(join(code, ', '))",
+    rows = case("join in invoice table order", "$id, @invoices.aggregate(join(code, ', '))",
                 "$id DESC", 0, table="app.customer")
-    assert [(r["id"], r["_invoices_code_join"]) for r in rows] == [
+    assert [(r["id"], r["_at_invoices_code_join"]) for r in rows] == [
         (4, ""), (3, ""), (2, ""), (1, ", B,5, A")]
-    codes = ("$id, @invoices.order_by('$id ASC').aggr("
+    codes = ("$id, @invoices.order_by('$id ASC').aggregate("
              "join($code, :separator, :missing) AS codes, count() AS n)")
     params = {"separator": " | ", "missing": "(vuoto)"}
     rows = case("ordered join with bound separator and placeholder", codes, "$id DESC", 0,
@@ -203,29 +222,29 @@ def run(db, tmp):
                         "$id = :customer", dict(params, customer=customer), table="app.customer")
         assert selected == [r for r in rows if r["id"] == customer]
     rows = case("compound child order uses a relation and a formula",
-                """$id, @invoices.order_by('@payer_id.name DESC, $double_amount DESC, $id').aggr("""
+                """$id, @invoices.order_by('@payer_id.name DESC, $double_amount DESC, $id').aggregate("""
                 """join(lower($code), ';', 'it''s empty') AS codes)""",
                 "$id", 1, table="app.customer")
     assert rows[0]["codes"] == "a;b,5;it's empty"
     rows = case("child expression and outer equality share a binding",
-                "$id, @invoices.aggr(join($id+:customer, ',') AS seq)",
+                "$id, @invoices.aggregate(join($id+:customer, ',') AS seq)",
                 "$id", 0, "$id = :customer", {"customer": 1}, table="app.customer")
     assert rows == [{"id": 1, "seq": "7,6,2"}]
     rows = case("spaces and separators inside a quoted literal",
-                "$id, @invoices.aggr(join(CASE WHEN $id=1 THEN ' ' ELSE $code END, '),(', '-') AS codes)",
+                "$id, @invoices.aggregate(join(CASE WHEN $id=1 THEN ' ' ELSE $code END, '),(', '-') AS codes)",
                 "$id", 0, table="app.customer")
     assert rows[0]["codes"] == "-),(B,5),( "
     rows = case("two joins keep their own ordering and row separators",
-                "$id, @invoices.aggr(join(code, ',') AS newest), "
-                "@invoices.order_by('$id').aggr(join(code, CASE WHEN $id=5 THEN '/' ELSE '|' END, '-') AS oldest)",
+                "$id, @invoices.aggregate(join(code, ',') AS newest), "
+                "@invoices.order_by('$id').aggregate(join(code, CASE WHEN $id=5 THEN '/' ELSE '|' END, '-') AS oldest)",
                 "$id", 0, "$id = :customer", {"customer": 1}, table="app.customer")
     assert rows == [{"id": 1, "newest": ",B,5,A", "oldest": "A/B,5|-"}]
-    case("join after scalar prefix", "$id, @invoice_id.@customer_id.@invoices.aggr(join($code, '|') AS codes)",
+    case("join after scalar prefix", "$id, @invoice_id.@customer_id.@invoices.aggregate(join($code, '|') AS codes)",
          "$id", 2, table="app.line")
     case("join without declared or explicit child order",
-         "$id, @app_customer_manager_id.aggr(join($name, '|') AS team)", "$id", 0, table="app.customer")
+         "$id, @app_customer_manager_id.aggregate(join($name, '|') AS team)", "$id", 0, table="app.customer")
 
-    collection = "$id, @invoices.aggr(to_json($id, $code, $amount AS net) AS invoices)"
+    collection = "$id, @invoices.aggregate(to_json($id, $code, $amount AS net) AS invoices)"
     rows = case("JSON collection in invoice table order", collection, "$id DESC", 0, table="app.customer")
     assert rows == [
         {"id": 4, "invoices": []},
@@ -241,19 +260,19 @@ def run(db, tmp):
         assert selected == [r for r in rows if r["id"] == key]
 
     rows = case("JSON default versus explicit composite child order",
-                "$id, @invoices.aggr(to_json($id) AS newest), "
-                "@invoices.order_by('@payer_id.name DESC, $id').aggr(to_json($id) AS by_payer, count() AS n)",
+                "$id, @invoices.aggregate(to_json($id) AS newest), "
+                "@invoices.order_by('@payer_id.name DESC, $id').aggregate(to_json($id) AS by_payer, count() AS n)",
                 "$id", 1, "$id = :customer", {"customer": 1}, table="app.customer")
     assert rows == [{"id": 1, "newest": [{"id": 6}, {"id": 5}, {"id": 1}],
                      "by_payer": [{"id": 1}, {"id": 5}, {"id": 6}], "n": 3}]
     rows = case("JSON wildcard includes static virtual columns in declaration order",
-                "@invoices.aggr(to_json(), to_json(*) AS explicit)", "$id", 0,
+                "@invoices.aggregate(to_json(), to_json(*) AS explicit)", "$id", 0,
                 "$id = :customer", {"customer": 1}, table="app.customer")
-    assert rows[0]["_invoices_json"] == rows[0]["explicit"]
+    assert rows[0]["_at_invoices_json"] == rows[0]["explicit"]
     assert rows[0]["explicit"][1]["double_amount"] == -20.5
     assert "buyer_name" not in rows[0]["explicit"][1]
     note = 'Città "A"\nvia \\ Roma'
-    rows = case("JSON parameter types and escaping", "@invoices.aggr(to_json("
+    rows = case("JSON parameter types and escaping", "@invoices.aggregate(to_json("
                 "$id, :note AS note, :rate AS rate, :active AS active, :missing AS absent, "
                 "$id+:customer AS adjusted) AS invoices)",
                 "$id", 0, "$id = :customer", {"customer": 2, "note": note, "rate": 1.25,
@@ -261,18 +280,18 @@ def run(db, tmp):
     assert rows == [{"invoices": [{"id": 2, "note": note, "rate": 1.25, "active": True,
                                     "absent": None, "adjusted": 4}]}]
     rows = case("JSON child keys from casts, aliases and repeated names",
-                '@invoices.aggr(to_json(CAST($amount AS NUMERIC), @payer_id.name, '
+                '@invoices.aggregate(to_json(CAST($amount AS NUMERIC), @payer_id.name, '
                 '$id AS "Invoice No", $id AS value, $code AS value, $id AS CamelCase) AS bills)',
                 "$id", 1, "$id = :customer", {"customer": 2}, table="app.customer")
-    assert rows[0]["bills"] == [{"CAST__amount_AS_NUMERIC_": 0, "_payer_id_name": "Ada",
-                                 "Invoice No": 2, "value": "", "camelcase": 2}]
+    assert rows[0]["bills"] == [{"CAST__amount_AS_NUMERIC_": 0, "_at_payer_id_name": "Ada",
+                                 "Invoice No": 2, "value": "", "CamelCase": 2}]
     rows = case("repeated outer JSON label keeps last projection",
-                "@invoices.aggr(to_json($id) AS bills, to_json($code) AS bills)",
+                "@invoices.aggregate(to_json($id) AS bills, to_json($code) AS bills)",
                 "$id", 0, "$id = :customer", {"customer": 3}, table="app.customer")
     assert rows == [{"bills": [{"code": None}]}]
-    case("JSON after scalar prefix", "$id, @invoice_id.@customer_id.@invoices.aggr(to_json($double_amount))",
+    case("JSON after scalar prefix", "$id, @invoice_id.@customer_id.@invoices.aggregate(to_json($double_amount))",
          "$id", 2, table="app.line")
-    case("JSON without default child order", "$id, @app_customer_manager_id.aggr(to_json($id))",
+    case("JSON without default child order", "$id, @app_customer_manager_id.aggregate(to_json($id))",
          "$id", 0, table="app.customer")
 
     def rejected(name, fields, order="$id", predicate=None, params=None,
@@ -289,23 +308,30 @@ def run(db, tmp):
             raise AssertionError(f"{name}: Python accepted a scalar path")
 
     rejected("many in projection despite unique reviewer", "$id, @reviewed_invoices.id")
-    rejected("direct sum has no Python handler", "$id, @invoices.sum($amount)")
-    rejected("direct sum in ordering", "$id", "@invoices.sum($amount)")
-    rejected("direct sum in filter", "$id", predicate="@invoices.sum($amount) = :n", params={"n": 80})
+    case("direct sum", "$id, @invoices.sum($amount)", "$id", 0, table="app.customer")
+    case("direct sum in ordering", "$id", "@invoices.sum($amount), $id", 0, table="app.customer")
+    case("direct sum in filter", "$id", "$id", 0, "@invoices.sum($amount) = :n", {"n": 80}, table="app.customer")
     rejected("aggr outside projection", "$id", aggregate)
-    rejected("custom join cannot be used for correlation", "@audited.aggr(sum($amount))")
-    rejected("unclosed sum call", "$id, @invoices.aggr(sum($amount)", expected=ValueError)
+    rejected("custom join cannot be used for correlation", "@audited.aggregate(sum($amount))")
+    rejected("unclosed sum call", "$id, @invoices.aggregate(sum($amount)", expected=ValueError)
     rejected("many in filter", "$id", predicate="@invoices.id = :bill", params={"bill": 1})
     rejected("many in ordering with default inverse name", "$id", "@app_invoice_payer_id.id")
     rejected("many after a forward hop", "$id, @owner.@invoices.id", table="app.profile")
+    rejected("missing edge after selector", "@invoices.@max($id).@missing.sum($amount)",
+             expected=ValueError)
+    rejected("missing prefix after selector", "@invoices.@max($id).@missing.@invoices.sum($amount)")
+    rejected("many prefix after selector",
+             "@invoices.@max($id).@customer_id.@invoices.@invoices.sum($amount)")
+    rejected("unknown inverse after scalar prefix", "@customer_id.@missing.aggregate(count())",
+             table="app.invoice", expected=ValueError)
     rejected("unknown inverse name", "$id, @missing.id", expected=ValueError)
     for operand in ("$amount", "*"):
-        rejected(f"count rejects {operand}", f"@invoices.aggr(count({operand}))")
+        rejected(f"count rejects {operand}", f"@invoices.aggregate(count({operand}))")
     for function in ("avg", "min", "max"):
-        rejected(f"{function} requires an operand", f"@invoices.aggr({function}())", expected=ValueError)
+        rejected(f"{function} requires an operand", f"@invoices.aggregate({function}())", expected=ValueError)
     for args in ("", "$code", "$code, ',', '-', '?'"):
-        rejected(f"invalid join arguments {args!r}", f"@invoices.aggr(join({args}))", expected=ValueError)
-    rejected("unquoted child order", "@invoices.order_by($id).aggr(join($code, ','))", expected=ValueError)
+        rejected(f"invalid join arguments {args!r}", f"@invoices.aggregate(join({args}))", expected=ValueError)
+    rejected("unquoted child order", "@invoices.order_by($id).aggregate(join($code, ','))", expected=ValueError)
     rejected("child order without aggr", "@invoices.order_by('$id').sum($amount)")
     successful = sum("rows" in case for case in cases)
 
@@ -315,9 +341,35 @@ def run(db, tmp):
     with psycopg.connect(db.conninfo) as conn:
         info = conn.info
         dsn = make_conninfo(db.conninfo, host=info.host, port=info.port, user=info.user)
-    subprocess.run(["cargo", "test", "--offline", "--test", "multihop_postgres", "--", "--ignored"],
-                   cwd=PROJECT, env={**os.environ, "ASQUEEL_TEST_DSN": dsn,
-                                     "ASQUEEL_RELATION_CASES": str(fixture)}, check=True)
+    command = ["cargo", "test", "--offline", "--test", "multihop_postgres", "--", "--ignored"]
+    env = {**os.environ, "ASQUEEL_TEST_DSN": dsn, "ASQUEEL_RELATION_CASES": str(fixture)}
+    if report := os.environ.get("ASQUEEL_PATH_REPORT"):
+        assert env.get("ASQUEEL_RAW_SQL") == "1"
+        trace = tmp / "relations.trace"
+        with trace.open("w") as out:
+            result = subprocess.run([*command, "--nocapture"], cwd=PROJECT,
+                                    env=dict(env, ASQUEEL_PAROL_TRACE="1"),
+                                    stdout=out, stderr=subprocess.STDOUT, check=False)
+        text = trace.read_text()
+        if result.returncode:
+            raise AssertionError("\n".join(text.splitlines()[-22:]))
+        i = next(i for i, c in enumerate(cases) if c["name"] == "ordered bundle after a nullable scalar prefix")
+        # Inspect the command that actually executed, independently of plan_query.
+        block = text.split(f"relation-bind {i}\n")[1].split(f"relation-executed {i}\n")
+        assert len(block) == 2 and "relation-plan " not in block[0]
+        events = block[0].splitlines()
+        # Parol assigns the dot a generated token number.
+        paths = [e for e in events if e.startswith("semantic direct Path ")]
+        assert len(paths) == 2 and paths[0] == "semantic direct Path Path: Edge;", paths
+        assert paths[1].startswith("semantic direct Path Path: Path ") and paths[1].endswith(" Edge;"), paths
+        assert sum(e.startswith("semantic direct Edge ") for e in events) == 2
+        for prefix in ("semantic direct BundleName ",
+                       "semantic direct Ordering ", "reuse collection begin", "reuse collection end"):
+            assert sum(e.startswith(prefix) for e in events) == 1, prefix
+        proof = {**cases[i], "events": [e for e in events if e.startswith(("semantic direct ", "reuse ", "parol "))]}
+        Path(report).write_text(json.dumps(proof, indent=2))
+    else:
+        subprocess.run(command, cwd=PROJECT, env=env, check=True)
     print(f"{successful} PostgreSQL plans match SQL, parameters, ordered rows and join counts; "
           f"{len(cases) - successful} compiler and {len(invalid)} model errors match type and message.")
 

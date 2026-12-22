@@ -233,6 +233,7 @@ mod keys;
 mod physical;
 mod policy;
 mod postgres;
+pub(crate) use postgres::read_scalar;
 mod sqlite;
 pub use physical::WriteDriver;
 pub use physical::WriteError;

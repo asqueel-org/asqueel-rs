@@ -67,6 +67,9 @@ impl QueryCompiler for PostgresQueryCompiler {
 }
 
 pub(crate) static BASE: BaseQueryCompiler = BaseQueryCompiler;
+pub(crate) static RAW_POSTGRES: PostgresQueryCompiler = PostgresQueryCompiler {
+    share_aggregates: false,
+};
 pub(crate) static POSTGRES: PostgresQueryCompiler = PostgresQueryCompiler {
     share_aggregates: true,
 };

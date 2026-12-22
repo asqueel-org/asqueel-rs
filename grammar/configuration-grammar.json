@@ -980,7 +980,7 @@
       "_meta": null
     },
     "column": {
-      "doc": "A physical column — the only element that projects as a column.\n\n        Args:\n            name: the column name — physical, and this node's key.\n            dtype: asqueel normalized type code. Absent, the renderer\n                defaults to ``'A'`` when ``size`` is given, else ``'T'``.\n            size: ``'n'`` or ``'min:max'`` character size.\n            notnull: NOT NULL. Pkey members get it from their pkey\n                membership, not from this flag.\n            unique: single-column UNIQUE. A redundant one on a\n                single-column pkey is dropped by the renderer. A string is\n                read as a boolean: ``n``, ``no``, ``f``, ``false``, ``0`` are false.\n            indexed: sugar — the renderer materializes a real index item\n                (``structure-1.0`` has no ``indexed`` column attribute).\n                A column carrying a relation is always indexed. A string\n                is read as ``unique``. A dict carries the index options, as\n                legacy ``fill_json_column_index``: ``method``, ``where``,\n                ``tablespace``, ``sorting`` (comma-separated, one direction\n                per column), ``with_<name>`` (a ``WITH`` storage option) and\n                ``unique`` (without ``where`` it makes the column unique and\n                creates no index; with ``where`` a partial unique index).\n            sql_default: SQL DEFAULT expression.\n            sql_extra: verbatim tail of the column definition.\n            sql_generatedExpression: GENERATED ALWAYS AS expression.\n            sql_pg_default: ``sql_default`` on PostgreSQL; wins over it there.\n            sql_pg_extra: ``sql_extra`` on PostgreSQL; wins over it there.\n            sql_pg_generatedExpression: ``sql_generatedExpression`` on PostgreSQL; wins over it there.\n            sql_sqlite_default: ``sql_default`` on SQLite; wins over it there.\n            sql_sqlite_extra: ``sql_extra`` on SQLite; wins over it there.\n            sql_sqlite_generatedExpression: ``sql_generatedExpression`` on SQLite; wins over it there.\n            comment: physical; the column comment.\n            name_long: semantic; human label.\n            name_short: semantic; human label, short form.\n            name_full: semantic; human label, full form.\n            format: semantic; display format.\n            print_width: semantic; print width.\n            group: semantic; field-group key.\n            onInserting, onUpdating, onDeleting, onInserted, onUpdated, onDeleted:\n                field triggers: a method name, called as\n                ``trigger_<name>(record, fldname=, tblname=)`` on the table or\n                on ``trigger_table``, or a callable ``f(record, fldname)``.\n                They run at every write, in column declaration order.\n        ",
+      "doc": "A physical column — the only element that projects as a column.\n\n        Args:\n            name: the column name — physical, and this node's key.\n            dtype: asqueel normalized type code. Absent, the renderer\n                defaults to ``'A'`` when ``size`` is given, else ``'T'``.\n            size: ``'n'`` or ``'min:max'`` character size.\n            encrypted: semantic; Genro mode R (reversible), Q (deterministic equality)\n                or X (one-way token hash). True is shorthand for R.\n            notnull: NOT NULL. Pkey members get it from their pkey\n                membership, not from this flag.\n            unique: single-column UNIQUE. A redundant one on a\n                single-column pkey is dropped by the renderer. A string is\n                read as a boolean: ``n``, ``no``, ``f``, ``false``, ``0`` are false.\n            indexed: sugar — the renderer materializes a real index item\n                (``structure-1.0`` has no ``indexed`` column attribute).\n                A column carrying a relation is always indexed. A string\n                is read as ``unique``. A dict carries the index options, as\n                legacy ``fill_json_column_index``: ``method``, ``where``,\n                ``tablespace``, ``sorting`` (comma-separated, one direction\n                per column), ``with_<name>`` (a ``WITH`` storage option) and\n                ``unique`` (without ``where`` it makes the column unique and\n                creates no index; with ``where`` a partial unique index).\n            sql_default: SQL DEFAULT expression.\n            sql_extra: verbatim tail of the column definition.\n            sql_generatedExpression: GENERATED ALWAYS AS expression.\n            sql_pg_default: ``sql_default`` on PostgreSQL; wins over it there.\n            sql_pg_extra: ``sql_extra`` on PostgreSQL; wins over it there.\n            sql_pg_generatedExpression: ``sql_generatedExpression`` on PostgreSQL; wins over it there.\n            sql_sqlite_default: ``sql_default`` on SQLite; wins over it there.\n            sql_sqlite_extra: ``sql_extra`` on SQLite; wins over it there.\n            sql_sqlite_generatedExpression: ``sql_generatedExpression`` on SQLite; wins over it there.\n            comment: physical; the column comment.\n            name_long: semantic; human label.\n            name_short: semantic; human label, short form.\n            name_full: semantic; human label, full form.\n            format: semantic; display format.\n            print_width: semantic; print width.\n            group: semantic; field-group key.\n            onInserting, onUpdating, onDeleting, onInserted, onUpdated, onDeleted:\n                field triggers: a method name, called as\n                ``trigger_<name>(record, fldname=, tblname=)`` on the table or\n                on ``trigger_table``, or a callable ``f(record, fldname)``.\n                They run at every write, in column declaration order.\n        ",
       "sub_tags": "relation, df[:1]",
       "parent_tags": "columns",
       "inherits_from": null,
@@ -1051,6 +1051,28 @@
           },
           {
             "name": "size",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "encrypted",
             "kind": "positional_or_keyword",
             "role": "attribute",
             "annotation": {
@@ -2105,7 +2127,7 @@
       }
     },
     "subQueryColumn": {
-      "doc": "A virtual column defined by a sub-query. Never physical.\n\n        Args:\n            name: the column name.\n            query: the sub-query declaration; may be supplied by a later contribution.\n            aggr: one call of the ``.aggr()`` grammar (count, sum, avg, min,\n                max, join, to_json, to_xml); it replaces the query columns.\n            mode: None, ``json`` or ``xml``, as legacy; not together with ``aggr``.\n            dtype: the declared result type.\n            name_long: semantic; human label.\n            group: semantic; field-group key.\n        ",
+      "doc": "A virtual column defined by a sub-query. Never physical.\n\n        Args:\n            name: the column name.\n            query: the sub-query declaration; may be supplied by a later contribution.\n            aggr: one call of the ``.aggregate()`` grammar (count, sum, avg, min,\n                max, join, to_json, to_xml); it replaces the query columns.\n            mode: None, ``json`` or ``xml``, as legacy; not together with ``aggr``.\n            dtype: the declared result type.\n            name_long: semantic; human label.\n            group: semantic; field-group key.\n        ",
       "sub_tags": "relation",
       "parent_tags": "virtual_columns",
       "inherits_from": null,
@@ -2773,7 +2795,7 @@
       "_meta": null
     },
     "index": {
-      "doc": "A table index.\n\n        Args:\n            columns: comma-joined names, a list or tuple of names, or a\n                ``{name: None | 'DESC'}`` dict when per-column ordering matters.\n            name: the index name; ``<table>_<columns joined by _>_key``\n                when absent.\n            unique: a UNIQUE index.\n            method: access method (``btree``, ``gin``, …).\n            where: partial-index predicate.\n            tablespace: target tablespace.\n            with_options: storage parameters.\n        ",
+      "doc": "A table index.\n\n        Args:\n            columns: comma-joined names, a list or tuple of names, or a\n                ``{name: None | 'DESC'}`` dict when per-column ordering matters.\n            name: the index name; ``<table>_<columns joined by _>_key``\n                when absent.\n            unique: a UNIQUE index.\n            method: access method (``btree``, ``gin``, …).\n            where: partial-index predicate.\n            tablespace: target tablespace.\n            with_options: storage parameters.\n            opclasses: PostgreSQL operator class per logical index key.\n        ",
       "sub_tags": "",
       "parent_tags": "indexes",
       "inherits_from": null,
@@ -2933,6 +2955,28 @@
             },
             "has_default": true,
             "default": null
+          },
+          {
+            "name": "opclasses",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "dict"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
           }
         ],
         "accepts_var_keyword": false,
@@ -2943,7 +2987,7 @@
       "_meta": null
     },
     "relation": {
-      "doc": "A relation on a column. Navigable by default, physical on demand.\n\n        At most one per local structural key: the grammar accepts the insertion\n        so the whole document can be built, and ``SqlBuilder.validate_model``\n        reports every conflicting relation together.\n\n        Args:\n            related_column: the target, ``package.table.column`` or ``package.table``\n                (target columns default to the target pkey).\n            foreign_key: emit a physical FK. Only these relations project\n                a foreign key into the migration JSON; every relation on a\n                physical column indexes it.\n            onDelete: semantic; Python action on delete of the target row:\n                ``raise``, ``cascade``, ``setnull``, ``ignore``,\n                optionally followed by ``:message``.\n            onUpdate: semantic; Python action on update, same values.\n            onDelete_sql: SQL action of the foreign key on delete:\n                ``cascade``, ``restrict``, ``no action``, ``setnull``,\n                ``setdefault`` (any case; ``set null``/``set default`` too),\n                or the legacy abbreviations ``C``, ``R``, ``N``, ``SN``, ``SD``.\n            onUpdate_sql: SQL action of the foreign key on update, same\n                values; ``cascade`` when absent.\n            deferred: DEFERRABLE INITIALLY DEFERRED. True by default when\n                ``onDelete`` or ``onDelete_sql`` is ``setnull``.\n            deferrable: make the foreign key DEFERRABLE. Without\n                ``initially_deferred`` it is initially immediate.\n            initially_deferred: start a deferrable foreign key deferred.\n            indexed: the index of the relation columns, with or without a\n                foreign key. On by default, as legacy; ``False`` states that\n                the columns are deliberately left unindexed.\n            relation_name: semantic; name of the inverse relation on the target\n                (``@<relation_name>``).\n            one_name: semantic; human label of the one side.\n            many_name: semantic; human label of the many side.\n            one_one: semantic; the relation is 1:1. ``'*'`` without\n                ``relation_name`` names the inverse after the many table and\n                makes it public.\n            insensitive: semantic; join case-insensitively.\n            join_on: semantic; the ON condition in place of the key\n                equality. Wins over ``cnd``.\n            cnd: semantic; the ON condition in place of the key equality.\n                The relation projects no foreign key.\n            between: semantic; ``'value;low;high'``, a range condition in\n                place of the key equality.\n        ",
+      "doc": "A relation on a column. Navigable by default, physical on demand.\n\n        At most one per local structural key: the grammar accepts the insertion\n        so the whole document can be built, and ``SqlBuilder.validate_model``\n        reports every conflicting relation together.\n\n        Args:\n            related_column: the target, ``package.table.column`` or ``package.table``\n                (target columns default to the target pkey).\n            foreign_key: emit a physical FK. Only these relations project\n                a foreign key into the migration JSON; every relation on a\n                physical column indexes it.\n            onDelete: semantic; Python action on delete of the target row:\n                ``raise``, ``cascade``, ``setnull``, ``ignore``,\n                optionally followed by ``:message``.\n            onUpdate: semantic; Python action on update, same values.\n            onDelete_sql: SQL action of the foreign key on delete:\n                ``cascade``, ``restrict``, ``no action``, ``setnull``,\n                ``setdefault`` (any case; ``set null``/``set default`` too),\n                or the legacy abbreviations ``C``, ``R``, ``N``, ``SN``, ``SD``.\n            onUpdate_sql: SQL action of the foreign key on update, same\n                values; when absent, the default of the backend adapter:\n                ``cascade``, no action on DuckDB.\n            deferred: DEFERRABLE INITIALLY DEFERRED. True by default when\n                ``onDelete`` or ``onDelete_sql`` is ``setnull``.\n            deferrable: make the foreign key DEFERRABLE. Without\n                ``initially_deferred`` it is initially immediate.\n            initially_deferred: start a deferrable foreign key deferred.\n            indexed: the index of the relation columns, with or without a\n                foreign key. On by default, as legacy; ``False`` states that\n                the columns are deliberately left unindexed.\n            relation_name: semantic; name of the inverse relation on the target\n                (``@<relation_name>``).\n            one_name: semantic; human label of the one side.\n            many_name: semantic; human label of the many side.\n            one_one: semantic; the relation is 1:1. ``'*'`` without\n                ``relation_name`` names the inverse after the many table and\n                makes it public.\n            insensitive: semantic; join case-insensitively.\n            join_on: semantic; the ON condition in place of the key\n                equality. Wins over ``cnd``.\n            storefield: semantic; local field carrying the related store name for\n                record resolvers. False explicitly selects the root store.\n            storename: semantic; fixed store for this relation. Record resolvers\n                reject unavailable stores before reading.\n            cnd: semantic; the ON condition in place of the key equality.\n                The relation projects no foreign key.\n            between: semantic; ``'value;low;high'``, a range condition in\n                place of the key equality.\n        ",
       "sub_tags": "",
       "parent_tags": "column, compositeColumn, aliasColumn, formulaColumn, subQueryColumn, pyColumn, bagItemColumn",
       "inherits_from": null,
@@ -3500,6 +3544,55 @@
             },
             "has_default": true,
             "default": null
+          },
+          {
+            "name": "storefield",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "bool"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "storename",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
           }
         ],
         "accepts_var_keyword": false,
@@ -3652,7 +3745,7 @@
       "_meta": null
     },
     "package": {
-      "doc": "Logical table namespace with an explicit physical placement.\n\n        Args:\n            name: semantic; package identifier.\n            sqlschema: physical schema name, inferred without a schema declaration;\n                None selects the dialect default. Packages can share a schema.\n            sqlprefix: True uses the package name, False omits the prefix.\n            name_long: semantic; human label.\n            name_short: semantic; short label.\n            comment: semantic; package description.\n            path: folder in the legacy layout (``main.py`` with class ``Package``,\n                ``model/<table>.py`` with class ``Table``) whose tables the package loads.\n        ",
+      "doc": "Logical table namespace with an explicit physical placement.\n\n        Args:\n            name: semantic; package identifier.\n            sqlschema: physical schema name, inferred without a schema declaration;\n                None selects the dialect default. Packages can share a schema.\n            sqlprefix: True uses the package name, False omits the prefix.\n            name_long: semantic; human label.\n            name_short: semantic; short label.\n            comment: semantic; package description.\n            storename: semantic; default store for record reads in this package.\n            path: folder in the legacy layout (``main.py`` with class ``Package``,\n                ``model/<table>.py`` with class ``Table``) whose tables the package loads.\n        ",
       "sub_tags": "tables[:1], options[:1]",
       "parent_tags": "packages",
       "inherits_from": null,
@@ -3803,6 +3896,28 @@
           },
           {
             "name": "path",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "storename",
             "kind": "positional_or_keyword",
             "role": "attribute",
             "annotation": {
@@ -4488,6 +4603,107 @@
       "collection_key": null,
       "_meta": null
     },
+    "fullTextCatalog": {
+      "doc": "Declare the shared PostgreSQL document table and default text search configuration.",
+      "sub_tags": "",
+      "parent_tags": "options",
+      "inherits_from": null,
+      "ns": null,
+      "attributes": {
+        "parameters": [
+          {
+            "name": "table",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "str"
+            },
+            "has_default": true,
+            "default": "_asql_.document"
+          },
+          {
+            "name": "language",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "str"
+            },
+            "has_default": true,
+            "default": "simple"
+          }
+        ],
+        "accepts_var_keyword": false,
+        "accepts_var_positional": false
+      },
+      "node_label": "fullTextCatalog",
+      "collection_key": null,
+      "_meta": null
+    },
+    "embeddingProfile": {
+      "doc": "Declare a PostgreSQL embedding space, shared by tables in any package.",
+      "sub_tags": "",
+      "parent_tags": "options",
+      "inherits_from": null,
+      "ns": null,
+      "attributes": {
+        "parameters": [
+          {
+            "name": "name",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "str"
+            },
+            "has_default": false
+          },
+          {
+            "name": "model",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "str"
+            },
+            "has_default": false
+          },
+          {
+            "name": "dimensions",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "int"
+            },
+            "has_default": false
+          },
+          {
+            "name": "version",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "str"
+            },
+            "has_default": true,
+            "default": ""
+          }
+        ],
+        "accepts_var_keyword": false,
+        "accepts_var_positional": false
+      },
+      "node_label": null,
+      "collection_key": null,
+      "_meta": null
+    },
     "bagItemColumn": {
       "doc": null,
       "sub_tags": "relation",
@@ -4648,7 +4864,7 @@
       "_meta": null
     },
     "virtualRelation": {
-      "doc": "GEP virtual relation; var_* binds source expressions as declaration data.\n\n        table names a direct target and requires a nonempty condition in the\n        completed source. condition refers to the target. var_* expressions refer to the source\n        and are used as :var_* in condition. An ask field named <name> is\n        referenced as :ask_<name>. This namespace is provisional until compiler\n        design. ask and bindings are preserved as data, without SQL rewriting.\n        Unlike the GEP, order_by, limit and one_one are deferred, along with\n        virtual inverses.\n        ",
+      "doc": "Declare a filtered collection or an optional related row.\n\n        Conditions apply before ordering. Use limit=1 to choose a row, or\n        one_one=True for a pairing expected to be unique. Reads use the\n        target primary key to break ties and preserve parents without a match.\n\n        Args:\n            name: semantic; Relation name without the initial @.\n            relation: semantic; Base inverse path or filtered virtual collection.\n            table: semantic; Alternative target by full name. Requires a condition.\n            query: semantic; Projected source with columns, optional where, group_by and having.\n                Supply table inside query or inherit it from relation.\n            condition: semantic; Predicate on target fields. Use :var_name for an owner expression.\n            ask: semantic; Prompt metadata, currently unsupported in compiled reads.\n            name_long: semantic; Long display label.\n            name_short: semantic; Short display label.\n            comment: semantic; Description of the relation.\n            order_by: semantic; Target expressions with optional ASC or DESC per term.\n            limit: semantic; Positive per-owner bound. 1 exposes an optional row, larger values a collection.\n            one_one: semantic; Declare uniqueness without creating a database constraint.\n            bindings: semantic; var_* expressions on the owner row.\n        ",
       "sub_tags": "",
       "parent_tags": "table",
       "inherits_from": null,
@@ -4809,6 +5025,94 @@
                   "kind": "type",
                   "module": "builtins",
                   "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "order_by",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "limit",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "int"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "one_one",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "bool"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "query",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "dict"
                 },
                 {
                   "kind": "type",
@@ -5595,7 +5899,7 @@
       "_meta": null
     },
     "numbering": {
-      "doc": "Declare the parameters of a named numbering rule.",
+      "doc": "Number a text field in a PostgreSQL series. The format determines the period.",
       "sub_tags": "",
       "parent_tags": "options",
       "inherits_from": null,
@@ -5612,6 +5916,270 @@
               "name": "str"
             },
             "has_default": false
+          },
+          {
+            "name": "format",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "code",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "code_field",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "date_field",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "order_field",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "starting_value",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "int"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "date_tolerant",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "bool"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "recycle",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "bool"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "assignIfDraft",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "bool"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "releaseOnDraft",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "bool"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "showOnLoad",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "bool"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "method",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
           },
           {
             "name": "parameters",
@@ -5652,6 +6220,290 @@
         "accepts_var_positional": false
       },
       "node_label": null,
+      "collection_key": null,
+      "_meta": null
+    },
+    "fullText": {
+      "doc": "Index a text field locally or contribute it to the shared PostgreSQL document catalog.",
+      "sub_tags": "",
+      "parent_tags": "options",
+      "inherits_from": null,
+      "ns": null,
+      "attributes": {
+        "parameters": [
+          {
+            "name": "field",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "str"
+            },
+            "has_default": false
+          },
+          {
+            "name": "mode",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "str"
+            },
+            "has_default": true,
+            "default": "local"
+          },
+          {
+            "name": "language",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "document_type",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "name",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "preprocess",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "bool"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": false
+          },
+          {
+            "name": "maintable_pkey",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "enabled",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "bool"
+            },
+            "has_default": true,
+            "default": true
+          }
+        ],
+        "accepts_var_keyword": false,
+        "accepts_var_positional": false
+      },
+      "node_label": null,
+      "collection_key": null,
+      "_meta": null
+    },
+    "embedding": {
+      "doc": "Maintain an embedding for a physical text field using a database profile.\n\n        Args:\n            indexed: False for exact search, True for HNSW or a dict with method and with_* options.\n        ",
+      "sub_tags": "",
+      "parent_tags": "options",
+      "inherits_from": null,
+      "ns": null,
+      "attributes": {
+        "parameters": [
+          {
+            "name": "field",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "str"
+            },
+            "has_default": false
+          },
+          {
+            "name": "emb_type",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "str"
+            },
+            "has_default": true,
+            "default": "text"
+          },
+          {
+            "name": "indexed",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "bool"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "dict"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": false
+          }
+        ],
+        "accepts_var_keyword": false,
+        "accepts_var_positional": false
+      },
+      "node_label": null,
+      "collection_key": null,
+      "_meta": null
+    },
+    "attachments": {
+      "doc": "Generate a dedicated attachment table linked to the shared PostgreSQL file registry.\n\n        Args:\n            types: Optional legacy code:label list for the atc_type field.\n            download: Include the per-link atc_download flag.\n            enabled: Set to False to disable this declaration.\n        ",
+      "sub_tags": "",
+      "parent_tags": "options",
+      "inherits_from": null,
+      "ns": null,
+      "attributes": {
+        "parameters": [
+          {
+            "name": "types",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "download",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "bool"
+            },
+            "has_default": true,
+            "default": false
+          },
+          {
+            "name": "enabled",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "bool"
+            },
+            "has_default": true,
+            "default": true
+          }
+        ],
+        "accepts_var_keyword": false,
+        "accepts_var_positional": false
+      },
+      "node_label": "attachments",
       "collection_key": null,
       "_meta": null
     },

@@ -26,12 +26,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let database = args.next().ok_or("expected SQLite database path")?;
     let source = sales::model("sqlite", "main")?;
-    let mut invoices = Table::from_source(&source, "sales.invoice")?;
+    let invoices = Table::from_source(&source, "sales.invoice")?;
+    let invoices = if std::env::var("ASQUEEL_RAW_SQL").as_deref() == Ok("1") {
+        invoices.into_raw_sql()
+    } else {
+        invoices
+    };
     if let Some(multiplier) = multiplier {
-        invoices.register_formula_method("sql_formula_adjusted_amount", move |attrs| {
-            attrs.insert("var_factor".into(), multiplier.into());
-            Ok("$amount * :factor".into())
-        })?;
+        invoices.update_env([("multiplier", multiplier.into())]);
     }
     let (columns, order) = match query_option.as_deref() {
         Some("--customer-name") => ("$id, $customer_name", "$customer_name ASC, $id DESC"),

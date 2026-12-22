@@ -1,5 +1,140 @@
 # Algorithmic parity of the Rust ORM
 
+## Search and generated columns, 18 December 2026
+
+[Search parity](../tests/search_parity.py) runs 9 SQLite and 58 PostgreSQL
+cases on each of the raw and Python-prepared TYTX models. The 134 comparisons
+include 80 paired executions and 54 matching errors. The test compares named
+SQL, bindings, input parameters, metadata, cursor names and ordered rows.
+For the Python convenience methods it converts psycopg placeholders back to
+named parameters before comparing the two plans.
+
+| Stage | Rust implementation | Coverage |
+| --- | --- | --- |
+| Model | [Options](../src/declaration/prepare/options.rs) and [links](../src/declaration/prepare/options/links.rs) | Counter ordering, hierarchy and linked keys, df, fullUpd, local search, document catalog, vector size, profile signature and stale flag |
+| SELECT | [Search](../src/select/search.rs) and [policies](../src/policies.rs) | Independent text and vector channels per SELECT, nested parameters, rank weights, headlines, source and parent visibility |
+| Read composition | [Search helpers](../src/composition/search.rs) | ts_query, vector_query and hybrid_query with text fallback, reranking and reciprocal rank fusion |
+
+Fusion selects two independently filtered candidate sets, deduplicates by
+primary key, ranks each set and sums reciprocal positions with constant 60.
+Pagination applies to the combined rows. Reranking retains text matches with
+missing or stale vectors and sorts their distances last.
+
+Run `python tests/search_parity.py` from the crate with the matching Python
+checkout on PYTHONPATH. Set ASQUEEL_TEST_DSN to a disposable PostgreSQL
+database with the vector extension installed to execute both PostgreSQL
+plans. Without a DSN the script still compares PostgreSQL plans and executes
+SQLite. SQLite rejects PostgreSQL search macros as in Python.
+
+Scope is SELECT compilation from TYTX. The harness executes the two plans
+through the same Python cursor driver. It does not exercise Rust-native
+vector decoding, index DDL, embedding generation or write-time maintenance.
+
+## Virtual relations and expressions, 18 December 2026
+
+The [comparison](../tests/virtual_parity.py) gives both compilers the same
+declarations from the local Asqueel 0.10.6 checkout, including its working
+tree changes. Each of the 108 cases runs twice per database. Rust first
+reads the raw TYTX recipe and then the output of Python
+`prepare_source(config, options_first=True)`.
+It compares named SQL, parameter values, consumed inputs, result column
+metadata and error messages.
+Both successful plans run on the same connection. Comparing cursor names and
+rows by position preserves duplicate aliases. This isolates compilation from
+the Rust fetch layer, which the SELECT comparison exercises separately.
+
+| Database | Rust input | Executed pairs | Matching errors | Differences |
+| --- | --- | ---: | ---: | ---: |
+| SQLite | Recipe | 63 | 45 | 0 |
+| SQLite | Prepared | 63 | 45 | 0 |
+| PostgreSQL 17 | Recipe | 77 | 31 | 0 |
+| PostgreSQL 17 | Prepared | 77 | 31 | 0 |
+
+Derived stars quote non-word identifiers. A projected quantity named
+`"id+1"` keeps its value 4 even when the row ID is 10.
+[Model preparation](../src/declaration/prepare.rs) expands SELECT-visible
+`sysFields` before ordinary fields, including logical deletion, drafts and
+record pointers. Foreign keys inherit physical types and sizes until no
+further changes occur. A composite with integer members stays numeric
+and eligible PostgreSQL aggregates can share a lateral join.
+
+Bag ordinals accept signed, spaced, underscored and Unicode decimal indices.
+Malformed input follows the adapter's error order. Subquery tests cover
+legacy options, sorted unknown keys and qualified diagnostics. Error
+comparisons check messages. The virtual suite excludes write hooks. The search suite above covers
+`#TSQUERY` and `#VECQUERY` separately.
+
+The model resolves package types before expanding stars or formatting
+composites. A field declared as `money` with base type `N` contributes
+`"12.5::N"` to the composite. A package type based on `X` stays out of
+the default star. The template checks cover shared symbols, conditional
+blocks, escaped dollars, safe projections and strict WHERE clauses.
+
+Alias metadata retains the original source and encryption mode, with
+label overrides from the alias. Set operations require matching encryption
+modes. These tests use opaque stored strings and exercise compiler checks.
+They do not test key management or application-level decryption.
+
+The cases cover child field parameters, nested SQL separators, repeated
+projections, alias chains and inverse relations. Virtual aggregates resolve
+each condition in its declaration scope, including direct table sources,
+derived chains, parent expressions and parameter collisions. Cycles, missing
+bases and interactive aggregates follow Python's error paths.
+
+Computed columns include composites, scalar and aggregated subqueries,
+and Bag values by path, attribute and position. PostgreSQL executes XPath
+casts and XML serialization. SQLite rejects unsupported operations during
+compilation. The [native builder test](../tests/virtual_parity.rs) also runs
+a self-relation query on SQLite without Python.
+
+## SELECT update, 16 December 2026
+
+The [SELECT comparison](../tests/select_parity.py) runs 38 SQLite and 40
+PostgreSQL queries and checks nine expected errors. It compares named SQL,
+bindings, consumed inputs and rows. PostgreSQL placeholders are normalized.
+The fixture has six children with IDs 6 through 11. When caller `coef=99`
+is shadowed, the weighted sum is 255, the HAVING case returns 51 and the
+inherited formula filter returns 30. The [Rust regression](../tests/select_parity.rs)
+also checks these values without a Python installation.
+
+All SELECT clauses use the same path dictionary and [binding allocator](../src/select/bindings.rs).
+The tests cover grouped deletion marking, expressions, ordering, composite
+and custom joins, navigation from derived queries, pagination, numbering,
+locking and the base count branch. String and JSON aggregates compile
+their child through SELECT before applying the dialect wrapper.
+
+The [period comparison](../tests/period_parity.py) executes 2,562 valid
+plans on SQLite and checks 234 expected errors. The boundary fixture
+includes NULL, the work date, each bound and its adjacent calendar days.
+Three additional standalone compiler cases check missing environment keys.
+
+These checks cover the tested features. They do not prove equivalence for
+arbitrary SQL, every virtual relation or every database type. Earlier sections
+below retain the original audit findings for comparison.
+
+## Macro update, 16 December 2026
+
+The [macro comparison](../tests/macros_parity.py) uses the sibling Python
+checkout (tested at `67abb22`). It covers 17 successful plans and 12 errors
+per dialect. PostgreSQL placeholders are converted to named Rust syntax.
+The comparison includes SQL, values, consumed inputs, environment keys and
+Bag conversion directives. SQLite also checks converted XML rows against
+Python. A separate PostgreSQL test executes the macros on a temporary table.
+
+Both direct formulas and `#THIS` references resolve local dependencies through
+the same field discovery step. This now covers `$id+1`. The conversion
+of `#ENV` precedes `#TEMPLATE` and formula-local binding. Scalar and EXISTS
+children use the SELECT compiler with the owner's alias and shared scope
+counter. `#BAG` and `#BAGCOLS` record conversions at the outer level. Raw
+driver rows and converted rows are separate Rust APIs. See the [usage
+examples](../README.md#formula-macros-and-xml-columns).
+
+The comparison does not establish parity for the whole SQL grammar,
+all Python callbacks, or every PostgreSQL type. The original findings
+below describe the earlier revisions.
+
+## Original review
+
 On 29 November 2026 the port reproduces several paths of Asqueel Python. Two basic parts still use narrower algorithms: the discovery of the expressions of the main SELECT and the expansion of formulas. A case such as `$double_amount * 2` goes through both paths with success. A virtual column declared as `$id+1` gets to the Rust compiler, and the compiler refuses it.
 
 The review covers the modules in `src/` and the origin of the build grammar. The reference is the checkout `../asqueel`, revision `785ceb9`. The table keeps the correspondence read in the code apart from the coverage of the comparisons that ran. The features that are not yet available have no equivalence check.
@@ -148,6 +283,11 @@ At the time of this cross-check, Rust used one savepoint for each operation. The
 
 ### Surface of the model and of the compiler
 
+This section records the earlier compiler comparison. For the current raw
+compiler see [Parol validation](parol.md). Collection projections now require
+`aggregate()`. The historical `aggr()` spelling is rejected. The separate
+`subQueryColumn(aggr=...)` argument remains valid.
+
 - **Builder and relations.** In Python, a second call of `group.column("city")` with the same declaration returns the same node. The Rust builder refuses the duplicate. In the Python model tree, the alias of a column with a relation inherits the forward path. In the case `@link.id`, Rust reports a missing relation. [Python inherited relations](../../asqueel/src/asqueel/object_tree_relations.py#L127) · [Rust registry](../src/relations.rs) · [Rust builder](../src/declaration/builder.rs)
 - **Expressions and aggregates.** In Python, `$id+1` works as a formula and in `@items.aggr(sum($id+1) AS total)`. In the second case the totals are `[5, NULL, NULL]`. Rust refuses both expressions. Other reproduced cases are the projection with `COALESCE`, the order by a projected alias and `NULLS LAST`, the omitted projection or `*`, `$pkey` and `addPkeyColumn`. GROUP BY was also different. After the port of `group_by` for the composed reads, the case agrees on both backends. [Rust SELECT](../src/select.rs) · [Expressions in aggregates](../src/select/many/row_source.rs)
 - **Adapter.** With `WHERE $id IN :ids` and `ids=[1,3]`, Python expands the bindings and returns the IDs 1 and 3. Rust needs a scalar, also on PostgreSQL. `ILIKE` agrees on PostgreSQL. On SQLite, Python adapts the operator, and Rust gets to the driver with a syntax error. [Python preparation](../../asqueel/src/asqueel/adapters/base.py) · [Python SQLite adapter](../../asqueel/src/asqueel/adapters/sqlite.py) · [Rust binding](../src/select.rs)
@@ -178,7 +318,7 @@ The end-to-end comparison uses 26 valid queries and three errors on each databas
 | Physical model and relations | `DbModel`, `DbTableObj`, joiner registration in `object_tree_relations.py` | Rust resolves logical and physical names, records the two directions of the joiner and uses `one_one` to tell the inverses apart. The explicit validation of the references and the load of the related tables have different entry points. Composite keys and virtual relations still need the port of their Python branches. [Load](../src/lib.rs) · [Relation registry](../src/relations.rs) · [Reference validation](../src/declaration/references.rs) |
 | Main query and projection | `SqlQuery.compiled`, `select_plan`, `FieldReferences`, `projection_columns`, `expand_columns` | `Table::query` compiles immediately. `SqlQuery` keeps the options and compiles on request, as the Python `SqlQuery`. Rust uses the join again for the same path and start alias. It keeps the sequence of the projection aliases when the last expression replaces a previous one. The WHERE uses the text discovery of the references. The main projection and order still use an extractor based on terms. The default projection, the main `*`, the logical `$pkey` and `addPkeyColumn` are missing. The tests on SQL and order cover the paths with more than one step and the duplicate aliases. [Rust SELECT](../src/select.rs) · [Relation comparison](../tests/multihop_parity.py) |
 | Formulas and scope | `get_field_alias`, `formula_definition`, `formula`, `SqlBindings.child` | Rust follows aliases and dependencies, checks the cycles and keeps the join aliases. For method formulas it manages callbacks and local parameters. But the recognizer `formula_parts` isolates only one operand or path and recognizes the multiplication of the ported cases. Python reads all of the formula text and applies templates, bindings and subqueries. The eighteen SQLite tests on relations and formulas cover a subset. [Rust formulas](../src/select.rs) · [SQLite oracle](../tests/invoice_query_parity.py) |
-| Inverses and aggregates | `_find_relation_alias`, `expand_many_operations`, `many_aggr`, `_compile_many_column`, `_many_aggregates.py` | For physical joiners, Rust tells a scalar step from a collection, compiles a correlated child SELECT, and applies order and aggregation in its scope. The tests cover count, sum, avg, min, max, join and to_json. The parsers of the inner expressions and the construction of the child scope are specific to these cases. Virtual joiners and custom conditions are not general. On PostgreSQL the relation suite compares 54 valid plans, 21 compilation errors and three model errors. [Dispatch](../src/select/many.rs) · [Child rows](../src/select/many/row_source.rs) · [Concatenation](../src/select/many/join.rs) · [JSON](../src/select/many/json.rs) |
+| Inverses and aggregates | `_find_relation_alias`, `expand_many_operations`, `many_aggr`, `_compile_many_column`, `_many_aggregates.py` | For physical joiners, Rust tells a scalar step from a collection, compiles a correlated child SELECT, and applies order and aggregation in its scope. The tests cover count, sum, avg, min, max, join and to_json. The parsers of the inner expressions and the construction of the child scope are specific to these cases. Virtual joiners and custom conditions are not general. On PostgreSQL the relation suite compares 54 valid plans, 21 compilation errors and three model errors. [Dispatch](../src/select/many.rs) · [Child rows](../src/select/many/row_source.rs) |
 | dbSelect search | The Python consumer `AsqueelSelect` builds the search predicate and passes it as `where` | The Rust example builds the same predicates and passes them as `where`. The query has no search option. The PostgreSQL comparison covers three lookups and thirteen searches. [Example](../examples/db_select.rs) · [Comparison](../tests/db_select_parity.py) |
 | Fetch and driver | `SqlQuery.fetch`, `adapters/base.py`, SQLite and PostgreSQL adapters | It runs the statement and reads the rows in cursor sequence. Rust returns an ordered map on SQLite and a native row on PostgreSQL. The result metadata and the conversions of all Python types are partial. The Python adaptations for lists, environment and dialect-specific operators need their own checks. [Fetch](../src/fetch.rs) · [SQLite](../src/sqlite.rs) · [PostgreSQL](../src/postgres_fetch.rs) |
 | Fetch with a destination | `cached_fetch.py`, `rowidx_column` and PostgreSQL catalog | The port has stable numbering, materialization in the database, transactional replacement, count and read by window. The test with 500,000 rows compares the two snapshots and the last ten rows. The search and new-order options of an existing snapshot are not in the Rust surface. [Cache](../src/cached_fetch.rs) · [Comparison](../tests/cached_fetch_parity.py) |

@@ -399,3 +399,175 @@ fn postgres_compiler_forms() -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+
+#[test]
+fn inverse_aggregates_use_the_same_measure_planner_as_formulas(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let source = composed::model("postgres", Some("app"))?;
+    let customer = Table::from_source(&source, "app.customer")?;
+    let plan = |columns: &str| customer.plan_query(kw! {columns: columns});
+    let single = plan("$id,@app_invoice_who.aggregate(count() AS n)")?;
+    assert!(!single.sql.contains("LATERAL"));
+    assert!(single.sql.contains("SELECT COUNT(*)"));
+
+    // A formula and an inverse projection share the same child correlation.
+    let mixed = plan("$n_invoices,@app_invoice_who.aggregate(sum($total) AS amount)")?;
+    assert_eq!(mixed.sql.matches("LEFT JOIN LATERAL").count(), 1);
+    assert_eq!(mixed.sql.matches("FROM \"app\".\"invoice\"").count(), 1);
+
+    // Repeated uses count towards sharing but only one measure is projected.
+    let duplicate = plan("@app_invoice_who.aggregate(sum($total) AS a,sum($total) AS b)")?;
+    assert_eq!(duplicate.sql.matches("LEFT JOIN LATERAL").count(), 1);
+    assert_eq!(duplicate.sql.matches("SUM(").count(), 1);
+
+    let opaque = plan("@app_invoice_who.aggregate(count() AS n,max($total) AS highest)")?;
+    assert!(!opaque.sql.contains("LATERAL"));
+    let columns = "$id,@app_invoice_who.aggregate(count() AS n,sum($total) AS amount)";
+    let grouped = customer.plan_query(kw! {columns: columns, group_by: "$id"})?;
+    assert!(!grouped.sql.contains("LATERAL"));
+
+    let sqlite = fixture()?;
+    let query = sqlite
+        .customer
+        .query(kw! {columns: columns, order_by: "$id"})?;
+    assert!(!query.sql.contains("LATERAL"));
+    assert_eq!(fetched(&sqlite.connection, &query), expected(&sqlite.connection,
+        "SELECT c.id, COUNT(i.id), SUM(i.total) FROM customer c LEFT JOIN invoice i ON i.who=c.id GROUP BY c.id ORDER BY c.id"));
+    Ok(())
+}
+
+#[test]
+fn raw_translation_preserves_independent_correlations() -> Result<(), Box<dyn std::error::Error>> {
+    let source = composed::model("postgres", Some("app"))?;
+    let env = QueryEnvironment::default();
+    let normal = env.table(&source, "app.customer")?;
+    let raw = env.table(&source, "app.customer")?.into_raw_sql();
+    let columns = "$id,@app_invoice_who.aggregate(count() AS n,sum($total) AS amount)";
+    let query = raw.sql_query(
+        kw! {columns:columns, where:"$id > :bound", sqlparams:serde_json::json!({"bound":3})},
+    );
+    let plan = query.plan()?;
+    assert!(!plan.sql.contains("LATERAL"));
+    assert_eq!(plan.sql.matches("FROM \"app\".\"invoice\"").count(), 2);
+    assert_eq!(plan.params["bound"], 3);
+    assert!(plan.sql.contains(":bound"));
+    assert!(raw
+        .plan_query(kw! {columns:columns.replace("aggregate","aggr")})
+        .is_err());
+    assert!(raw
+        .plan_query(kw! {columns:"@app_invoice_who.order_by('$id').aggr(count())"})
+        .is_err());
+    let derived = query.query(kw! {columns:"$id,$n,$amount"}).plan()?;
+    assert!(!derived.sql.contains("LATERAL"));
+    let standard = normal.sql_query(kw! {columns:columns});
+    assert!(standard.plan()?.sql.contains("LEFT JOIN LATERAL"));
+    assert!(query.clone().union_all(standard).is_err());
+    let union = query.clone().union_all(query)?.plan()?;
+    assert!(!union.sql.contains("LATERAL"));
+    assert_eq!(union.sql.matches("FROM \"app\".\"invoice\"").count(), 4);
+    Ok(())
+}
+
+#[test]
+fn shared_cte_scopes_and_names() -> Result<(), Box<dyn std::error::Error>> {
+    let f = fixture()?;
+    let q = f.invoice.sql_query(
+        kw! {columns:"$id,$who",where:"$total > :min",sqlparams:serde_json::json!({"min":40})},
+    );
+    let named = q.cte("sales", Some(true))?;
+    let both = named
+        .clone()
+        .union_all(named.clone())?
+        .cte("twice", Some(false))?;
+    let compiled = both
+        .query(kw! {columns:"$id,@who.name", order_by:"$id"})
+        .compiled()?;
+    assert_eq!(compiled.sql.matches(" AS MATERIALIZED").count(), 1);
+    assert_eq!(compiled.params.len(), 1);
+    assert_eq!(fetched(&f.connection,&compiled),expected(&f.connection,"SELECT i.id,c.name FROM invoice i JOIN customer c ON i.who=c.id CROSS JOIN (SELECT 1 UNION ALL SELECT 1) WHERE i.total>40 ORDER BY i.id"));
+    assert!(named.union_all(q.cte("SALES", None)?)?.plan().is_err());
+    assert!(q.cte("invoice", None)?.plan().is_err());
+    for name in ["", "12", "a b", "a-b", "a)"] {
+        assert!(q.cte(name, None).is_err())
+    }
+    Ok(())
+}
+
+#[test]
+fn public_parameters_span_all_branches() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let f = fixture()?;
+    let t = f.invoice.into_raw_sql();
+    let left =
+        t.sql_query(kw! {columns:"$id",where:"$total>=:Minimum",sqlparams:json!({"Minimum":100})});
+    let right = t.sql_query(kw! {columns:"$id",where:"$total<=:Minimum OR $total=:Minimum"});
+    let q = left
+        .union_all(right)?
+        .query(kw! {columns:"$id",order_by:"$id"});
+    for statement in [q.compiled()?, q.count()?] {
+        assert_eq!(
+            statement.parameter_targets["Minimum"],
+            ["read1_Minimum", "read2_Minimum"]
+        );
+        assert_eq!(statement.missing_parameters, ["Minimum"]);
+        assert!(statement.rebind(&Default::default()).is_err());
+        let bound = statement.rebind(&[("Minimum".into(), json!(70))].into())?;
+        let rows = fetched(&f.connection, &bound);
+        if statement.sql.contains(" AS gnr_row_count") {
+            assert_eq!(rows, [vec![SqlValue::Integer(6)]]);
+        } else {
+            assert_eq!(rows.len(), 6);
+        }
+        assert_eq!(statement.params["read1_Minimum"], json!(100));
+        assert!(statement
+            .rebind(&[("read1_Minimum".into(), json!(99))].into())
+            .is_err());
+    }
+    let part = t.sql_query(
+        kw! {columns:"$id",where:"$id IN :ids AND $id <> :ids_0",sqlparams:json!({"ids_0":13})},
+    );
+    let union = part.clone().union_all(part)?.compiled()?;
+    for (ids, n) in [
+        (json!([11, 12, 13, null]), 4),
+        (json!([]), 0),
+        (json!([10]), 2),
+    ] {
+        let bound = union.rebind(&[("ids".into(), ids)].into())?;
+        assert_eq!(fetched(&f.connection, &bound).len(), n);
+    }
+    assert_eq!(union.missing_parameters, ["ids"]);
+    Ok(())
+}
+
+#[test]
+fn raw_cte_can_share_a_qualified_table_name() -> Result<(), Box<dyn std::error::Error>> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch("CREATE TABLE Straße(id integer); INSERT INTO Straße VALUES(7)")?;
+    for qualified in [false, true] {
+        let mut model = ModelBuilder::new();
+        let mut db = model.db("streets", kw! {implementation:"sqlite"})?;
+        let mut pkg = if qualified {
+            db.package("app", kw! {sqlprefix:false,sqlschema:"main"})?
+        } else {
+            db.package("app", kw! {sqlprefix:false})?
+        };
+        let mut table = pkg.table("street", kw! {pkey:"id",sqlname:"Straße"})?;
+        table.column("id", kw! {dtype:"I"})?;
+        let t = Table::from_source(&model.finish()?, "app.street")?.into_raw_sql();
+        let q = t.sql_query(kw! {columns:"$id"});
+        for name in ["STRASSE", "other"] {
+            let cte = q.cte(name, None)?;
+            let plan = cte.compiled()?;
+            assert!(plan.sql.contains(r#""main"."Straße""#));
+            assert_eq!(fetched(&conn, &plan), vec![vec![SqlValue::Integer(7)]]);
+        }
+    }
+    let f = fixture()?;
+    let t = f.invoice.into_raw_sql();
+    let q = t.sql_query(kw! {columns:"$id",order_by:"$id"});
+    assert_eq!(
+        fetched(&f.connection, &q.cte("invoice", None)?.compiled()?),
+        fetched(&f.connection, &q.compiled()?)
+    );
+    Ok(())
+}

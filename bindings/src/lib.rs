@@ -1,0 +1,87 @@
+//! ABI v1. One model per client. Calls on a handle must be serialized.
+use asqueel::raw::RawCompiler;
+use serde_json::{json, Value};
+use std::ffi::{c_char, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use asqueel_optimizer::{inspect_with_keys, Keys};
+
+pub struct Handle(Result<RawCompiler, String>, Option<Keys>);
+
+/// # Safety
+/// source must be a NUL-terminated UTF-8 TYTX string.
+#[no_mangle]
+pub unsafe extern "C" fn asql_v1_open(source: *const c_char) -> *mut Handle {
+    let model = catch_unwind(|| {
+        let text = CStr::from_ptr(source).to_str().map_err(|e| e.to_string())?;
+        RawCompiler::new(text).map_err(|e| e.to_string())
+    })
+    .unwrap_or_else(|_| Err("Rust model initialization failed".into()));
+    Box::into_raw(Box::new(Handle(model, None)))
+}
+
+/// # Safety
+/// handle must be live and exclusively owned. request must be a C string.
+/// The caller must release the returned string with asql_v1_free.
+#[no_mangle]
+pub unsafe extern "C" fn asql_v1_compile(
+    handle: *mut Handle,
+    request: *const c_char,
+) -> *mut c_char {
+    compile(handle, request, false)
+}
+
+/// Compile a read and apply PostgreSQL rewrites using the same model.
+///
+/// # Safety
+/// Same ownership and serialization requirements as asql_v1_compile.
+#[no_mangle]
+pub unsafe extern "C" fn asql_v1_compile_optimized(
+    handle: *mut Handle,
+    request: *const c_char,
+) -> *mut c_char {
+    compile(handle, request, true)
+}
+
+unsafe fn compile(handle: *mut Handle, request: *const c_char, optimize: bool) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<Value, String> {
+        let Handle(model, keys) = &mut *handle;
+        let compiler = model.as_mut().map_err(|e| e.clone())?;
+        let input = serde_json::from_slice(CStr::from_ptr(request).to_bytes())
+            .map_err(|e| e.to_string())?;
+        let mut output = compiler.compile(input).map_err(|e| e.to_string())?;
+        if optimize {
+            if output["dialect"] != "postgres" {
+                return Err("Optimized reads require PostgreSQL".into());
+            }
+            if keys.is_none() {
+                *keys = Some(Keys::from_model(compiler).map_err(|e| e.to_string())?);
+            }
+            let sql = output["sql"].as_str().ok_or("Missing SQL")?;
+            let plan =
+                inspect_with_keys(sql, keys.as_ref().unwrap()).ok_or("Optimizer rejected SQL")?;
+            output["sql"] = plan["after"]["sql"].clone();
+            output["optimization"] = plan["rule"].clone();
+        }
+        Ok(output)
+    }))
+    .unwrap_or_else(|_| Err("Rust compilation failed".into()));
+    let response = result.unwrap_or_else(|error| json!({"error":error}));
+    CString::new(response.to_string())
+        .expect("escaped JSON")
+        .into_raw()
+}
+
+/// # Safety
+/// Only accepts an unreleased string from asql_v1_compile.
+#[no_mangle]
+pub unsafe extern "C" fn asql_v1_free(data: *mut c_char) {
+    drop(CString::from_raw(data));
+}
+
+/// # Safety
+/// Only accepts a live handle from asql_v1_open without outstanding calls.
+#[no_mangle]
+pub unsafe extern "C" fn asql_v1_close(handle: *mut Handle) {
+    drop(Box::from_raw(handle));
+}

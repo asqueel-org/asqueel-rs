@@ -74,7 +74,9 @@ fn pkey_value<D: WriteDriver>(
         let model = Table::from_source(hooks.source, fullname)?;
         model.update_env(hooks.current_env().clone());
         let query = model.query(kw! {columns:format!("max(${pkey}) AS last")})?;
-        let row = session.execution()?.first_record(&query.for_execution())?;
+        let row = session
+            .execution()?
+            .first_record(query.for_execution()?.as_ref())?;
         let last = row
             .as_ref()
             .and_then(|r| r.get("last"))

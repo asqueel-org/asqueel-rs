@@ -40,13 +40,25 @@ impl SqliteSession {
             pending,
         )
     }
+    /// Close explicitly, leaving ownership with the caller if there is an
+    /// unfinished transaction or a deferred callback. Dropping still rolls back.
+    pub fn close(slot: &mut Option<Self>) -> Result<(), SessionError> {
+        if let Some(session) = slot {
+            session.ensure_idle(|driver| !driver.connection().is_autocommit())?;
+            slot.take();
+        }
+        Ok(())
+    }
+
     /// Execute a compiled query and map its rows inside this unit of work.
     pub fn query_map<T>(
         &mut self,
         query: &CompiledQuery,
         map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>, FetchError> {
-        let query = query.for_execution();
+        let query = query
+            .for_execution()
+            .map_err(|e| FetchError::Binding(e.to_string()))?;
         self.read(|db| {
             let mut statement = prepare(db.connection(), &query)?;
             let result = statement
@@ -66,6 +78,22 @@ impl SqliteDriver {
     }
     fn connect(path: &Path) -> rusqlite::Result<Connection> {
         let db = Connection::open(path)?;
+        use rusqlite::functions::FunctionFlags;
+        // Python's sqlite adapter uses re.match, anchored at the start of
+        // the input. Leave caller-provided connections and functions alone.
+        db.create_scalar_function(
+            "regexp",
+            2,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                type PatternError = Box<dyn std::error::Error + Send + Sync>;
+                let pattern = ctx.get_or_create_aux(0, |value| -> Result<_, PatternError> {
+                    Ok(regex::Regex::new(value.as_str()?)?)
+                })?;
+                let item = ctx.get::<String>(1)?;
+                Ok(pattern.find(&item).is_some_and(|m| m.start() == 0))
+            },
+        )?;
         db.busy_timeout(Duration::from_secs(20))?;
         db.pragma_update(None, "foreign_keys", true)?;
         Ok(db)

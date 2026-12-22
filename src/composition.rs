@@ -3,21 +3,83 @@
 //! Port of Python `read_composition.py` and `projected_relations.py`. The
 //! algorithm is the same on every backend. The `QueryCompiler` of the table
 //! supplies the SQL that differs: set operands, output names and name length.
+mod search;
+use crate::casefold::casefold;
 use crate::compiler::QueryCompiler;
-use crate::query::QueryArg;
+use crate::query::{QueryArg, ScopeRole};
 use crate::select::{ResultColumn, DERIVED_FROM};
 use crate::{ident, CompiledQuery, Error, Formula, Kwargs, SelectPlan, Table, TableModel};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
+// Normal queries borrow their tables. Only plans whose predicates or list
+// placeholders depend on the session need to retain the model after compilation.
+#[derive(Clone)]
+enum ReadTable<'t> {
+    Borrowed(&'t Table),
+    Owned(Arc<Table>),
+}
+impl std::ops::Deref for ReadTable<'_> {
+    type Target = Table;
+    fn deref(&self) -> &Table {
+        match self {
+            Self::Borrowed(t) => t,
+            Self::Owned(t) => t,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Snapshot {
+    tables: HashMap<*const Table, Arc<Table>>,
+    ctes: HashMap<usize, Arc<SqlQuery<'static>>>,
+    environment: crate::QueryEnvironment,
+}
+impl Snapshot {
+    fn own(&mut self, query: &SqlQuery<'_>) -> SqlQuery<'static> {
+        let table = self
+            .tables
+            .entry(&*query.table)
+            .or_insert_with(|| {
+                let mut table = (*query.table).clone();
+                table.environment = self.environment.clone();
+                Arc::new(table)
+            })
+            .clone();
+        let source = match &query.source {
+            Source::Table => Source::Table,
+            Source::Derived(q) => Source::Derived(Box::new(self.own(q))),
+            Source::Set(op, a, b) => Source::Set(op, Box::new(self.own(a)), Box::new(self.own(b))),
+            Source::Cte(name, hint, body) => {
+                let id = Arc::as_ptr(body) as usize;
+                let shared = if let Some(prev) = self.ctes.get(&id) {
+                    prev.clone()
+                } else {
+                    let copy = Arc::new(self.own(body));
+                    self.ctes.insert(id, copy.clone());
+                    copy
+                };
+                Source::Cte(name.clone(), *hint, shared)
+            }
+        };
+        SqlQuery {
+            table: ReadTable::Owned(table),
+            source,
+            options: query.options.clone(),
+            bindings: query.bindings.clone(),
+        }
+    }
+}
 /// Python SqlQuery: a query on a model table, on the rows of another query,
 /// or a set operation of two queries. Compilation happens on request.
 #[derive(Clone)]
 pub struct SqlQuery<'t> {
-    table: &'t Table,
+    table: ReadTable<'t>,
     options: Kwargs<QueryArg>,
+    pub(crate) bindings: Vec<(String, Value)>,
     source: Source<'t>,
 }
 
@@ -25,6 +87,7 @@ pub struct SqlQuery<'t> {
 enum Source<'t> {
     Table,
     Derived(Box<SqlQuery<'t>>),
+    Cte(String, Option<bool>, std::sync::Arc<SqlQuery<'t>>),
     Set(&'static str, Box<SqlQuery<'t>>, Box<SqlQuery<'t>>),
 }
 
@@ -32,8 +95,9 @@ impl Table {
     /// A query on this table, compiled on request. Options are those of `Table::query`.
     pub fn sql_query(&self, options: Kwargs<QueryArg>) -> SqlQuery<'_> {
         SqlQuery {
-            table: self,
+            table: ReadTable::Borrowed(self),
             options,
+            bindings: Vec::new(),
             source: Source::Table,
         }
     }
@@ -43,10 +107,41 @@ impl<'t> SqlQuery<'t> {
     /// Select from the exposed rows of this query.
     pub fn query(&self, options: Kwargs<QueryArg>) -> SqlQuery<'t> {
         SqlQuery {
-            table: self.table,
+            table: self.table.clone(),
             options,
+            bindings: Vec::new(),
             source: Source::Derived(Box::new(self.clone())),
         }
+    }
+
+    /// Name a reusable common table expression. Clones share a single definition.
+    pub fn cte(&self, name: &str, materialized: Option<bool>) -> Result<Self, Error> {
+        if !crate::symbol(name) {
+            return Err(Error::Composition("Invalid CTE name".into()));
+        }
+        if let Some(limit) = self.table.compiler().max_name_length() {
+            if name.len() > limit {
+                return Err(Error::Composition(format!(
+                    "CTE names must be at most {limit} bytes"
+                )));
+            }
+        }
+        if materialized.is_some()
+            && matches!(
+                self.table.dialect,
+                crate::Dialect::Mysql | crate::Dialect::Mssql
+            )
+        {
+            return Err(Error::UnsupportedFeature(
+                "This adapter does not support CTE materialization hints".into(),
+            ));
+        }
+        Ok(Self {
+            table: self.table.clone(),
+            options: Vec::new(),
+            bindings: Vec::new(),
+            source: Source::Cte(name.into(), materialized, std::sync::Arc::new(self.clone())),
+        })
     }
 
     /// Python `_combine`. The Rust type of `other` replaces the TypeError for a
@@ -60,9 +155,15 @@ impl<'t> SqlQuery<'t> {
                 "Set operations require queries on the same session".into(),
             ));
         }
+        if self.table.raw_sql != other.table.raw_sql {
+            return Err(Error::Composition(
+                "Set operations require the same translation mode".into(),
+            ));
+        }
         Ok(SqlQuery {
-            table: self.table,
+            table: self.table.clone(),
             options: Vec::new(),
+            bindings: Vec::new(),
             source: Source::Set(operation, Box::new(self), Box::new(other)),
         })
     }
@@ -92,30 +193,98 @@ impl<'t> SqlQuery<'t> {
     /// The named SELECT plan before the adapter prepares literal values.
     pub fn plan(&self) -> Result<SelectPlan, Error> {
         match self.source {
-            Source::Table => self.table.plan_query(self.options.clone()),
+            Source::Table => self.table.compile_scope(
+                self.options.clone(),
+                &self.bindings,
+                false,
+                None,
+                ScopeRole::Application,
+                false,
+            ),
             _ => self.table.compiler().compose_select(self, false),
         }
     }
 
     /// The compiled query.
     pub fn compiled(&self) -> Result<CompiledQuery, Error> {
-        Ok(self
-            .plan()?
-            .prepare_arguments(self.table.dialect, Some(&self.table.environment)))
+        self.compile_live(false)
     }
 
-    /// The query that counts the rows of a composed query.
+    /// Compile count. Base GROUP BY and DISTINCT return rows to count.
     pub fn count(&self) -> Result<CompiledQuery, Error> {
-        if let Source::Table = self.source {
-            return Err(Error::UnsupportedFeature(
-                "count of a base-table query is not available in this release".into(),
-            ));
+        self.compile_live(true)
+    }
+
+    pub(crate) fn read_plan(&self, count: bool) -> Result<SelectPlan, Error> {
+        match (&self.source, count) {
+            (_, false) => self.plan(),
+            (Source::Table, true) => self.table.compile_scope(
+                self.options.clone(),
+                &self.bindings,
+                false,
+                None,
+                ScopeRole::Application,
+                true,
+            ),
+            (_, true) => self.table.compiler().compose_select(self, true),
         }
-        Ok(self
-            .table
-            .compiler()
-            .compose_select(self, true)?
-            .prepare_arguments(self.table.dialect, Some(&self.table.environment)))
+    }
+
+    fn compile_live(&self, count: bool) -> Result<CompiledQuery, Error> {
+        let mut plan = self.read_plan(count)?;
+        // #ENV is a compilation-time literal. A SELECT retains its original
+        // literals even if partition changes require a fresh WHERE clause.
+        // Python SqlQuery.count invalidates literal expansions on an env change.
+        let mut context = BTreeMap::new();
+        let mut literals = crate::policies::Env::new();
+        for (key, value) in std::mem::take(&mut plan.context) {
+            use crate::environment::ContextKey;
+            match key {
+                ContextKey::Literal(name) if !count => {
+                    if let Some(value) = value {
+                        literals.insert(name, value);
+                    }
+                }
+                ContextKey::Live(name) | ContextKey::Literal(name) => {
+                    context.insert(name, value);
+                }
+            }
+        }
+        let mut result =
+            plan.prepare_arguments(self.table.dialect, Some(&self.table.environment))?;
+        if !context.is_empty() {
+            let live = result
+                .live
+                .get_or_insert_with(|| crate::environment::LiveBindings {
+                    keys: Default::default(),
+                    environment: self.table.environment.clone(),
+                    replay: None,
+                });
+            let mut snapshot = Snapshot::default();
+            if !count {
+                snapshot.environment.freeze_literals(literals);
+            }
+            live.retain(snapshot.own(self), count, context);
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn at_snapshot(
+        &self,
+        count: bool,
+        env: crate::policies::Env,
+    ) -> Result<CompiledQuery, Error> {
+        let mut snapshot = Snapshot::default();
+        if !count {
+            snapshot
+                .environment
+                .freeze_literals(self.table.environment.literals(&env).clone());
+        }
+        snapshot.environment.update(env);
+        snapshot
+            .own(self)
+            .read_plan(count)?
+            .prepare_arguments(self.table.dialect, Some(&snapshot.environment))
     }
 }
 
@@ -156,7 +325,7 @@ impl<'t> std::ops::Sub for SqlQuery<'t> {
 /// Python ColumnOrigin. The scope distinguishes two instances of the same table
 /// reached by different joins.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ColumnOrigin {
+pub(crate) struct ColumnOrigin {
     source: String,
     scope: Vec<String>,
 }
@@ -164,7 +333,10 @@ struct ColumnOrigin {
 type Origins = Vec<Vec<Option<ColumnOrigin>>>;
 
 /// Python `_Rows`.
+#[derive(Clone)]
 struct Rows {
+    dependencies: crate::SelectDependencies,
+    bags: Vec<(String, bool)>,
     sql: String,
     fields: Vec<ResultColumn>,
     origins: Origins,
@@ -180,6 +352,36 @@ pub(crate) struct Derived {
 }
 
 impl Derived {
+    pub(crate) fn from_child(
+        table: &Table,
+        model: &TableModel,
+        plan: &SelectPlan,
+    ) -> Result<Self, Error> {
+        let fields = plan.columns.clone();
+        let names: HashSet<_> = fields.iter().map(|c| &c.name).collect();
+        if fields.is_empty() || fields.len() != names.len() || plan.projected_terms != fields.len()
+        {
+            return Err(Error::Composition(
+                "Relation query requires uniquely named columns".into(),
+            ));
+        }
+        let branch = fields
+            .iter()
+            .map(|f| {
+                f.path
+                    .as_deref()
+                    .and_then(|path| origin(table, model, path, vec![model.fullname.clone()]))
+            })
+            .collect();
+        Ok(Self::new(Rows {
+            dependencies: plan.dependencies.clone(),
+            bags: vec![],
+            sql: String::new(),
+            fields,
+            origins: vec![branch],
+        }))
+    }
+
     fn new(rows: Rows) -> Self {
         let slots = rows
             .fields
@@ -193,6 +395,41 @@ impl Derived {
             origins: rows.origins,
             relations: RefCell::default(),
         }
+    }
+
+    /// Only a physical root column shared by every branch can identify
+    /// the owner of an inverse relationship, including after renaming.
+    pub(crate) fn root_field(&self, model: &TableModel, name: &str) -> Result<String, Error> {
+        ident(self.root_label(model, name).ok_or_else(|| {
+            Error::Composition(format!(
+                "Project {}.{name} to navigate this relation",
+                model.fullname
+            ))
+        })?)
+    }
+
+    /// The logical name is used by generated ordering, before dialect quoting.
+    pub(crate) fn root_label(&self, model: &TableModel, name: &str) -> Option<&str> {
+        let source = format!("{}.{name}", model.fullname);
+        for (i, column) in self.fields.iter().enumerate() {
+            if !self.origins.is_empty()
+                && self.origins.iter().all(|branch| {
+                    branch[i]
+                        .as_ref()
+                        .is_some_and(|o| o.scope.len() == 1 && o.source == source)
+                })
+            {
+                return Some(&column.name);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn selected_origin(&self, field: &str, selection: &str) -> Option<ColumnOrigin> {
+        let slot = self.slot(field)?;
+        let mut origin = self.origins.first()?[slot].clone()?;
+        origin.scope.insert(0, selection.into());
+        Some(origin)
     }
 
     pub fn fields(&self) -> &[ResultColumn] {
@@ -312,8 +549,7 @@ impl ProjectedRelation {
     }
 }
 
-/// Python `_relation_at`. The Rust model has single-column forward relations
-/// without collation or case-insensitive joins.
+/// Python `_relation_at`: preserve only predicates proven by the projected columns.
 fn relation_at(
     table: &Table,
     origins: &[Option<ColumnOrigin>],
@@ -329,30 +565,133 @@ fn relation_at(
     let Some(edge) = table.relations.forward_edge(owner, name) else {
         return Ok(None);
     };
-    if let Some(key) = edge.custom_condition {
-        return Err(Error::UnsupportedFeature(format!(
-            "{}: a projected relation with {key}= is not available in this release",
-            anchor.source
-        )));
-    }
     let owner = table.relation_target(owner)?;
     let target = table.relation_target(&edge.target.table)?;
-    // The navigated slot is always its own key: repeated projections of one FK
-    // might represent different FKs in another operand.
-    let local = Token::Local {
-        slots: BTreeSet::from([slot]),
-        dtype: owner.dtypes.get(name).cloned(),
+    let local = |field: &str| {
+        let slots = if field == name {
+            BTreeSet::from([slot])
+        } else {
+            let wanted = ColumnOrigin {
+                source: format!("{}.{field}", owner.fullname),
+                scope: anchor.scope.clone(),
+            };
+            origins
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| (o.as_ref() == Some(&wanted)).then_some(i))
+                .collect()
+        };
+        (!slots.is_empty()).then(|| Token::Local {
+            slots,
+            dtype: owner
+                .dtypes
+                .get(field)
+                .or_else(|| owner.virtual_dtypes.get(field))
+                .cloned(),
+        })
     };
-    let Some(distant) = target.columns.get(&edge.target.column) else {
-        return Ok(None);
-    };
+    let mut tokens = Vec::new();
+    if let Some(condition) = edge.condition {
+        // Only predicates whose references are proven by the projected slots.
+        static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"\s+|'(?:[^']|'')*'|@\w+\.\w+|\$\w+|<=|>=|<>|!=|[=<>(),]|\d+(?:\.\d+)?|\w+",
+            )
+            .unwrap()
+        });
+        let mut pos = 0;
+        for m in TOKEN.find_iter(condition) {
+            if m.start() != pos {
+                return Ok(None);
+            }
+            pos = m.end();
+            let word = m.as_str();
+            if word.trim().is_empty() {
+                continue;
+            }
+            let token = if let Some(field) = word.strip_prefix('$') {
+                let Some(t) = local(field) else {
+                    return Ok(None);
+                };
+                t
+            } else if let Some(path) = word.strip_prefix('@') {
+                let Some((head, field)) = path.split_once('.') else {
+                    return Ok(None);
+                };
+                if head != edge.label {
+                    return Ok(None);
+                }
+                let Some(column) = target.columns.get(field) else {
+                    return Ok(None);
+                };
+                Token::Target(column.clone())
+            } else if word.starts_with('\'') && word.contains(['@', '$', '#']) {
+                return Ok(None);
+            } else if word.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                let upper = word.to_uppercase();
+                if !matches!(
+                    upper.as_str(),
+                    "AND"
+                        | "OR"
+                        | "NOT"
+                        | "IS"
+                        | "NULL"
+                        | "TRUE"
+                        | "FALSE"
+                        | "BETWEEN"
+                        | "LOWER"
+                        | "UPPER"
+                        | "COALESCE"
+                ) {
+                    return Ok(None);
+                }
+                Token::Word(upper)
+            } else {
+                Token::Word(word.into())
+            };
+            tokens.push(token);
+        }
+        if pos != condition.len() {
+            return Ok(None);
+        }
+    } else {
+        let left = edge.origin.keys();
+        let right = edge.target.keys();
+        if left.len() != right.len() {
+            return Ok(None);
+        }
+        for (field, distant) in left.iter().zip(right) {
+            let Some(left) = local(field) else {
+                return Ok(None);
+            };
+            let Some(right) = target.columns.get(distant) else {
+                return Ok(None);
+            };
+            let right = Token::Target(right.clone());
+            if !tokens.is_empty() {
+                tokens.push(Token::Word("AND".into()))
+            }
+            let word = |s: &str| Token::Word(s.into());
+            if edge.insensitive {
+                tokens.extend([
+                    word("LOWER"),
+                    word("("),
+                    left,
+                    word(")"),
+                    word("="),
+                    word("LOWER"),
+                    word("("),
+                    right,
+                    word(")"),
+                ]);
+            } else {
+                tokens.extend([left, word("="), right]);
+            }
+        }
+    }
     Ok(Some(ProjectedRelation {
         target: edge.target.table.clone(),
-        tokens: vec![
-            local,
-            Token::Word("=".into()),
-            Token::Target(distant.clone()),
-        ],
+        tokens,
     }))
 }
 
@@ -396,14 +735,26 @@ fn origin(
                 scope.push(head.to_owned());
                 path = rest.to_owned();
             }
-            None if model.columns.contains_key(&current) => {
+            None if model.columns.contains_key(&current)
+                || matches!(model.formulas.get(&current), Some(Formula::Composite(_))) =>
+            {
                 return Some(ColumnOrigin {
                     source: format!("{}.{current}", model.fullname),
                     scope,
                 })
             }
             None => match model.formulas.get(&current) {
-                // The Rust model declares no relation on an alias column.
+                Some(Formula::Alias(_))
+                    if table
+                        .relations
+                        .forward_edge(&model.fullname, &current)
+                        .is_some() =>
+                {
+                    return Some(ColumnOrigin {
+                        source: format!("{}.{current}", model.fullname),
+                        scope,
+                    })
+                }
                 Some(Formula::Alias(relation_path)) => {
                     if !seen.insert((model.fullname.clone(), current)) {
                         return None;
@@ -427,12 +778,21 @@ fn origins(
     let Some(derived) = derived else {
         let branch = paths
             .iter()
-            .map(|path| path.and_then(|p| origin(table, &table.model, p, vec![serial.to_string()])))
+            .zip(fields)
+            .map(|(path, f)| {
+                f.selected.clone().or_else(|| {
+                    path.and_then(|p| origin(table, &table.model, p, vec![serial.to_string()]))
+                })
+            })
             .collect();
         return Ok(vec![branch]);
     };
     let mut new_origins = Vec::new();
-    for path in &paths {
+    for (path, field) in paths.iter().zip(fields) {
+        if let Some(selected) = &field.selected {
+            new_origins.push(Some(selected.clone()));
+            continue;
+        }
         new_origins.push(match path {
             Some(path) if path.starts_with('@') => {
                 let (head, tail) = path.split_once('.').expect("a relation path has a tail");
@@ -497,6 +857,12 @@ fn set_fields(left: &[ResultColumn], right: &[ResultColumn]) -> Result<Vec<Resul
                 b.dtype.as_deref().unwrap_or_default()
             )));
         }
+        if a.encrypted != b.encrypted {
+            return Err(Error::Composition(format!(
+                "Incompatible encryption modes for set column {}",
+                a.name
+            )));
+        }
         if a.source.is_some() && a.source == b.source && a.dtype == b.dtype {
             result.push(a.clone());
         } else {
@@ -507,8 +873,8 @@ fn set_fields(left: &[ResultColumn], right: &[ResultColumn]) -> Result<Vec<Resul
                 } else {
                     None
                 },
-                source: None,
-                path: None,
+                encrypted: a.encrypted.clone(),
+                ..Default::default()
             });
         }
     }
@@ -536,37 +902,38 @@ struct Scopes<'c, C: QueryCompiler + ?Sized> {
     compiler: &'c C,
     params: IndexMap<String, Value>,
     environment: BTreeSet<String>,
+    context: crate::environment::ContextValues,
     inputs: BTreeSet<String>,
+    scoped: crate::ScopeBindings,
+    warnings: Vec<crate::UnusedQueryParameterWarning>,
     serial: usize,
+    ctes: IndexMap<String, (usize, Rows, String)>,
 }
 
 impl<C: QueryCompiler + ?Sized> Scopes<'_, C> {
     /// Render one scope. A part is a set operand or the inner query of a query on a query.
     fn render(&mut self, query: &SqlQuery<'_>, part: bool) -> Result<Rows, Error> {
-        let mut options = query.options.clone();
-        let limited = |key: &str| {
-            options.iter().any(|(name, value)| {
-                *name == key
-                    && match value {
-                        QueryArg::Json(value) => crate::policies::truthy(value),
-                        QueryArg::Bindings(bindings) => !bindings.is_empty(),
-                    }
-            })
-        };
-        if part && !limited("limit") && !limited("offset") {
-            // The order of a part does not reach the result: render it without
-            // ORDER BY, also without the table order. Limit and offset keep it.
-            options.retain(|(name, _)| *name != "order_by");
-            options.push(("order_by", QueryArg::from("")));
-        }
         let inner = match &query.source {
             Source::Set(operation, first, second) => {
                 let (left, right) = (self.render(first, true)?, self.render(second, true)?);
+                if *operation == "RRF" {
+                    return search::fuse(left, right);
+                }
                 let fields = set_fields(&left.fields, &right.fields)?;
+                if left.bags != right.bags {
+                    return Err(Error::UnsupportedFeature(
+                        "Set operation branches must use identical Bag conversions".into(),
+                    ));
+                }
                 let mut origins = IndexSet::new();
                 origins.extend(left.origins);
                 origins.extend(right.origins);
                 return Ok(Rows {
+                    dependencies: crate::SelectDependencies::composed(
+                        operation,
+                        vec![left.dependencies, right.dependencies],
+                    ),
+                    bags: left.bags,
                     sql: format!(
                         "{} {operation} {}",
                         self.compiler.set_operand(&left.sql),
@@ -576,17 +943,75 @@ impl<C: QueryCompiler + ?Sized> Scopes<'_, C> {
                     origins: origins.into_iter().collect(),
                 });
             }
+            Source::Cte(name, hint, body) => {
+                let key = casefold(name);
+                let id = std::sync::Arc::as_ptr(body) as usize;
+                let duplicate = || Error::Composition(format!("Duplicate CTE name: {name}"));
+                if let Some((owner, rows, _)) = self.ctes.get(&key) {
+                    if id != *owner {
+                        return Err(duplicate());
+                    }
+                    return Ok(rows.clone());
+                }
+                if std::iter::once(&query.table.model)
+                    .chain(query.table.related.values().filter_map(|m| m.as_ref().ok()))
+                    .any(|m| {
+                        // Raw reads qualify tables with their resolved schema,
+                        // even when the package did not declare one explicitly.
+                        let unqualified = if query.table.raw_sql {
+                            m.schema.is_empty()
+                        } else {
+                            m.implicit_schema
+                        };
+                        unqualified && casefold(&m.name) == key
+                    })
+                {
+                    return Err(Error::Composition(format!(
+                        "CTE name shadows an unqualified model table: {name}"
+                    )));
+                }
+                let mut rows = self.render(body, true)?;
+                if self.ctes.contains_key(&key) {
+                    return Err(duplicate());
+                }
+                let hint = match hint {
+                    None => "",
+                    Some(true) => " MATERIALIZED",
+                    Some(false) => " NOT MATERIALIZED",
+                };
+                let quoted = ident(name)?;
+                let sql = format!("{quoted} AS{hint} ({})", rows.sql);
+                rows.sql = format!("SELECT * FROM {quoted}");
+                self.ctes.insert(key, (id, rows.clone(), sql));
+                return Ok(rows);
+            }
             Source::Table => None,
             Source::Derived(source) => Some(self.render(source, true)?),
         };
+        if inner.as_ref().is_some_and(|rows| !rows.bags.is_empty()) {
+            return Err(Error::UnsupportedFeature(
+                "Apply Bag conversions in the outermost derived projection".into(),
+            ));
+        }
+        let inputs = inner.as_ref().map(|r| r.dependencies.clone());
         let inner_sql = inner.as_ref().map(|rows| rows.sql.clone());
         let derived = inner.map(Derived::new);
-        let plan = query
-            .table
-            .compile_scope(options, false, derived.as_ref(), true)?;
+        let plan = query.table.compile_scope(
+            query.options.clone(),
+            &query.bindings,
+            false,
+            derived.as_ref(),
+            if part {
+                ScopeRole::Operand
+            } else {
+                ScopeRole::Result
+            },
+            false,
+        )?;
         self.serial += 1;
         let prefix = format!("read{}_", self.serial);
-        let callers = caller_parameters(&query.options);
+        let mut callers = caller_parameters(&query.options);
+        callers.extend(query.bindings.iter().map(|(name, _)| name.clone()));
         let dynamic: HashSet<_> = plan
             .environment_keys
             .iter()
@@ -600,15 +1025,30 @@ impl<C: QueryCompiler + ?Sized> Scopes<'_, C> {
                 .cloned(),
         );
         self.inputs.extend(plan.input_parameters.iter().cloned());
+        let mut public = HashSet::new();
         let mut sql = String::new();
         let mut pos = 0;
-        for m in crate::sql_parameters::parameter_matches(&plan.sql, query.table.dialect) {
+        for m in crate::sql_parameters::parameter_matches(&plan.sql, query.table.dialect, None) {
             let name = &plan.sql[m.start + 1..m.end];
             let bound = if dynamic.contains(name) {
                 name.to_owned()
             } else {
                 format!("{prefix}{name}")
             };
+            if !dynamic.contains(name)
+                && !plan.local_parameters.iter().any(|k| k == name)
+                && public.insert(name.to_owned())
+            {
+                self.inputs.insert(name.into());
+                if !plan.params.contains_key(name) {
+                    self.scoped.missing.insert(name.into());
+                }
+                self.scoped
+                    .targets
+                    .entry(name.into())
+                    .or_default()
+                    .push(bound.clone());
+            }
             self.params.insert(
                 bound.clone(),
                 plan.params.get(name).cloned().unwrap_or(Value::Null),
@@ -618,13 +1058,33 @@ impl<C: QueryCompiler + ?Sized> Scopes<'_, C> {
             sql.push_str(&bound);
             pos = m.end;
         }
+        self.scoped.fixed.extend(
+            plan.input_parameters
+                .iter()
+                .filter(|n| !public.contains(*n))
+                .cloned(),
+        );
         sql.push_str(&plan.sql[pos..]);
         let fields = self.fields(&plan)?;
+        self.warnings.extend(plan.warnings);
+        for (key, value) in plan.context {
+            if self.context.get(&key).is_some_and(|old| old != &value) {
+                return Err(Error::Composition(format!(
+                    "Environment key {key:?} changed during compilation"
+                )));
+            }
+            self.context.insert(key, value);
+        }
+
         if let Some(inner_sql) = inner_sql {
             sql = sql.replace(DERIVED_FROM, &format!("({inner_sql})"));
         }
-        let origins = origins(query.table, &fields, derived.as_ref(), self.serial)?;
+        let origins = origins(&query.table, &fields, derived.as_ref(), self.serial)?;
+        let mut dependencies = plan.dependencies;
+        dependencies.inputs.extend(inputs);
         Ok(Rows {
+            dependencies,
+            bags: plan.evaluate_bag_columns,
             sql,
             fields,
             origins,
@@ -665,11 +1125,16 @@ pub(crate) fn compile_composition<C: QueryCompiler + ?Sized>(
         compiler,
         params: IndexMap::new(),
         environment: BTreeSet::new(),
+        context: Default::default(),
         inputs: BTreeSet::new(),
+        scoped: Default::default(),
+        warnings: Vec::new(),
         serial: 0,
+        ctes: IndexMap::new(),
     };
     let mut rows = scopes.render(query, false)?;
     if count {
+        rows.dependencies = crate::SelectDependencies::composed("count", vec![rows.dependencies]);
         rows.sql = format!(
             "SELECT COUNT(*) AS gnr_row_count FROM ({}) AS counted",
             rows.sql
@@ -677,15 +1142,33 @@ pub(crate) fn compile_composition<C: QueryCompiler + ?Sized>(
         rows.fields = vec![ResultColumn {
             name: "gnr_row_count".into(),
             dtype: Some("L".into()),
-            source: None,
-            path: None,
+            ..Default::default()
         }];
     }
+    if !scopes.ctes.is_empty() {
+        let definitions = scopes
+            .ctes
+            .values()
+            .map(|(_, _, sql)| sql.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        rows.sql = format!("WITH {definitions} {}", rows.sql);
+    }
     Ok(SelectPlan {
+        dependencies: rows.dependencies,
+        scoped: Some(scopes.scoped),
+        warnings: scopes.warnings,
+        for_update: None,
+        lock_table: None,
+        lock_column: None,
+        evaluate_bag_columns: if count { Vec::new() } else { rows.bags },
         sql: rows.sql,
         params: scopes.params,
         input_parameters: scopes.inputs.into_iter().collect(),
+        // Python compile_composition leaves the default local_parameters.
+        local_parameters: Vec::new(),
         environment_keys: scopes.environment,
+        context: scopes.context,
         projected_terms: rows.fields.len(),
         columns: rows.fields,
     })

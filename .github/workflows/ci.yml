@@ -10,11 +10,25 @@ permissions:
   contents: read
 
 jobs:
+  expression-grammar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: asqueel-org/asqueel
+          ref: ${{ vars.ASQUEEL_GRAMMAR_REF }}
+          path: canonical
+          sparse-checkout: docs/guide/expressions.ebnf
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: cmp canonical/docs/guide/expressions.ebnf grammar/expressions.ebnf
+
   test:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: postgres:19.0@sha256:d455254c50c665d80688ad9e17f061fcb1ce9c317a213ef8a3816022f10efd81
         env:
           POSTGRES_PASSWORD: postgres
         ports: ['5432:5432']
@@ -24,10 +38,21 @@ jobs:
     env:
       ASQUEEL_TEST_DSN: host=localhost user=postgres password=postgres dbname=postgres
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - run: python tests/support/fold_table.py
       - run: cargo fmt --check
+      - name: Check Rust API documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --lib
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Check the standalone AST inspector and TYTXL output
+        run: cargo test --manifest-path inspect/Cargo.toml
+      - run: python3 tests/support/parol_mutation.py
       # The other PostgreSQL tests read fixtures that the Python parity scripts write.
       - name: Run the PostgreSQL cache test
         run: cargo test --test postgres_cache -- --ignored

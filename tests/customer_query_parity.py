@@ -21,7 +21,7 @@ def check():
         customer.column("name", dtype="T")
         customer.column("created_by", dtype="T", onInserting="setCurrentUser")
         shared = AsqueelDb(config)
-        db = shared.session()
+        db = shared.open()
         try:
             db.migrate()
             table = db.table("sales.customer")

@@ -23,8 +23,7 @@ fn main() -> Result<(), String> {
         source
             .to_tytx(
                 &asqueel::declaration::registry(),
-                genro_bag::genro_tytx::Transport::Json,
-                false
+                genro_bag::genro_tytx::Transport::Json
             )?
             .cast_str()
     );

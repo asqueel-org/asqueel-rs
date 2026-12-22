@@ -1,79 +1,44 @@
 //! One SELECT shares its relation aliases across projection, filter and ordering.
 use crate::{ident, sqlite, symbol, CompiledQuery, Error, Formula, Table, TableModel};
-use indexmap::{map::Entry, IndexMap, IndexSet};
+use indexmap::{map::Entry, IndexMap};
 use regex::Regex;
 use serde_json::Value;
 use std::cell::Cell;
-use std::collections::{btree_map, BTreeMap, HashSet};
+use std::collections::{btree_map, BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
 
+pub(crate) mod dependencies;
+mod dialects;
+mod legacy;
+pub(crate) mod search;
+use legacy::{projection_columns, split_alias, split_sql, terms, FieldReferences};
+use projection_names::{path_name, MeasureName};
+mod in_range;
+mod macros;
 mod many;
+mod period;
+mod projection_names;
+mod virtual_columns;
 mod where_clause;
-use where_clause::WhereClause;
 
 /// Python ResultColumn, plus the projection path that read_composition keeps
 /// in `projection_paths` to trace column origins.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ResultColumn {
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct ResultColumn {
     pub name: String,
     pub dtype: Option<String>,
     pub source: Option<String>,
-    pub path: Option<String>,
+    pub ui: BTreeMap<String, String>,
+    pub encrypted: Option<String>,
+    #[serde(skip)]
+    pub(crate) path: Option<String>,
+    #[serde(skip)]
+    pub(crate) selected: Option<crate::composition::ColumnOrigin>,
 }
 
-/// The `select` mapping of a formulaColumn: Python `_subquery_definition`.
-#[derive(Debug)]
-pub(crate) struct SubqueryDefinition {
-    table: String,
-    columns: String,
-    correlation: String,
-}
-
-impl SubqueryDefinition {
-    pub fn from_attrs(node: &genro_bag::BagNode, label: &str) -> Result<Self, String> {
-        use genro_bag::Value as BagValue;
-        if node
-            .attrs
-            .get("sql_formula")
-            .is_some_and(|v| *v != BagValue::default())
-        {
-            return Err(format!(
-                "{label}: sql_formula cannot be combined with select or exists"
-            ));
-        }
-        let map = match node.attrs.get("select") {
-            Some(BagValue::Object(map)) => map,
-            Some(BagValue::Scalar(genro_bag::genro_tytx::Value::Str(_))) => {
-                return Err(format!(
-                    "{label}: a subquery method reference is not available in this release"
-                ))
-            }
-            _ => return Err(format!("{label}.select: subquery must be a mapping")),
-        };
-        let text = |key: &str| match map.get(key) {
-            Some(BagValue::Scalar(genro_bag::genro_tytx::Value::Str(s))) => Some(s.clone()),
-            _ => None,
-        };
-        for key in map.keys() {
-            if !matches!(key.as_str(), "table" | "columns" | "where") {
-                return Err(format!(
-                    "subquery option {key:?} is not available in this release"
-                ));
-            }
-        }
-        let required = |key: &str| {
-            text(key)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| format!("{label}.select: subquery requires nonempty {key}"))
-        };
-        Ok(Self {
-            table: required("table")?,
-            correlation: required("where")?,
-            columns: text("columns").unwrap_or_else(|| "*".into()),
-        })
-    }
-}
+mod subqueries;
+use subqueries::SubqueryDefinition;
 
 /// The source of the rows of one SELECT.
 #[derive(Clone, Copy)]
@@ -88,7 +53,8 @@ pub(crate) enum Kind<'a> {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum JoinKey<'a> {
-    Path(Vec<&'a str>, usize),
+    /// Python ('relation', basealias, mode, path).
+    Relation(usize, bool, Vec<&'a str>),
     Projected(usize),
     Lateral(usize),
 }
@@ -117,16 +83,43 @@ pub(crate) struct Compiled {
 /// The FROM placeholder of a derived SELECT, as Python plan.maintable.
 pub(crate) const DERIVED_FROM: &str = "\0from\0";
 
+type FormulaAttrs = serde_json::Map<String, Value>;
+type Active<'a> = HashSet<(&'a str, String)>;
+/// Python edge: (joiner mode is 'O', joiner many_relation).
+type Edge<'a> = (bool, &'a str);
+
 struct SelectContext<'a> {
+    current: dependencies::Reference,
+    outer_paths: indexmap::IndexSet<String>,
+    bound_predicate: Option<crate::asql_grammar::Node>,
+    bound_condition: Vec<crate::asql_grammar::Node>,
+    collection: bool,
+    collection_order: many::CollectionOrder,
+    bound_order: Option<many::SelectedOrder>,
+    bound_projection: Option<many::RetainedProjection>,
+    projected_group: Option<Box<many::ProjectedGroup>>,
+    search: search::Search,
+    inherited: Active<'a>,
     root: &'a TableModel,
+    snapshot: &'a crate::policies::Env,
     alias_prefix: String,
     table: &'a Table,
     joins: IndexMap<JoinKey<'a>, String>,
-    resolved: BTreeMap<String, (String, String)>,
-    params: IndexMap<String, Value>,
-    unused_inputs: std::collections::BTreeSet<String>,
-    method_sql: BTreeMap<(usize, String), String>,
-    formula_scope: usize,
+    // Alias numbering follows first use. A predicate can discover joins
+    // which must be emitted before the join that depends on them.
+    join_order: Vec<usize>,
+    scalar_sources: Vec<String>,
+    // Python _join_sink, _nested_edges and _pending_edges.
+    join_sink: Option<Vec<String>>,
+    nested_edges: HashMap<(usize, Edge<'a>), usize>,
+    pending_edges: HashSet<Edge<'a>>,
+    // Python ctx.params, input_origins and consumed_inputs are attributes of these bindings.
+    bindings: SqlBindings,
+    environment_keys: std::collections::BTreeSet<String>,
+    bound_formulas: BTreeMap<(usize, String), (String, FormulaAttrs, SqlBindings)>,
+
+    source_sql: Option<String>,
+    physical_rows: bool,
     kind: Kind<'a>,
     composition: bool,
     measures: IndexMap<String, Measure>,
@@ -134,7 +127,10 @@ struct SelectContext<'a> {
 }
 
 fn field_reference(expression: &str) -> Result<(Option<&str>, &str), Error> {
-    if let Some(name) = expression.strip_prefix('$').filter(|s| symbol(s)) {
+    // Python paths name a local field without the $ of the SQL text.
+    if let Some(name) =
+        Some(expression.strip_prefix('$').unwrap_or(expression)).filter(|s| symbol(s))
+    {
         return Ok((None, name));
     }
     let (path, name) = expression
@@ -142,26 +138,6 @@ fn field_reference(expression: &str) -> Result<(Option<&str>, &str), Error> {
         .filter(|(path, name)| path.starts_with('@') && symbol(name))
         .ok_or_else(|| Error::Expression(expression.into()))?;
     Ok((Some(path), name))
-}
-
-// Both supported formula forms refer to one field. Keep the authored SQL
-// on either side so nested expansions retain Python's spacing and parentheses.
-fn formula_parts(formula: &str, method: bool) -> Result<(&str, &str, &str), Error> {
-    let invalid = || Error::Expression(formula.into());
-    let reference = if formula.trim_start().starts_with('@') {
-        formula.trim()
-    } else {
-        let (operand, factor) = formula.split_once('*').ok_or_else(invalid)?;
-        let factor = factor.trim();
-        let literal = !factor.is_empty() && factor.bytes().all(|c| c.is_ascii_digit());
-        let parameter = method && factor.strip_prefix(':').is_some_and(symbol);
-        if !literal && !parameter {
-            return Err(invalid());
-        }
-        operand.trim()
-    };
-    let (prefix, suffix) = formula.split_once(reference).ok_or_else(invalid)?;
-    Ok((prefix, reference, suffix))
 }
 
 pub(crate) fn equality(expr: &str) -> Result<(&str, &str), Error> {
@@ -176,22 +152,49 @@ pub(crate) fn equality(expr: &str) -> Result<(&str, &str), Error> {
     Ok((field.trim(), parameter))
 }
 
+mod bindings;
+use bindings::SqlBindings;
+
 impl<'a> SelectContext<'a> {
-    fn new(table: &'a Table, root: &'a TableModel, alias_prefix: String) -> Self {
+    fn new(
+        table: &'a Table,
+        root: &'a TableModel,
+        alias_prefix: String,
+        snapshot: &'a crate::policies::Env,
+        bindings: SqlBindings,
+    ) -> Self {
         Self {
+            inherited: Default::default(),
             table,
             root,
+            snapshot,
             alias_prefix,
             joins: IndexMap::new(),
-            resolved: BTreeMap::new(),
-            params: IndexMap::new(),
-            unused_inputs: Default::default(),
-            method_sql: BTreeMap::new(),
-            formula_scope: 0,
+            join_order: Vec::new(),
+            scalar_sources: Vec::new(),
+            join_sink: None,
+            nested_edges: HashMap::new(),
+            pending_edges: HashSet::new(),
+            bindings,
+            environment_keys: Default::default(),
+            search: Default::default(),
+            bound_formulas: BTreeMap::new(),
+
+            source_sql: None,
+            physical_rows: false,
             kind: Kind::Root,
             composition: false,
             measures: IndexMap::new(),
             measure_ids: Rc::new(Cell::new(0)),
+            current: Default::default(),
+            outer_paths: Default::default(),
+            bound_predicate: None,
+            bound_condition: Vec::new(),
+            collection: false,
+            collection_order: Default::default(),
+            bound_order: None,
+            bound_projection: None,
+            projected_group: None,
         }
     }
 
@@ -201,59 +204,308 @@ impl<'a> SelectContext<'a> {
         id
     }
 
-    fn use_input(&mut self, name: &str) -> Result<(), Error> {
-        if let Some(value) = self.params.get(name) {
-            if !value.is_array() {
-                sqlite::scalar(name, value)?;
+    // Rust validation of a bound value; SqlBindings.substitute records its consumption.
+    /// Rust only: SQLite binds scalars, so a list value must be expanded.
+    /// Python leaves the check to the driver at execution.
+    fn bind_inputs(&self, sql: &str) -> Result<(), Error> {
+        for m in crate::sql_parameters::parameter_matches(sql, self.table.dialect, None) {
+            if let Some(value) = self.bindings.params.borrow().get(&sql[m.start + 1..m.end]) {
+                if !value.is_array() {
+                    sqlite::scalar(&sql[m.start + 1..m.end], value)?;
+                }
             }
-            self.unused_inputs.remove(name);
         }
         Ok(())
     }
 
-    fn render(&self, projection: &str, clauses: &str) -> Result<String, Error> {
+    fn render(&self, projection: &str, clauses: &str, lock: bool) -> Result<String, Error> {
         let source = match self.kind {
             Kind::Derived(_) => DERIVED_FROM.to_owned(),
+            _ if self.source_sql.is_some() => format!("({})", self.source_sql.as_ref().unwrap()),
             _ => self.root.qualified_name()?,
         };
         let mut sql = format!(
             "SELECT {projection}\n FROM {source} AS \"{}0\"",
             self.alias_prefix
         );
-        for join in self.joins.values() {
+        if lock && self.table.dialect == crate::Dialect::Mssql {
+            sql.push_str(" WITH (UPDLOCK, ROWLOCK)")
+        }
+        for index in &self.join_order {
+            let join = &self.joins[*index];
             sql.push_str("\n       ");
             sql.push_str(join);
+        }
+        for source in &self.scalar_sources {
+            sql.push_str(source);
         }
         sql.push_str(clauses);
         Ok(sql)
     }
 
-    fn join(
+    /// Python _find_relation_alias.
+    fn find_relation_alias(
         &mut self,
-        origin: &'a TableModel,
-        base: usize,
-        field: &str,
-        path: &mut Vec<&'a str>,
-    ) -> Result<(&'a TableModel, usize), Error> {
-        let relation = self.table.relations.lookup(&origin.fullname, field)?;
-        if relation.many {
-            return Err(Error::ManyRelation(field.to_owned()));
+        pathlist: &[&str],
+        mut curr: &'a TableModel,
+        mut basealias: usize,
+    ) -> Result<(usize, &'a TableModel), Error> {
+        let mut path = Vec::new();
+        for name in pathlist {
+            let field = name
+                .strip_prefix('@')
+                .filter(|s| symbol(s))
+                .ok_or_else(|| Error::Relation(format!("Relation {name} not found")))?;
+            let node = self.table.relations.lookup(&curr.fullname, field)?;
+            path.push(node.many_relation);
+            basealias = self.get_relation_alias(&node, name, curr, basealias, &path)?;
+            curr = self.table.relation_target(&node.target.table)?;
         }
-        let prefix = &self.alias_prefix;
-        let target = self.table.relation_target(&relation.target.table)?;
-        path.push(relation.step);
-        // Python _get_relation_alias keys on the many-side path and basealias.
-        let entry = self.joins.entry(JoinKey::Path(path.clone(), base));
+        Ok((basealias, curr))
+    }
+
+    /// Python _get_relation_alias: keep the legacy traversal key separate
+    /// from the owner of the ON.
+    fn get_relation_alias(
+        &mut self,
+        node: &crate::relations::Traversal<'a>,
+        label: &str,
+        from_table: &'a TableModel,
+        basealias: usize,
+        path: &[&'a str],
+    ) -> Result<usize, Error> {
+        if node.many {
+            return Err(Error::ManyRelation(label[1..].to_owned()));
+        }
+        let edge = (node.forward, node.many_relation);
+        if self.pending_edges.contains(&edge) {
+            return Err(Error::UnsupportedFeature(format!(
+                "Cyclic JOIN condition at {label}"
+            )));
+        }
+        // A dependency already bound inside a joined table is visible to
+        // subsequent projections too, even via the full path from the root.
+        if let Some(alias) = self.nested_edges.get(&(basealias, edge)) {
+            return Ok(*alias);
+        }
+        // Python _allocate_alias: the alias number is the position of the key.
+        let entry = self
+            .joins
+            .entry(JoinKey::Relation(basealias, node.forward, path.to_vec()));
         let alias = entry.index() + 1;
-        if let Entry::Vacant(entry) = entry {
-            let target_name = target.qualified_name()?;
-            let origin_key = origin.column(&relation.origin.column)?;
-            let target_key = target.column(&relation.target.column)?;
-            entry.insert(format!(
-                "LEFT JOIN {target_name} AS \"{prefix}{alias}\" ON ((\"{prefix}{base}\".{origin_key})=\"{prefix}{alias}\".{target_key})"
-            ));
+        let Entry::Vacant(entry) = entry else {
+            return Ok(alias);
+        };
+        entry.insert(String::new());
+        if self.join_sink.is_some() {
+            self.nested_edges.insert((basealias, edge), alias);
         }
-        Ok((target, alias))
+        let target_table = self.table.relation_target(&node.target.table)?;
+        // Python _check_relation_store.
+        if node.switches_store {
+            return Err(Error::UnsupportedFeature(format!(
+                "{label}: SQL joins cannot switch database stores"
+            )));
+        }
+        let (target_column, from_column) = (&node.target.column, &node.origin.column);
+        let mut pairs = Vec::new();
+        let mut target_sqlcolumn = None;
+        let owner_alias = format!("{}{basealias}", self.alias_prefix);
+        let from_sqlcolumn = if node.is_virtual {
+            None
+        } else {
+            self.current
+                .field(from_table, owner_alias.clone(), from_column);
+            Some(self.owner_column(from_table, basealias, from_column)?)
+        };
+        if let Some(from_sqlcolumn) = from_sqlcolumn {
+            pairs.push((from_sqlcolumn, target_table.column(target_column)?));
+        } else if !node.origin.components.is_empty() {
+            if node.target.components.is_empty() {
+                return Err(Error::Relation(
+                    "Relation with multikey works only with compositeColumns".into(),
+                ));
+            }
+            for (left, right) in node.origin.components.iter().zip(&node.target.components) {
+                self.current.field(from_table, owner_alias.clone(), left);
+                pairs.push((
+                    self.owner_column(from_table, basealias, left)?,
+                    target_table.column(right)?,
+                ));
+            }
+        } else {
+            target_sqlcolumn = Some(target_table.column(target_column)?);
+        }
+        let adapted_alias = format!("\"{}{alias}\"", self.alias_prefix);
+        let adapted_base = format!("\"{}{basealias}\"", self.alias_prefix);
+        let condition = node.condition.map(str::to_owned);
+        let mut children = Vec::new();
+        let condition = if condition.is_some() || pairs.is_empty() {
+            let computed = if condition.is_none() {
+                from_table.formulas.get(from_column.as_str())
+            } else {
+                None
+            };
+            let condition = condition.unwrap_or_else(|| {
+                format!(
+                    "(${from_column})={adapted_alias}.{}",
+                    target_sqlcolumn.unwrap_or_default()
+                )
+            });
+            self.pending_edges.insert(edge);
+            let resolved = self.resolve_join_condition(
+                &condition,
+                from_table,
+                basealias,
+                label,
+                target_table,
+                alias,
+                &mut children,
+            );
+            self.pending_edges.remove(&edge);
+            let mut condition = resolved?;
+            if basealias != 0
+                && !from_table.physical_keys.is_empty()
+                && !self.requires_owner(from_table, basealias, &condition, computed)
+            {
+                self.current
+                    .field(from_table, owner_alias, &from_table.physical_keys[0]);
+                let pk = format!(
+                    "{adapted_base}.{}",
+                    from_table.column(&from_table.physical_keys[0])?
+                );
+                condition = format!("{pk} IS NOT NULL AND ({condition})");
+            }
+            // MySQL 8 may drop the correlation when converting an EXISTS
+            // inside a LEFT JOIN to a semijoin (mysql.py join_predicate).
+            if self.table.dialect == crate::Dialect::Mysql
+                && condition.to_ascii_uppercase().contains("EXISTS")
+            {
+                format!("({condition})=1")
+            } else {
+                condition
+            }
+        } else if node.insensitive {
+            pairs
+                .iter()
+                .map(|(left, right)| {
+                    format!("lower({adapted_alias}.{right}) = lower({adapted_base}.{left})")
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        } else {
+            pairs
+                .iter()
+                .map(|(left, right)| format!("({adapted_base}.{left})={adapted_alias}.{right}"))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        };
+        let mut source = format!("{} AS {adapted_alias}", target_table.qualified_name()?);
+        if !children.is_empty() {
+            source = format!("({} {})", source, children.join(" "));
+        }
+        let join = format!("LEFT JOIN {source} ON ({condition})");
+        self.joins[alias - 1] = join.clone();
+        // Python self._join_sink: the joins of the SELECT, or the children of a join.
+        match &mut self.join_sink {
+            Some(sink) => sink.push(join),
+            None => self.join_order.push(alias - 1),
+        }
+        Ok(alias)
+    }
+
+    /// Python _resolve_join_condition: resolve local fields and relation
+    /// paths before leaving the owner scope.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_join_condition(
+        &mut self,
+        condition: &str,
+        owner: &'a TableModel,
+        alias: usize,
+        edge: &str,
+        target: &'a TableModel,
+        target_alias: usize,
+        children: &mut Vec<String>,
+    ) -> Result<String, Error> {
+        self.bindings.check_sql(&[Some(condition)])?;
+        let mut calls = BTreeMap::new();
+        let scoped = self.join_expression(condition, owner, &mut calls)?;
+        macros::check(&scoped)?;
+        let condition = scoped.as_str();
+
+        let mut refs = FieldReferences::default().raw(self.table.raw_sql);
+        let condition = refs.discover(&self.bindings.substitute(condition));
+        self.bind_inputs(&condition)?;
+        let prefix = format!("{edge}.");
+        refs.resolve(|path| {
+            if let Some(call) = calls.get_mut(path) {
+                if let Some(rest) = call.path.strip_prefix(&prefix) {
+                    call.path = rest.to_owned();
+                    let previous = self.join_sink.replace(std::mem::take(children));
+                    let resolved =
+                        self.scalar_sql(call, target, target_alias, &self.inherited.clone());
+                    *children =
+                        std::mem::replace(&mut self.join_sink, previous).unwrap_or_default();
+                    return resolved;
+                }
+                return self.scalar_sql(call, owner, alias, &self.inherited.clone());
+            }
+            if let Some(tail) = path.strip_prefix(&prefix) {
+                // Joins reached from the target belong to the right operand.
+                // Those reached from the owner must precede the current JOIN.
+                let previous = self.join_sink.replace(std::mem::take(children));
+                let resolved =
+                    self.resolve_from(tail, target, target_alias, self.inherited.clone());
+                *children = std::mem::replace(&mut self.join_sink, previous).unwrap_or_default();
+                return resolved;
+            }
+            self.resolve_from(path, owner, alias, self.inherited.clone())
+        })?;
+        refs.substitute(&condition, false)
+    }
+
+    /// Python _requires_owner: recognize strict comparisons that already
+    /// reject a missing owner.
+    fn requires_owner(
+        &self,
+        owner: &TableModel,
+        alias: usize,
+        condition: &str,
+        computed: Option<&Formula>,
+    ) -> bool {
+        if let Some(computed) = computed {
+            // A scalar field lookup correlated by equality returns NULL when
+            // no child matches. COUNT or COALESCE can still return a value.
+            static FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\$\w+$").unwrap());
+            static KEY: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r"^\$\w+\s*=\s*#THIS\.(\w+)$").unwrap());
+            let select = match computed {
+                Formula::Subquery(attrs) | Formula::Sql(_, attrs) => attrs.get("select"),
+                _ => None,
+            };
+            let Some(Value::Object(select)) = select else {
+                return false;
+            };
+            let columns = match select.get("columns") {
+                Some(Value::String(text)) => text.clone(),
+                Some(other) => other.to_string(),
+                None => "None".to_owned(),
+            };
+            if !FIELD.is_match(&columns) {
+                return false;
+            }
+            let Some(Value::String(filter)) = select.get("where") else {
+                return false;
+            };
+            return KEY
+                .captures(filter)
+                .is_some_and(|key| owner.columns.contains_key(&key[1]));
+        }
+        let base = regex::escape(&format!("\"{}{alias}\"", self.alias_prefix));
+        let comparison = format!(r#"{base}\."\w+"\s*[=<>]+\s*(?:"\w+"\."\w+"|:\w+|\d+)"#);
+        Regex::new(&format!(r"(?i)^{comparison}(?:\s+AND\s+{comparison})*$"))
+            .unwrap()
+            .is_match(condition)
     }
 
     fn formula_sql<'b>(
@@ -261,118 +513,119 @@ impl<'a> SelectContext<'a> {
         alias: usize,
         name: &str,
         definition: &'b Formula,
-    ) -> Result<&'b str, Error> {
-        let (attrs, callback) = match definition {
+        owner: &TableModel,
+    ) -> Result<(&'b str, &'b FormulaAttrs, SqlBindings), Error> {
+        match definition {
+            Formula::UnsupportedVirtual(tag) if tag == "pyColumn" => {
+                return Err(Error::UnsupportedFeature(format!(
+                    "{}.{name}: pyColumn is not available in this release",
+                    owner.fullname
+                )))
+            }
             Formula::UnsupportedVirtual(tag) => {
                 return Err(Error::UnsupportedFeature(format!(
                     "{tag} {name}: virtual column not supported in Rust"
                 )))
             }
-            Formula::Alias(path) => return Ok(path),
-            Formula::Sql(sql) => {
-                return sql
-                    .as_deref()
-                    .ok_or_else(|| Error::Expression(format!("sql_formula for {name}")))
+            Formula::Alias(_) => unreachable!("aliases are resolved before formula expansion"),
+            Formula::Sql(None, _) => {
+                return Err(Error::Expression(format!("sql_formula for {name}")))
             }
-            Formula::Method { attrs, callback } => (attrs, callback),
-            Formula::Select(_) | Formula::Invalid(_) => {
-                unreachable!("resolve_field handles subquery formulas")
+            Formula::Sql(Some(text), attrs) if attrs.is_empty() && !text.contains(['#', ':']) => {
+                return Ok((text, attrs, self.bindings.clone()))
             }
-        };
-        let vacant = match self.method_sql.entry((alias, name.into())) {
-            btree_map::Entry::Occupied(entry) => return Ok(entry.into_mut()),
+            _ => {}
+        }
+        let vacant = match self.bound_formulas.entry((alias, name.into())) {
+            btree_map::Entry::Occupied(entry) => {
+                let (text, attrs, bindings) = entry.into_mut();
+                return Ok((text, attrs, bindings.clone()));
+            }
             btree_map::Entry::Vacant(entry) => entry,
         };
-        let error = |reason: String| Error::FormulaMethod {
-            method: format!("sql_formula_{name}"),
-            reason,
-        };
-        let callback = callback
-            .as_ref()
-            .ok_or_else(|| error("missing table method".into()))?;
-        let mut attrs = attrs.clone();
-        let mut sql = callback(&mut attrs).map_err(error)?;
-        if sql.trim().is_empty() {
-            return Err(error("expected nonempty SQL".into()));
-        }
-        // A local var_<name> gets a fresh fN_ namespace, as in Python's SqlBindings.
-        if attrs.keys().any(|key| key.starts_with("var_")) {
-            self.formula_scope += 1;
-        }
-        let parameter = sql
-            .split_once('*')
-            .and_then(|(_, factor)| factor.trim().strip_prefix(':'))
-            .filter(|name| symbol(name));
-        if let Some(param) = parameter {
-            let value = attrs
-                .get(&format!("var_{param}"))
-                .ok_or_else(|| Error::Parameter(param.into()))?;
-            sqlite::scalar(param, value)?;
-            let mut bound = format!("f{}_{param}", self.formula_scope);
-            while self.params.contains_key(&bound) {
-                bound.insert(0, '_');
+        let (sql, attrs) = match definition {
+            Formula::Method => self.table.application_formula(&owner.fullname, name)?,
+            Formula::Sql(Some(text), attrs) => (text.clone(), attrs.clone()),
+            Formula::Composite(columns) => (
+                virtual_columns::composite(self.table.dialect, owner, columns)?,
+                FormulaAttrs::new(),
+            ),
+            Formula::BagItem { bag, path, dtype } => {
+                virtual_columns::bag_item(self.table.dialect, bag, path, dtype)?
             }
-            self.params.insert(bound.clone(), value.clone());
-            sql = sql.replacen(&format!(":{param}"), &format!(":{bound}"), 1);
-        }
-        Ok(vacant.insert(sql))
+            Formula::Subquery(attrs) => ("#default".into(), attrs.clone()),
+            _ => unreachable!("only formulas with local bindings require a cache"),
+        };
+        let values: IndexMap<_, _> = attrs
+            .iter()
+            .filter_map(|(k, v)| {
+                k.strip_prefix("var_")
+                    .map(|name| (name.to_owned(), v.clone()))
+            })
+            .collect();
+        let bindings = if values.is_empty() {
+            self.bindings.clone()
+        } else {
+            self.bindings.child(&values, "f")?
+        };
+        let (sql, attrs, bindings) = vacant.insert((sql, attrs, bindings));
+        Ok((sql, attrs, bindings.clone()))
     }
 
     /// Expand formula dependencies in the same join context as direct references.
-    fn resolve_field(&mut self, expression: &str) -> Result<(String, String), Error> {
-        // Python _projection_names.path_name keeps each relation hop distinct.
-        let label = expression
-            .trim_start_matches('$')
-            .replace(".@", "@")
-            .replace('@', "_at_")
-            .replace('.', "_");
-        let mut reference = expression.to_owned();
-        let mut model = self.root;
-        let mut alias = 0;
-        let mut active = HashSet::new();
-        let mut suffixes = Vec::new();
-        let mut sql = String::new();
-        if let Kind::Derived(derived) = self.kind {
-            // Python _DerivedContext.get_field_alias.
+    fn resolve_field(&mut self, expression: &str) -> Result<String, Error> {
+        if let Kind::Derived(d) = self.kind {
             let name = expression.strip_prefix('$').unwrap_or(expression);
-            let Some((head, tail)) = name.split_once('.').filter(|_| name.starts_with('@')) else {
-                if !derived.exposes(name) {
-                    return Err(Error::Composition(format!(
-                        "Column {name} is not exposed by the inner query"
-                    )));
-                }
-                return Ok((
-                    format!("\"{}0\".{}", self.alias_prefix, ident(name)?),
-                    label,
-                ));
-            };
-            (model, alias) = self.projected_join(derived, &head[1..])?;
-            reference = if tail.starts_with('@') {
-                tail.to_owned()
-            } else {
-                format!("${tail}")
-            };
+            if let Some((head, tail)) = name.split_once('.').filter(|_| name.starts_with('@')) {
+                let (model, alias) = self.projected_join(d, &head[1..])?;
+                return self.resolve_from(tail, model, alias, self.inherited.clone());
+            }
+            if !d.exposes(name) {
+                return Err(Error::Composition(format!(
+                    "Column {name} is not exposed by the inner query"
+                )));
+            }
+            return Ok(format!("\"{}0\".{}", self.alias_prefix, ident(name)?));
         }
+        self.resolve_from(expression, self.root, 0, self.inherited.clone())
+    }
+
+    fn owner_column(&self, model: &TableModel, alias: usize, name: &str) -> Result<String, Error> {
+        if let Kind::Derived(d) = self.kind {
+            if alias == 0 && std::ptr::eq(model, self.root) {
+                return d.root_field(model, name);
+            }
+        }
+        model.column(name)
+    }
+
+    fn resolve_from(
+        &mut self,
+        expression: &str,
+        mut model: &'a TableModel,
+        mut alias: usize,
+        mut active: Active<'a>,
+    ) -> Result<String, Error> {
+        let mut reference = expression.to_owned();
         loop {
             let (path, name) = field_reference(&reference)?;
             if let Some(path) = path {
-                let mut steps = Vec::new();
-                for segment in path.split('.') {
-                    let field = segment
-                        .strip_prefix('@')
-                        .filter(|s| symbol(s))
-                        .ok_or_else(|| Error::Expression(reference.clone()))?;
-                    (model, alias) = self.join(model, alias, field, &mut steps)?;
-                }
+                let pathlist: Vec<&str> = path.split('.').collect();
+                (alias, model) = self.find_relation_alias(&pathlist, model, alias)?;
             }
             let Some(definition) = model.formulas.get(name) else {
-                sql.push_str(&format!(
+                self.current
+                    .field(model, format!("{}{alias}", self.alias_prefix), name);
+                return Ok(format!(
                     "\"{}{alias}\".{}",
                     self.alias_prefix,
-                    model.column(name)?
+                    self.owner_column(model, alias, name)?
                 ));
-                break;
             };
+            if let Some(field) = many::pivot::local_year(model, name) {
+                let value = self.resolve_from(field, model, alias, active)?;
+                return Ok(many::pivot::date_part("YEAR", &value, self.table.dialect));
+            }
             if !active.insert((model.fullname.as_str(), name.to_owned())) {
                 return Err(Error::CyclicFormula(name.into()));
             }
@@ -380,113 +633,40 @@ impl<'a> SelectContext<'a> {
                 reference.clone_from(path);
                 continue;
             }
-            if let Formula::Invalid(reason) = definition {
-                return Err(Error::InvalidModel(reason.clone()));
-            }
-            if let Formula::Select(definition) = definition {
-                // Python formula(): '#default' becomes the subquery, then '( formula )'.
-                let query = self.subquery(model, alias, definition)?;
-                sql.push_str("( ");
-                sql.push_str(&query);
-                suffixes.push(String::new());
-                break;
-            }
-            let formula = self.formula_sql(alias, name, definition)?;
-            let (prefix, operand, suffix) =
-                formula_parts(formula, matches!(definition, Formula::Method { .. }))?;
-            reference = operand.into();
-            sql.push_str("( ");
-            sql.push_str(prefix);
-            suffixes.push(suffix.to_owned());
-        }
-        for suffix in suffixes.into_iter().rev() {
-            sql.push_str(&suffix);
-            sql.push_str(" )");
-        }
-        Ok((sql, label))
-    }
-
-    fn field(&self, reference: &str) -> Result<&(String, String), Error> {
-        self.resolved
-            .get(reference)
-            .ok_or_else(|| Error::Expression(reference.into()))
-    }
-
-    /// Return the deduplication label, the SQL and the Python metadata name.
-    fn projection(&self, term: &str) -> Result<(String, String, Option<String>), Error> {
-        let mut parts = term.split_whitespace();
-        let (field, label) = self.field(parts.next().unwrap_or(""))?;
-        match (parts.next(), parts.next(), parts.next()) {
-            (None, None, None) => Ok((
-                label.clone(),
-                format!("{field} AS {}", ident(label)?),
-                Some(label.clone()),
-            )),
-            (Some(keyword), Some(alias), None)
-                if keyword.eq_ignore_ascii_case("AS")
-                    && (symbol(alias)
-                        || alias
-                            .strip_prefix('"')
-                            .and_then(|s| s.strip_suffix('"'))
-                            .is_some_and(symbol)) =>
-            {
-                // Python projection_columns: quote a written alias with capitals, so every
-                // backend keeps its case. A lowercase alias is the same name quoted or not.
-                let alias = if symbol(alias) && alias != alias.to_ascii_lowercase() {
-                    ident(alias)?
-                } else {
-                    alias.to_owned()
-                };
-                Ok((
-                    alias.trim_matches('"').to_owned(),
-                    format!("{field} AS {alias}"),
-                    self.output_name(&alias),
-                ))
-            }
-            _ => Err(Error::Expression(term.into())),
+            let dialect = self.table.dialect;
+            let (formula, attrs, bindings) = self.formula_sql(alias, name, definition, model)?;
+            let formula = crate::sql_parameters::flatten_comments(formula, dialect)?.into_owned();
+            let attrs = attrs.clone();
+            let mut calls = BTreeMap::new();
+            let mut formula =
+                self.formula_expression(&formula, model, &mut calls, name, &bindings)?;
+            bindings.check_sql(&[Some(&formula.text)])?;
+            formula.text = bindings.substitute(&formula.text);
+            let attrs = &attrs;
+            let children = if matches!(definition, Formula::Subquery(_)) {
+                vec![subqueries::column(attrs, &model.fullname, name)?]
+            } else {
+                subqueries::definitions(attrs, &formula, &format!("{}.{name}", model.fullname))?
+            };
+            self.current
+                .record_parameters(&formula.text, self.table.dialect);
+            self.current.opaque |= matches!(definition, Formula::Sql(..) | Formula::Method)
+                && !formula.text.trim().strip_prefix('$').is_some_and(symbol);
+            let formula =
+                self.expand_children(formula, children, model, alias, &active, &bindings)?;
+            // Formula bindings precede discovery. Resolve each dependency
+            // once relative to its owner, before repeating it in the SQL.
+            let mut refs = FieldReferences::default().raw(self.table.raw_sql);
+            let formula = refs.discover(&formula);
+            self.bind_inputs(&formula)?;
+            macros::check(&formula)?;
+            refs.resolve(|path| match calls.get(path) {
+                Some(c) => self.scalar_sql(c, model, alias, &active),
+                None => self.resolve_from(path, model, alias, active.clone()),
+            })?;
+            return Ok(format!("( {} )", refs.substitute(&formula, true)?));
         }
     }
-
-    /// Python projection(): the metadata name of an explicit alias, or None.
-    fn output_name(&self, alias: &str) -> Option<String> {
-        if let Some(quoted) = alias.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-            return Some(quoted.replace("\"\"", "\""));
-        }
-        if self.composition && symbol(alias) {
-            // The outer SELECT of a composition sees the name as the backend stores it.
-            return Some(self.table.compiler().output_name(alias));
-        }
-        let mut bytes = alias.bytes();
-        let lower = bytes
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c == b'_')
-            && bytes.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_');
-        lower.then(|| alias.to_owned())
-    }
-
-    fn order(&self, term: &str) -> Result<String, Error> {
-        let mut parts = term.split_whitespace();
-        let (field, _) = self.field(parts.next().unwrap_or(""))?;
-        match (
-            parts.next().map(str::to_ascii_uppercase).as_deref(),
-            parts.next(),
-        ) {
-            (None, None) => Ok(field.clone()),
-            (Some(direction @ ("ASC" | "DESC")), None) => Ok(format!("{field} {direction}")),
-            _ => Err(Error::Expression(term.into())),
-        }
-    }
-}
-
-fn clause_fields(clause: &str) -> impl Iterator<Item = &str> + Clone {
-    clause
-        .split(',')
-        .map(|term| term.split_whitespace().next().unwrap_or(""))
-}
-
-fn discover<'a>(references: &mut IndexSet<&'a str>, fields: impl Iterator<Item = &'a str> + Clone) {
-    references.extend(fields.clone().filter(|f| !f.starts_with('@')));
-    references.extend(fields.filter(|f| f.starts_with('@')));
 }
 
 impl Table {
@@ -498,23 +678,16 @@ impl Table {
         filter: Option<(&str, Value)>,
         order_by: Option<&str>,
     ) -> Result<CompiledQuery, Error> {
-        let mut params = IndexMap::new();
-        let predicate = if let Some((expr, value)) = filter {
-            params.insert(equality(expr)?.1.to_owned(), value);
-            Some(expr)
-        } else {
-            None
-        };
-        Ok(self
-            .compile_select(
-                columns,
-                predicate,
-                params,
-                order_by,
-                Default::default(),
-                None,
-            )?
-            .prepare_arguments(self.dialect, Some(&self.environment)))
+        let mut options = crate::kw! {columns:columns};
+        if let Some((expr, value)) = filter {
+            let name = equality(expr)?.1;
+            options.push(("where", expr.into()));
+            options.push(("sqlparams", serde_json::json!({(name):value}).into()));
+        }
+        if let Some(order) = order_by {
+            options.push(("order_by", order.into()));
+        }
+        self.query(options)
     }
 
     /// Python _TreeContext.select_plan, or _DerivedContext.select_plan when
@@ -528,247 +701,687 @@ impl Table {
         options: crate::query::SelectOptions,
         derived: Option<&crate::composition::Derived>,
     ) -> Result<crate::SelectPlan, Error> {
-        let mut context = SelectContext::new(self, &self.model, "t".into());
+        let snapshot = self.environment.snapshot();
+        let bindings = SqlBindings::new(&params, None, "", self.dialect)?;
+        let mut context = SelectContext::new(self, &self.model, "t".into(), &snapshot, bindings);
         if let Some(derived) = derived {
             context.kind = Kind::Derived(derived);
         }
-        Ok(context
-            .compile(columns, predicate, params, order_by, options)?
-            .plan)
+        Ok(context.compile(columns, predicate, order_by, options)?.plan)
     }
 }
 
-/// GenroPy colToAs: the alias of an expression without AS.
-fn col_to_as(column: &str) -> String {
-    let name = column.replace(|c: char| !c.is_alphanumeric() && c != '_', "_");
-    if name.starts_with(|c: char| c.is_ascii_digit()) {
-        format!("_{name}")
-    } else {
-        name
-    }
-}
-
-static MANY_CALL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"@\w+\.(?:aggr|order_by)\s*\(").unwrap());
+static QUOTED_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^"(?:[^"]|"")*"$"#).unwrap());
+static SIMPLE_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z_0-9]*$").unwrap());
+static LOWER_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z_][a-z_0-9]*$").unwrap());
 
 impl<'a> SelectContext<'a> {
+    /// Legacy rowidx_column constructs a projection before field discovery.
+    fn rowidx_column(
+        &self,
+        columns: &str,
+        order: Option<&str>,
+        group: Option<&str>,
+        distinct: bool,
+        offset: Option<u64>,
+    ) -> Result<(String, Option<String>), Error> {
+        static TERM: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"(?s)^\s*"?(\w+)"?(\s+.*)?$"#).unwrap());
+        let mut aliases = BTreeMap::new();
+        let mut outputs = Vec::new();
+        for term in terms(columns)? {
+            let (expr, alias) = split_alias(term)?;
+            outputs.push(expr);
+            if let Some(alias) = alias {
+                aliases.insert(alias.trim_matches('"'), expr);
+            }
+        }
+        let mut keys = Vec::new();
+        if let Some(order) = order {
+            for term in terms(order)? {
+                let mut key = term.to_owned();
+                if let Some(m) = TERM.captures(term) {
+                    if let Some(expr) = aliases.get(&m[1]) {
+                        key = format!("{expr}{}", m.get(2).map_or("", |s| s.as_str()));
+                    }
+                }
+                keys.push(key);
+            }
+        }
+        let group = if distinct {
+            if group.is_some() {
+                return Err(Error::UnsupportedFeature(
+                    "distinct with group_by cannot be numbered".into(),
+                ));
+            }
+            Some(outputs.join(","))
+        } else {
+            group.map(str::to_owned)
+        };
+        if let Some(group) = &group {
+            keys.push(group.clone());
+            keys.extend(outputs.into_iter().map(str::to_owned));
+        } else {
+            keys.extend(self.root.physical_keys.iter().map(|key| format!("${key}")));
+        }
+        if keys.is_empty() {
+            return Err(Error::Query(format!(
+                "{}: the numbering needs an order_by or a primary key",
+                self.root.fullname
+            )));
+        }
+        let shift = offset
+            .filter(|n| *n > 0)
+            .map(|n| format!(" - {n}"))
+            .unwrap_or_default();
+        Ok((
+            format!(
+                r#"{columns},(row_number() OVER (ORDER BY {}) - 1{shift}) AS "_rowidx""#,
+                keys.join(", ")
+            ),
+            group,
+        ))
+    }
+
+    fn star_projection(&self, bags: bool) -> Result<String, Error> {
+        let mut fields = Vec::new();
+        if let Kind::Derived(d) = self.kind {
+            for f in d.fields() {
+                // _DerivedContext.star_columns quotes non-word output names literally.
+                if f.name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    fields.push(format!("${}", f.name));
+                } else {
+                    let quoted = ident(&f.name)?;
+                    fields.push(format!(
+                        "{}.{} AS {}",
+                        ident(&format!("{}0", self.alias_prefix))?,
+                        quoted,
+                        quoted
+                    ));
+                }
+            }
+        } else {
+            let names = if bags {
+                &self.root.all_columns
+            } else {
+                &self.root.star_columns
+            };
+            fields.extend(names.iter().map(|name| format!("${name}")));
+        }
+        Ok(fields.join(","))
+    }
+
+    /// Resolve an order which does not affect the rows in a separate scope.
+    /// Joins, calls and bindings discovered here must not change the live query.
+    fn validate_inactive_order(
+        &self,
+        sql: &str,
+        retained: Option<&many::SelectedOrder>,
+        columns: &str,
+    ) -> Result<(), Error> {
+        self.bindings.check_sql(&[Some(sql)])?;
+        // The predicate may already have allocated period bounds. They are
+        // private to that scope and cannot be passed back as user inputs.
+        let mut inputs = self.bindings.scope().available.clone();
+        inputs.retain(|name, _| !self.bindings.state().generated.contains(name));
+        let bindings = SqlBindings::new(&inputs, None, "", self.table.dialect)?;
+        let mut scope = SelectContext::new(
+            self.table,
+            self.root,
+            self.alias_prefix.clone(),
+            self.snapshot,
+            bindings,
+        );
+        scope.kind = self.kind;
+        scope.inherited = self.inherited.clone();
+        let mut calls = BTreeMap::new();
+        let text = if let Some(order) = retained {
+            scope.lower_selected_order(sql, order, &mut calls)?
+        } else {
+            scope.search = self.search.clone();
+            scope.composition = self.composition;
+            let text = scope.expression(sql, "order_by", self.root, &mut calls)?;
+            if let Kind::Derived(source) = scope.kind {
+                projection_names::derived_order(&text, columns, source)?
+            } else {
+                text
+            }
+        };
+        macros::check(&text)?;
+        if retained.is_some() {
+            for range in crate::sql_parameters::parameter_matches(&text, self.table.dialect, None) {
+                let name = &text[range.start + 1..range.end];
+                if !inputs.contains_key(name) {
+                    return Err(Error::Query(format!("Missing query parameters: {name}")));
+                }
+            }
+        }
+        let mut refs = FieldReferences::default().raw(true);
+        if retained.is_none() && !matches!(self.kind, Kind::Derived(_)) {
+            if let Some(key) = &self.root.pkey {
+                refs.paths.insert("pkey".into(), key.clone());
+            }
+        }
+        let expression = refs.discover(&text);
+        refs.resolve(|path| match calls.get(path) {
+            Some(call) => scope.scalar_sql(call, self.root, 0, &self.inherited),
+            None => scope.resolve_field(path),
+        })?;
+        refs.substitute(&expression, false)?;
+        Ok(())
+    }
+
     fn compile(
         &mut self,
         columns: &str,
         predicate: Option<&str>,
-        params: IndexMap<String, Value>,
         order_by: Option<&str>,
         options: crate::query::SelectOptions,
     ) -> Result<Compiled, Error> {
         let crate::query::SelectOptions {
             numbered,
-            policies,
+            mut policies,
+            mut distinct,
+            count,
+            bag_fields,
+            add_pkey,
+            for_update,
+            limit,
+            offset,
             group_by,
+            having,
             composition,
+            inactive_order,
         } = options;
         self.composition = composition;
         let derived = matches!(self.kind, Kind::Derived(_));
-        let group_by = group_by.filter(|g| !g.is_empty() && g != "*");
+        let group_by = group_by.filter(|g| !g.is_empty());
+        let aggregate = group_by.is_some() || distinct;
+        if for_update.is_some() {
+            if composition {
+                return Err(Error::UnsupportedFeature(
+                    "FOR UPDATE is not supported in composed reads".into(),
+                ));
+            }
+            if aggregate {
+                return Err(Error::UnsupportedFeature(
+                    "for_update is incompatible with distinct or group_by".into(),
+                ));
+            }
+        }
+        if (aggregate || count) && policies.mark_deleted {
+            policies.mark_deleted = false;
+            policies.include_deleted = true;
+        }
         // Child SELECTs and aggregates ignore the table order, as in legacy queryCompile.
         let order_by = match self.kind {
-            Kind::Root if group_by.is_none() => order_by.or(self.root.order_by.as_deref()),
+            Kind::Root if !aggregate => order_by.or(self.root.order_by.as_deref()),
             _ => order_by,
         }
         .filter(|s| !s.is_empty());
-        if derived {
-            for clause in [Some(columns), predicate, order_by, group_by.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                if MANY_CALL.is_match(clause) {
-                    return Err(Error::UnsupportedFeature(
-                        "A derived query exposes columns; aggregate the relation in its base query"
-                            .into(),
-                    ));
+        let dialect = self.table.dialect;
+        let normalize = |text| crate::sql_parameters::flatten_comments(text, dialect);
+        let column_text = normalize(columns)?;
+        let columns = column_text.as_ref();
+        let predicate_text = predicate.map(normalize).transpose()?;
+        let predicate = predicate_text.as_deref();
+        let order_text = order_by.map(normalize).transpose()?;
+        let order_by = order_text.as_deref();
+        let group_by = group_by.as_deref().map(normalize).transpose()?;
+        let having = having.as_deref().map(normalize).transpose()?;
+        // Child WHERE bindings are checked in their originating scope.
+        let authored_where = match self.kind {
+            Kind::Child => None,
+            Kind::Derived(_) if self.table.raw_sql => {
+                if let Some(sql) = predicate {
+                    self.bindings.check_derived_predicate(sql)?;
                 }
+                None
+            }
+            _ => predicate,
+        };
+        self.bindings.check_sql(&[
+            Some(columns),
+            authored_where,
+            order_by,
+            group_by.as_deref(),
+            having.as_deref(),
+        ])?;
+
+        // The public query API accepts one trailing projection separator.
+        let columns =
+            std::borrow::Cow::Borrowed(columns.trim_end().strip_suffix(',').unwrap_or(columns));
+        // Only the compatibility API applies Python whitespace folding to literals.
+        let columns = if !self.table.raw_sql
+            && (columns.contains(" as ")
+                || columns.contains("  ")
+                || columns.contains('\n')
+                || columns.contains(" ,"))
+        {
+            std::borrow::Cow::Owned(
+                columns
+                    .replace("  ", " ")
+                    .replace('\n', "")
+                    .replace(" as ", " AS ")
+                    .replace(" ,", ","),
+            )
+        } else {
+            columns
+        };
+        let mut calls = BTreeMap::new();
+        let predicate_text = predicate.unwrap_or_default();
+        let condition = std::mem::take(&mut self.bound_condition);
+        let predicate_nodes = match self.bound_predicate.take() {
+            Some(nodes) => nodes,
+            None => crate::asql_grammar::parse(predicate_text, "where")?,
+        };
+        if dialect == crate::Dialect::Postgres {
+            self.bind_search(predicate_text, &predicate_nodes.children)?;
+            self.bind_search(predicate_text, &condition)?;
+        }
+        let mut evaluate_bag_columns = Vec::new();
+        let (columns, aggregates) = self.projections(
+            &columns,
+            &mut calls,
+            &mut evaluate_bag_columns,
+            bag_fields || for_update.is_some(),
+        )?;
+        let columns = columns.trim();
+        // Lower authored clauses before SQL-producing macros. Their generated
+        // text must not be interpreted a second time as Asqueel syntax.
+        let mut environment_keys = std::collections::BTreeSet::new();
+        let expanded = self.lower_expression(
+            predicate_text,
+            &predicate_nodes,
+            self.root,
+            &mut calls,
+            Some(&mut environment_keys),
+            &condition,
+        )?;
+        if let Some(order) = inactive_order.as_deref() {
+            self.validate_inactive_order(&normalize(order)?, None, columns)?;
+        }
+        let order_text = match (
+            order_by,
+            self.bound_order.take().filter(|_| self.table.raw_sql),
+        ) {
+            (Some(s), Some(order)) => Some(self.lower_selected_order(s, &order, &mut calls)?),
+            (Some(s), None) => Some(self.expression(s, "order_by", self.root, &mut calls)?),
+            (None, Some(order)) if order.collection.is_some() => {
+                self.validate_inactive_order(&order.sql, Some(&order), columns)?;
+                None
+            }
+            (None, _) => None,
+        };
+
+        let order_by = order_text.as_deref();
+        let mut group_by = group_by
+            .as_deref()
+            .filter(|s| *s != "*")
+            .map(|s| match &self.projected_group {
+                Some(group) => {
+                    self.lower_expression(s, &group.clause, self.root, &mut calls, None, &[])
+                }
+                None => self.expression(s, "group_by", self.root, &mut calls),
+            })
+            .transpose()?;
+        let having = having
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| self.expression(s, "having", self.root, &mut calls))
+            .transpose()?;
+        let order_by = if count { None } else { order_by };
+        let mut selected = std::borrow::Cow::Borrowed(columns);
+        let order_by = if numbered {
+            let (numbered_columns, group) =
+                self.rowidx_column(columns, order_by, group_by.as_deref(), distinct, offset)?;
+            selected = numbered_columns.into();
+            group_by = group;
+            distinct = false;
+            Some(r#""_rowidx""#)
+        } else {
+            order_by
+        };
+        if count {
+            if let Some(group) = group_by.as_deref() {
+                selected = group.into();
+            } else if !distinct {
+                selected = r#"count(*) AS "gnr_row_count""#.into();
+            }
+        } else if add_pkey && !aggregate {
+            if let Some(key) = &self.root.pkey {
+                selected = format!(r#"{columns},${key} AS "pkey""#)
+                    .trim_start_matches(',')
+                    .to_owned()
+                    .into();
             }
         }
-        let (columns, aggregates) = if derived {
-            (std::borrow::Cow::Borrowed(columns), BTreeMap::new())
-        } else {
-            self.expand_many_projections(columns)?
-        };
-        let snapshot = self.table.environment.snapshot();
-        let mut environment_keys = std::collections::BTreeSet::new();
+        let columns = selected.as_ref();
+        if columns.is_empty() {
+            return Err(Error::Query("SELECT needs result columns".into()));
+        }
         // _DerivedContext.select_policies returns the clauses unchanged.
         let (columns, predicate) = if derived {
-            (
-                columns.into_owned(),
-                predicate.unwrap_or_default().to_owned(),
-            )
+            (columns.to_owned(), expanded)
         } else {
             self.table.select_policies(
                 self.root,
-                &columns,
-                predicate,
+                columns,
+                Some(&expanded),
                 &policies,
-                &snapshot,
+                self.snapshot,
                 &mut environment_keys,
             )?
         };
-        let columns = columns.as_str();
-        // Reserve caller parameter names before formula methods allocate their bindings.
-        // A child SELECT shares the parameters of its parent and has no caller inputs.
-        let caller_inputs: Vec<_> = if matches!(self.kind, Kind::Child) {
-            Vec::new()
+        // Period and policy decisions affect SQL even when no placeholder
+        // survives. Child scopes share this allocator with their parent.
+        self.bindings
+            .track_context(environment_keys.iter().cloned());
+        // Discover the fields in all five clauses before substituting any
+        // bindings. A field-valued WHERE input is embedded in its own scope.
+
+        let alias_order = if let (Kind::Derived(d), Some(order)) = (self.kind, order_by) {
+            Some(projection_names::derived_order(order, &columns, d)?)
         } else {
-            params.keys().cloned().collect()
+            None
         };
-        self.unused_inputs.extend(caller_inputs.iter().cloned());
-        let filter = Some(predicate.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|sql| WhereClause::discover(sql, &params, self))
-            .transpose()?;
-        self.params = params;
-        if !derived {
-            for clause in [order_by, group_by.as_deref()].into_iter().flatten() {
-                self.check_many_clause(clause)?;
-            }
+        let order_by = alias_order.as_deref().or(order_by);
+        for clause in [
+            Some(columns.as_str()),
+            Some(predicate.as_str()),
+            order_by,
+            group_by.as_deref(),
+            having.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            macros::check(clause)?;
         }
-        // FieldReferences.discover visits projection, WHERE, ORDER BY, then GROUP BY.
-        // Within each clause Python records $fields before explicit @paths.
-        let mut references = IndexSet::new();
-        let terms = many::terms(columns);
-        let mut expressions = IndexMap::new();
-        for term in &terms {
-            // SQL function projections use FieldReferences discovery followed by
-            // template substitution, as in _legacy_sql. projection_columns gives
-            // an expression without AS the alias of col_to_as.
-            let (expr, alias) = match term.rsplit_once(" AS ") {
-                Some((expr, alias)) => (expr, Some(alias.trim())),
-                None => (*term, None),
+        let projected_terms = terms(&columns)?.len();
+        // Python select_plan: one FieldReferences for the five clauses of this SELECT.
+        let mut references = if derived {
+            FieldReferences::default()
+        } else {
+            FieldReferences::new(vec![
+                self.root.columns.keys().cloned().collect(),
+                self.root.formulas.keys().cloned().collect(),
+                aggregates.keys().chain(calls.keys()).cloned().collect(),
+            ])
+        }
+        .raw(self.table.raw_sql);
+        if let Some(key) = self.root.pkey.as_deref().filter(|_| !derived) {
+            references.paths.insert("pkey".to_owned(), key.to_owned());
+        }
+        let columns = references.discover(&columns);
+        let mut filter = None;
+        if !predicate.is_empty() {
+            let (predicate, consumed) = self.embed_where_parameters(&predicate, |value| {
+                self.expression(value, "where", self.root, &mut calls)
+            })?;
+            for name in consumed {
+                if self.bindings.scope().inputs.contains(&name) {
+                    self.bindings.consumed.borrow_mut().insert(name);
+                }
+            }
+            filter = Some(references.discover(&predicate));
+        }
+        let order_by = order_by.map(|s| references.discover(s));
+        let group = group_by.as_deref().map(|s| references.discover(s));
+        let having = having.as_deref().map(|s| references.discover(s));
+        let columns = self.bindings.substitute(&columns);
+        let filter = filter.map(|s| self.bindings.substitute(&s));
+        let order_by = order_by.map(|s| self.bindings.substitute(&s));
+        let group = group.map(|s| self.bindings.substitute(&s));
+        let having = having.map(|s| self.bindings.substitute(&s));
+        for clause in [
+            Some(&columns),
+            filter.as_ref(),
+            order_by.as_ref(),
+            group.as_ref(),
+            having.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.bind_inputs(clause)?;
+        }
+        let mut many_names = IndexMap::new();
+        let mut recorded = BTreeMap::new();
+        references.resolve(|path| {
+            self.current = dependencies::Reference {
+                path: path.into(),
+                ..Default::default()
             };
-            if expr.trim_end().ends_with(')')
-                && expr.split_once('(').is_some_and(|(f, _)| symbol(f.trim()))
-                && alias.is_none_or(symbol)
+            let sql = match aggregates.get(path) {
+                Some(aggregate) => {
+                    let (sql, name) = self.compile_aggregate(aggregate)?;
+                    many_names.insert(path.to_owned(), MeasureName::Name(name));
+                    Ok(sql)
+                }
+                None => {
+                    if let Some(call) = calls.get(path) {
+                        let name = if matches!(self.kind, Kind::Child)
+                            && !self.composition
+                            && call.name == MeasureName::RequiresAlias
+                        {
+                            MeasureName::Name(path.to_owned())
+                        } else {
+                            call.name.clone()
+                        };
+                        many_names.insert(path.to_owned(), name);
+                        self.scalar_sql(call, self.root, 0, &self.inherited.clone())
+                    } else {
+                        self.resolve_field(path)
+                    }
+                }
+            }?;
+            // T-SQL forbids a subquery in an aggregate operand (error 130).
+            // A SELECT without FROM contributes exactly one value per input
+            // row, including NULL when a correlated selector finds no row.
+            let sql = if self.table.raw_sql
+                && dialect == crate::Dialect::Mssql
+                && calls.get(path).is_some_and(|call| call.aggregate_operand)
             {
-                let fields = WhereClause::field_references(expr);
-                fields.bind(self)?;
-                let alias = match alias {
-                    // Python projection_columns: quote a written alias with capitals.
-                    Some(alias) if alias != alias.to_ascii_lowercase() => ident(alias)?,
-                    Some(alias) => alias.to_owned(),
-                    None => ident(&col_to_as(term))?,
-                };
-                expressions.insert(*term, (alias, fields));
-            }
-        }
-        let mut projection_fields = Vec::new();
-        for term in &terms {
-            if let Some((_, fields)) = expressions.get(term) {
-                projection_fields.extend(fields.fields());
+                let alias = format!(
+                    "{}_operand_{}",
+                    self.alias_prefix,
+                    self.scalar_sources.len()
+                );
+                let value = dialects::project(sql)?;
+                self.scalar_sources
+                    .push(format!("\n CROSS APPLY (SELECT {value} AS v) AS {alias}"));
+                format!("{alias}.v")
             } else {
-                projection_fields.push(term.split_whitespace().next().unwrap_or(""));
-            }
-        }
-        discover(&mut references, projection_fields.into_iter());
-        if let Some(filter) = &filter {
-            references.extend(filter.fields());
-        }
-        if let Some(order) = order_by {
-            discover(&mut references, clause_fields(order));
-        }
-        let group = group_by.as_deref().map(WhereClause::field_references);
-        if let Some(group) = &group {
-            references.extend(group.fields());
-        }
-        if let Some(filter) = &filter {
-            filter.bind(self)?;
-        }
-        if let Some(group) = &group {
-            group.bind(self)?;
-        }
-        for reference in references {
-            let resolved = if let Some(aggregate) = aggregates.get(reference) {
-                self.compile_aggregate(aggregate)?
-            } else if let Some(name) = reference.strip_prefix(':').filter(|s| symbol(s)) {
-                self.use_input(name)?;
-                (reference.to_owned(), format!("_{name}"))
-            } else {
-                self.resolve_field(reference)?
+                sql
             };
-            self.resolved.insert(reference.to_owned(), resolved);
+            if calls.contains_key(path) || aggregates.contains_key(path) {
+                if let Some(first) = self.current.many.first() {
+                    self.current.path = first.path.clone();
+                }
+            }
+            recorded.insert(path.to_owned(), std::mem::take(&mut self.current));
+            Ok(sql)
+        })?;
+        let mut dependencies = dependencies::SelectDependencies {
+            source: self.root.fullname.clone(),
+            limit,
+            offset,
+            distinct,
+            locked: for_update.is_some(),
+            outer_paths: self.outer_paths.iter().cloned().collect(),
+            kind: "select".into(),
+            ..Default::default()
+        };
+        for (name, sql) in [
+            ("select", Some(columns.as_str())),
+            ("where", filter.as_deref()),
+            ("group_by", group.as_deref()),
+            ("having", having.as_deref()),
+            ("order_by", order_by.as_deref()),
+        ] {
+            dependencies.clause(
+                name,
+                sql.unwrap_or_default(),
+                &references,
+                &recorded,
+                dialect,
+            );
         }
-        // Python projection_columns uses the same ordered alias map for every SELECT.
-        let mut projected = IndexMap::new();
-        for term in &terms {
-            let entry = if let Some((alias, fields)) = expressions.get(term) {
-                (
-                    alias.trim_matches('"').to_owned(),
-                    format!("{} AS {alias}", fields.render(self)?),
-                    self.output_name(alias),
-                    None,
-                )
-            } else {
-                let (label, sql, name) = self.projection(term)?;
-                let reference = term.split_whitespace().next().unwrap_or("");
-                let path = (reference.starts_with(['$', '@'])
-                    && !aggregates.contains_key(reference))
-                .then(|| reference.strip_prefix('$').unwrap_or(reference).to_owned());
-                (label, sql, name, path)
-            };
-            projected.insert(entry.0.clone(), entry);
-        }
+        // Python _TreeContext.projection.
+        let mut names: IndexMap<String, MeasureName> = references
+            .paths
+            .iter()
+            .filter(|(_, path)| path.starts_with('@'))
+            .map(|(field, path)| (field.clone(), MeasureName::Name(path_name(path))))
+            .collect();
+        names.extend(many_names);
         let mut result_columns = Vec::new();
         let mut complete = true;
-        for (_, _, name, path) in projected.values() {
-            match name {
-                Some(name) => result_columns.push(self.result_column(name, path.as_deref())?),
-                None => complete = false,
+        let mut projection = Vec::new();
+        let mut bits = HashSet::new();
+        if dialect == crate::Dialect::Mssql {
+            for (field, path) in &references.paths {
+                if calls.contains_key(path) || aggregates.contains_key(path) {
+                    continue;
+                }
+                if let Some(sql) = references.resolved.get(field) {
+                    if sql.starts_with('"')
+                        && self.result_column(field, Some(path))?.dtype.as_deref() == Some("B")
+                    {
+                        bits.insert(sql.clone());
+                    }
+                }
             }
         }
+        for column in projection_columns(&columns, ident, &names, self.table.raw_sql)? {
+            let parts = split_sql(&column, " AS ")?;
+            let mut item = None;
+            if parts.len() == 2 {
+                let (value, name) = (parts[0].trim(), parts[1].trim());
+                let name = if QUOTED_NAME.is_match(name) {
+                    Some(name[1..name.len() - 1].replace("\"\"", "\""))
+                } else if self.composition && SIMPLE_NAME.is_match(name) {
+                    // The outer SELECT of a composition sees the name as the backend stores it.
+                    Some(self.table.compiler().output_name(name))
+                } else if LOWER_NAME.is_match(name) {
+                    Some(name.to_owned())
+                } else {
+                    None
+                };
+                if let Some(name) = name {
+                    let path = value
+                        .strip_prefix('$')
+                        .filter(|field| symbol(field))
+                        .and_then(|field| references.paths.get(field))
+                        .filter(|path| {
+                            !aggregates.contains_key(*path) && !calls.contains_key(*path)
+                        })
+                        .map(String::as_str);
+                    let mut result = self.result_column(&name, path)?;
+                    if path.is_none() {
+                        if let Some(selected) = value
+                            .strip_prefix('$')
+                            .and_then(|token| calls.get(token))
+                            .and_then(|call| call.origin.borrow().clone())
+                        {
+                            result = selected;
+                            result.name = name;
+                        } else {
+                            let sql = references.substitute(value, true)?;
+                            result.dtype =
+                                dialects::expression_type(&sql, dialect).map(str::to_owned);
+                        }
+                    }
+                    item = Some(result);
+                }
+            }
+            match item {
+                Some(item) => result_columns.push(item),
+                // Partial metadata cannot be matched reliably to cursor positions.
+                None => complete = false,
+            }
+            // ANSI_QUOTES and QUOTED_IDENTIFIER allow reserved output names.
+            let column = if self.table.raw_sql
+                && matches!(dialect, crate::Dialect::Mysql | crate::Dialect::Mssql)
+                && parts.len() == 2
+                && SIMPLE_NAME.is_match(parts[1].trim())
+            {
+                format!("{} AS {}", parts[0].trim_end(), ident(parts[1].trim())?)
+            } else {
+                column
+            };
+            let resolved = references.substitute(&column, true)?;
+            projection.push(if dialect == crate::Dialect::Mssql {
+                dialects::project(dialects::conditions(resolved, &bits, false))?
+            } else {
+                resolved
+            });
+        }
         if !complete {
-            // Partial metadata cannot be matched reliably to cursor positions.
+            if result_columns.iter().any(|col| col.encrypted.is_some()) {
+                return Err(Error::Query(
+                    "Name every result column when selecting encrypted fields".into(),
+                ));
+            }
             result_columns.clear();
         }
-        let mut projection: Vec<String> =
-            projected.into_values().map(|(_, sql, _, _)| sql).collect();
         let mut clauses = String::new();
-        let mut filter_sql = match filter {
-            Some(filter) => filter.render(self)?,
+        let render = |clause: &String| references.substitute(clause, false);
+        let mut filter_sql = match &filter {
+            Some(filter) => dialects::conditions(render(filter)?, &bits, true),
             None => String::new(),
         };
         if !filter_sql.is_empty() {
             clauses.push_str(&format!("\nWHERE {filter_sql}"));
         }
-        let group_sql = group.as_ref().map(|g| g.render(self)).transpose()?;
+        let group_sql = group.as_ref().map(render).transpose()?;
         if let Some(group) = &group_sql {
             clauses.push_str(&format!("\nGROUP BY {group}"));
         }
-        let mut order = Vec::new();
-        if let Some(order_by) = order_by {
-            for term in order_by.split(',') {
-                order.push(self.order(term)?);
-            }
+        let having_sql = having
+            .as_ref()
+            .map(render)
+            .transpose()?
+            .map(|sql| dialects::conditions(sql, &bits, true));
+        if let Some(h) = &having_sql {
+            clauses.push_str(&format!("\nHAVING {h}"));
         }
-        if numbered {
-            if group_sql.is_some() {
-                return Err(Error::UnsupportedFeature(
-                    "cached numbering with group_by is not available in this release".into(),
-                ));
-            }
-            if let (Kind::Root, Some(key)) = (self.kind, &self.table.pkey) {
-                order.push(format!("\"t0\".{}", self.root.column(key)?));
-            }
-            if order.is_empty() {
-                return Err(Error::Query(
-                    "cached numbering needs order_by or a primary key".into(),
-                ));
-            }
-            projection.push(format!(
-                "(row_number() OVER (ORDER BY {}) - 1) AS \"_rowidx\"",
-                order.join(", ")
-            ));
-            order = vec!["\"_rowidx\"".into()];
-        }
-        let has_order = !order.is_empty();
-        if has_order {
-            clauses.push_str(&format!("\nORDER BY {}", order.join(", ")));
+        let order_sql = order_by
+            .as_ref()
+            .map(render)
+            .transpose()?
+            .unwrap_or_default();
+        let order_sql = if dialect == crate::Dialect::Mssql && !order_sql.is_empty() {
+            dialects::predicate_order(&order_sql)?
+        } else {
+            order_sql
+        };
+        let rank = if self.collection
+            && self.table.raw_sql
+            && dialect == crate::Dialect::DuckDb
+            && !order_sql.is_empty()
+        {
+            self.collection_order.prepare(&order_sql, &projection)?
+        } else {
+            String::new()
+        };
+        let order_sql = if self.table.raw_sql && !result_columns.is_empty() && !order_sql.is_empty()
+        {
+            projection_names::projected_order(&order_sql, &projection, distinct)?
+        } else {
+            order_sql
+        };
+        let (order_sql, outer_sort) = dialects::order(
+            order_sql,
+            dialect,
+            &projection,
+            distinct && self.table.raw_sql,
+        )?;
+        let has_order = !order_sql.is_empty();
+        if has_order && !outer_sort {
+            clauses.push_str(&format!("\nORDER BY {order_sql}"));
         }
         let mut replacements = Vec::new();
         if !self.measures.is_empty() {
@@ -776,12 +1389,134 @@ impl<'a> SelectContext<'a> {
                 projection.join(",\n"),
                 filter_sql.clone(),
                 group_sql.clone().unwrap_or_default(),
-                order.join(", "),
+                order_sql.clone(),
             ]
             .join(" ");
-            replacements = self.render_measures(&uses, group_sql.is_some());
+            replacements = self.render_measures(
+                &uses,
+                group_sql.is_some() || having_sql.is_some() || for_update.is_some(),
+            );
         }
-        let mut sql = self.render(&projection.join(",\n"), &clauses)?;
+        let rendered = if self.physical_rows {
+            format!("\"{}0\".*", self.alias_prefix)
+        } else {
+            projection.join(",\n") + &rank
+        };
+        // PostgreSQL rejects FOR UPDATE on an aggregate. Lock the matching
+        // physical rows first, then count them. Keep pagination on the count
+        // result, exactly as for count() without a lock.
+        let locked_count = count && for_update.is_some() && dialect == crate::Dialect::Postgres;
+        let mut sql = if locked_count {
+            let rows = self.render("1", &clauses, true)?;
+            let mode = for_update.as_deref().unwrap_or_default();
+            let suffix = if mode.is_empty() {
+                String::new()
+            } else {
+                format!(" {mode}")
+            };
+            format!(
+                "SELECT {rendered} FROM ({rows}\nFOR UPDATE OF {}0{suffix}) AS locked_rows",
+                self.alias_prefix
+            )
+        } else {
+            self.render(&rendered, &clauses, for_update.is_some())?
+        };
+        if distinct && !rank.is_empty() {
+            // DuckDB needs an internal rank to order a correlated collection
+            // by an unprojected expression. Deduplicate only the requested
+            // fields, before applying the page, keeping the first sorted row.
+            let keys = (1..=projection.len())
+                .map(|index| index.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            sql.insert_str("SELECT ".len(), &format!("DISTINCT ON ({keys}) "));
+        } else if distinct {
+            sql.insert_str("SELECT ".len(), "DISTINCT ");
+        }
+        if outer_sort {
+            sql = format!("SELECT * FROM ({sql}) AS ordered_rows\nORDER BY {order_sql}");
+        }
+        let offset = offset.filter(|n| *n > 0);
+        let mut limit = limit.filter(|n| *n > 0);
+        if dialect == crate::Dialect::Mssql {
+            if let Some(skip) = offset {
+                if !has_order {
+                    sql.push_str("\nORDER BY (SELECT NULL)")
+                }
+                sql.push_str(&format!("\nOFFSET {skip} ROWS"));
+                if let Some(n) = limit {
+                    sql.push_str(&format!("\nFETCH NEXT {n} ROWS ONLY"))
+                }
+            } else if let Some(n) = limit {
+                sql.insert_str(
+                    if distinct && !outer_sort {
+                        "SELECT DISTINCT ".len()
+                    } else {
+                        "SELECT ".len()
+                    },
+                    &format!("TOP ({n}) "),
+                );
+            } else if self.composition && has_order {
+                // SQL Server requires TOP or OFFSET when this ordered read
+                // becomes the source of a count. Keep the sort and bindings.
+                sql.push_str("\nOFFSET 0 ROWS");
+            }
+        } else {
+            if offset.is_some() && limit.is_none() {
+                limit = match dialect {
+                    crate::Dialect::Sqlite => Some(i64::MAX as u64),
+                    crate::Dialect::Mysql => Some(u64::MAX),
+                    _ => None,
+                };
+            }
+            if let Some(n) = limit {
+                sql.push_str(&format!("\nLIMIT {n}"))
+            }
+            if let Some(n) = offset {
+                sql.push_str(&format!("\nOFFSET {n}"))
+            }
+        }
+        // Python adapter compileSql: PostgreSQL locks the main table; SQLite
+        // accepts only for_update=True and emits no clause.
+        if let Some(mode) = &for_update {
+            if dialect == crate::Dialect::DuckDb {
+                return Err(Error::UnsupportedFeature(
+                    "DuckDB does not support row locks".into(),
+                ));
+            }
+            if dialect == crate::Dialect::Mssql && !mode.is_empty() {
+                return Err(Error::UnsupportedFeature(format!(
+                    "for_update={mode} is not available on SQL Server"
+                )));
+            }
+            if matches!(dialect, crate::Dialect::Postgres | crate::Dialect::Mysql) && !locked_count
+            {
+                sql.push_str(&format!("\nFOR UPDATE OF {}0", self.alias_prefix));
+                if !mode.is_empty() {
+                    sql.push(' ');
+                    sql.push_str(mode);
+                }
+            } else if dialect == crate::Dialect::Sqlite && !mode.is_empty() {
+                return Err(Error::UnsupportedFeature(format!(
+                    "for_update={mode} is not available on SQLite"
+                )));
+            }
+        }
+        // Python select_plan: the lock column is the first physical key,
+        // or the first physical column of a table without a key.
+        let mut lock_column = None;
+        if for_update.is_some() && !self.root.columns.is_empty() {
+            let names = if self.root.pkey.is_some() {
+                &self.root.physical_keys
+            } else {
+                &self.root.all_columns
+            };
+            lock_column = Some(self.root.column(&names[0])?);
+        }
+        let lock_table = match self.kind {
+            Kind::Derived(_) => None,
+            _ => Some(self.root.qualified_name()?),
+        };
         for (token, value) in &replacements {
             sql = sql.replace(token, value);
             filter_sql = filter_sql.replace(token, value);
@@ -789,33 +1524,71 @@ impl<'a> SelectContext<'a> {
                 *column = column.replace(token, value);
             }
         }
-        for m in crate::sql_parameters::parameter_matches(&sql, self.table.dialect) {
-            let name = &sql[m.start + 1..m.end];
-            if let Some(key) = name.strip_prefix("env_") {
-                self.params.entry(name.to_string()).or_insert_with(|| {
-                    environment_keys.insert(key.to_string());
-                    snapshot.get(key).cloned().unwrap_or(Value::Null)
-                });
+        if sql.contains(":env_") {
+            for m in crate::sql_parameters::parameter_matches(&sql, self.table.dialect, None) {
+                let name = &sql[m.start + 1..m.end];
+                if let Some(key) = name.strip_prefix("env_") {
+                    self.bindings
+                        .params
+                        .borrow_mut()
+                        .entry(name.to_string())
+                        .or_insert_with(|| {
+                            environment_keys.insert(key.to_string());
+                            self.snapshot.get(key).cloned().unwrap_or(Value::Null)
+                        });
+                    if self.bindings.scope().inputs.contains(name) {
+                        self.bindings.consumed.borrow_mut().insert(name.to_owned());
+                    }
+                }
             }
         }
-        let mut input_parameters: Vec<_> = caller_inputs
-            .into_iter()
-            .filter(|name| !self.unused_inputs.contains(name))
+        environment_keys.append(&mut self.environment_keys);
+        self.bindings.track_context(
+            environment_keys
+                .iter()
+                .filter(|k| self.snapshot.get(*k).is_some_and(Value::is_array))
+                .cloned(),
+        );
+        let context = self
+            .bindings
+            .state()
+            .context_keys
+            .iter()
+            .map(|k| {
+                use crate::environment::ContextKey;
+                let value = match k {
+                    ContextKey::Live(name) => self.snapshot.get(name),
+                    ContextKey::Literal(name) => {
+                        self.table.environment.literals(self.snapshot).get(name)
+                    }
+                };
+                (k.clone(), value.cloned())
+            })
             .collect();
-        input_parameters.sort();
+        let input_parameters: Vec<_> = self.bindings.consumed.borrow().iter().cloned().collect();
+        let local_parameters: Vec<_> = self.bindings.state().generated.iter().cloned().collect();
         Ok(Compiled {
             has_joins: !self.joins.is_empty(),
-            has_group: group_sql.is_some(),
+            has_group: group_sql.is_some() || having_sql.is_some(),
             has_order,
             projection,
             filter: filter_sql,
             plan: crate::SelectPlan {
+                dependencies,
+                scoped: None,
+                warnings: Vec::new(),
+                for_update,
+                lock_table,
+                lock_column,
+                evaluate_bag_columns,
                 environment_keys,
+                context,
                 input_parameters,
                 sql,
-                params: self.params.clone(),
+                params: self.bindings.params.borrow().clone(),
+                local_parameters,
                 columns: result_columns,
-                projected_terms: terms.len(),
+                projected_terms,
             },
         })
     }
@@ -825,9 +1598,7 @@ impl<'a> SelectContext<'a> {
         let Some(path) = path else {
             return Ok(ResultColumn {
                 name: name.into(),
-                dtype: None,
-                source: None,
-                path: None,
+                ..Default::default()
             });
         };
         let (model, tail) = match self.kind {
@@ -847,25 +1618,23 @@ impl<'a> SelectContext<'a> {
             }
             _ => (self.root, path),
         };
-        let (dtype, source) = self.column_metadata(model, tail)?;
-        Ok(ResultColumn {
-            name: name.into(),
-            dtype,
-            source,
-            path: Some(path.into()),
-        })
+        let mut result = self.column_metadata(model, tail)?;
+        result.name = name.into();
+        result.path = Some(path.into());
+        Ok(result)
     }
 
-    /// The declared type and full name of the column that a path reaches.
+    /// AliasColumnWrapper merges labels and dtype over the original column.
+    /// The original supplies the full name and encryption mode.
     fn column_metadata(
         &self,
         mut model: &'a TableModel,
         path: &str,
-    ) -> Result<(Option<String>, Option<String>), Error> {
-        let (steps, name) = match path.rsplit_once('.') {
-            Some((steps, name)) => (Some(steps), name),
-            None => (None, path),
-        };
+    ) -> Result<ResultColumn, Error> {
+        let path = path.trim_start_matches('$');
+        let (steps, name) = path
+            .rsplit_once('.')
+            .map_or((None, path), |(s, n)| (Some(s), n));
         for segment in steps.into_iter().flat_map(|steps| steps.split('.')) {
             let edge = self
                 .table
@@ -876,9 +1645,24 @@ impl<'a> SelectContext<'a> {
         let dtype = model
             .dtypes
             .get(name)
-            .or_else(|| model.virtual_dtypes.get(name))
-            .cloned();
-        Ok((dtype, Some(format!("{}.{name}", model.fullname))))
+            .or_else(|| model.virtual_dtypes.get(name));
+        let mut result = if let Some(Formula::Alias(target)) = model.formulas.get(name) {
+            self.column_metadata(model, target)?
+        } else {
+            ResultColumn {
+                source: Some(format!("{}.{name}", model.fullname)),
+                encrypted: model.encryption.get(name).cloned(),
+                dtype: Some("T".into()),
+                ..Default::default()
+            }
+        };
+        if let Some(dtype) = dtype {
+            result.dtype = Some(dtype.clone());
+        }
+        if let Some(labels) = model.labels.get(name) {
+            result.ui.extend(labels.clone());
+        }
+        Ok(result)
     }
 
     /// Python _DerivedContext.get_field_alias: one LEFT JOIN for each projected relation.
@@ -896,6 +1680,7 @@ impl<'a> SelectContext<'a> {
         let entry = self.joins.entry(JoinKey::Projected(slot));
         let alias = entry.index() + 1;
         if let Entry::Vacant(entry) = entry {
+            self.join_order.push(alias - 1);
             let on = relation.sql(
                 derived.fields(),
                 &format!("{prefix}0"),
@@ -915,51 +1700,135 @@ impl<'a> SelectContext<'a> {
         owner: &'a TableModel,
         alias: usize,
         definition: &SubqueryDefinition,
+        bindings: &SqlBindings,
+        active: &Active<'a>,
+        scalar: Option<&many::Scalar>,
     ) -> Result<String, Error> {
-        static THIS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#THIS\.([\w.@]+)").unwrap());
         let owner_alias = format!("{}{alias}", self.alias_prefix);
         let target = self.table.relation_target(&definition.table)?;
-        let mut failure = None;
-        let filter = THIS
-            .replace_all(
-                &definition.correlation,
-                |m: &regex::Captures<'_>| match owner.column(&m[1]) {
-                    Ok(column) => format!("\"{owner_alias}\".{column}"),
-                    Err(error) => {
-                        failure.get_or_insert(error);
-                        String::new()
-                    }
-                },
-            )
-            .into_owned();
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        let mut child = SelectContext::new(self.table, target, format!("{owner_alias}_t"));
+        let mut child = SelectContext::new(
+            self.table,
+            target,
+            format!("{owner_alias}_t"),
+            self.snapshot,
+            bindings.child(&definition.locals, "s")?,
+        );
         child.kind = Kind::Child;
-        child.formula_scope = self.formula_scope + 1;
-        child.unused_inputs = std::mem::take(&mut self.unused_inputs);
+        child.bound_projection = definition.projection.clone();
+        child.collection = definition.mode.is_some() || definition.legacy.is_some();
+        child.bound_order = definition.selected_order.clone();
+        if let Some(call) = scalar {
+            call.retain_condition(&mut child, &definition.correlation)?;
+        }
+        self.correlate(
+            &mut child,
+            &definition.correlation,
+            (owner, alias),
+            &definition.scopes,
+            active,
+        )?;
+        child.source_sql = definition.source_sql.clone();
+        child.inherited = active.clone();
         child.measure_ids = Rc::clone(&self.measure_ids);
         let options = crate::query::SelectOptions {
+            group_by: definition.group.clone(),
+            distinct: definition.distinct,
+            limit: definition.limit,
+            offset: definition.offset,
+            bag_fields: definition.bag_fields,
+            having: definition.having.clone(),
             policies: crate::policies::PolicyOptions {
-                include_deleted: true,
-                ignore_partition: true,
-                ..Default::default()
+                include_draft: !definition.exclude_draft,
+                include_deleted: !definition.exclude_deleted,
+                mark_deleted: definition.mark_deleted,
+                ignore_partition: !definition.partition,
             },
             ..Default::default()
         };
-        let params = std::mem::take(&mut self.params);
-        let compiled = child.compile(&definition.columns, Some(&filter), params, None, options);
-        self.params = std::mem::take(&mut child.params);
-        self.unused_inputs = std::mem::take(&mut child.unused_inputs);
-        self.formula_scope = child.formula_scope;
+        let compiled = child.compile(
+            &definition.columns,
+            Some(&definition.correlation),
+            definition.order.as_deref(),
+            options,
+        );
+
         let compiled = compiled?;
+        // A selector exposes its leaf column, including nested selectors. Its
+        // path, however, belongs to the child and cannot address the outer row.
+        if let (Some(choice), [leaf]) = (
+            scalar.filter(|c| c.selects_row()),
+            compiled.plan.columns.as_slice(),
+        ) {
+            let mut selected = leaf.clone();
+            selected.path = None;
+            selected.selected = None;
+            choice.origin.replace(Some(selected));
+        }
+        if definition.source_sql.is_none() {
+            let mut deps = compiled.plan.dependencies.clone();
+            if definition.exists {
+                deps.kind = "exists".into();
+            }
+            self.current.children.push(deps);
+        }
+        self.environment_keys
+            .extend(compiled.plan.environment_keys.iter().cloned());
+        if let Some((mode, row_alias)) = &definition.legacy {
+            if definition.cast.is_some() {
+                return Err(Error::UnsupportedFeature(
+                    "Cast of a row source is not supported for JSON/XML subQueryColumn".into(),
+                ));
+            }
+            return many::legacy_rows(
+                self.table.dialect,
+                mode,
+                row_alias,
+                &compiled.plan,
+                &child.collection_order,
+            );
+        }
+        if let Some(mode) = definition.mode {
+            return mode.render(
+                self.table.dialect,
+                &child.alias_prefix,
+                &compiled.plan.sql,
+                &compiled.projection,
+                &child.collection_order,
+            );
+        }
+        if definition.exists {
+            return Ok(format!("EXISTS  ( {} ) ", compiled.plan.sql));
+        }
         if compiled.projection.len() != 1 {
             return Err(Error::InvalidModel(
                 "A scalar subquery requires exactly one result column".into(),
             ));
         }
-        if self.table.compiler().share_aggregates() {
+        if let Some(cast) = &definition.cast {
+            return Ok(format!(" CAST( ( {} ) AS {cast}) ", compiled.plan.sql));
+        }
+        if definition.source_sql.is_some()
+            && scalar.is_some_and(many::Scalar::selects_row)
+            && definition
+                .columns
+                .strip_prefix('$')
+                .is_some_and(|field| target.columns.contains_key(field))
+        {
+            return Ok(format!(
+                " {} ",
+                many::member_sql(
+                    self.table.dialect,
+                    &compiled.plan.columns,
+                    &compiled.plan.sql
+                )
+            ));
+        }
+        if self.table.compiler().share_aggregates()
+            && !definition.distinct
+            && definition.limit.is_none()
+            && definition.offset.is_none()
+            && !definition.from_method
+        {
             let measure = self.shareable_measure(
                 owner,
                 &owner_alias,
@@ -1133,9 +2002,7 @@ impl<'a> SelectContext<'a> {
             source.maintable_as,
             source.filter
         );
+        self.join_order.push(self.joins.len());
         self.joins.insert(JoinKey::Lateral(id), join);
     }
 }
-
-#[cfg(test)]
-mod projection_tests;

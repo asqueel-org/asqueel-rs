@@ -156,7 +156,7 @@ def selects():
     )
     add(
         "inverse with custom join",
-        columns="$id,@lines.aggr(count() AS cnt)",
+        columns="$id,@lines.aggregate(count() AS cnt)",
         order_by="$id",
     )
     add(
@@ -173,16 +173,16 @@ def selects():
         order_by="$id",
     )
     add(
-        "plain inverse count", columns="$id,@items.aggr(count() AS cnt)", order_by="$id"
+        "plain inverse count", columns="$id,@items.aggregate(count() AS cnt)", order_by="$id"
     )
     add(
         "plain inverse JSON",
-        columns="$id,@items.aggr(to_json($id) AS items)",
+        columns="$id,@items.aggregate(to_json($id) AS items)",
         order_by="$id",
     )
     add(
         "inverse arithmetic",
-        columns="$id,@items.aggr(sum($id+1) AS total)",
+        columns="$id,@items.aggregate(sum($id+1) AS total)",
         order_by="$id",
     )
     add(

@@ -107,8 +107,8 @@ impl Table {
         let dest = Destination::parse(&key)?;
         let query = self
             .compile_query(options, true)?
-            .prepare_arguments(self.dialect, Some(&self.environment));
-        let query = query.for_execution();
+            .prepare_arguments(self.dialect, Some(&self.environment))?;
+        let query = query.for_execution()?;
         let (select, values) = bindings(&query)?;
         let params: Vec<_> = values.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
         let physical = dest.physical_name('p');

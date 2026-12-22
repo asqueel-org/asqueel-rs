@@ -33,7 +33,7 @@ def python_case():
     assert package[4].pop("path") == str(layout)
     assert package[4]["sqlschema"] == "main" and package[4]["sqlprefix"] is False
     shared = AsqueelDb(model)
-    session = shared.session()
+    session = shared.open()
     try:
         session.migrate()
         session.commit()

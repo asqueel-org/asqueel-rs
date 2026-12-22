@@ -23,7 +23,12 @@ fn values_are_bound_and_unsupported_expressions_are_reported() {
         t.select("$unknown", None, None),
         Err(Error::UnknownColumn(_))
     ));
-    assert!(t.select("$name", None, Some("$name SIDEWAYS")).is_err());
+    let expression = t
+        .select("$name", None, Some("length($name) DESC NULLS LAST"))
+        .unwrap();
+    assert!(expression
+        .sql
+        .ends_with(r#"ORDER BY length("t0"."name") DESC NULLS LAST"#));
     assert!(t
         .select("$name", Some(("$name = :x + 1", json!(2))), None)
         .is_err());
@@ -188,10 +193,10 @@ fn declared_formula_resolves_its_own_physical_operand() {
     assert!(
         matches!(invoices.select("$broken", None, None), Err(Error::UnknownColumn(name)) if name == "sales.invoice.missing")
     );
-    assert!(matches!(
-        invoices.select("$other", None, None),
-        Err(Error::Expression(_))
-    ));
+    let other = invoices.select("$other", None, None).unwrap();
+    assert!(other
+        .sql
+        .contains(r#"( "t0"."line total" * 2 + 1 ) AS "other""#));
 }
 
 #[test]
@@ -225,60 +230,39 @@ fn formula_chains_resolve_forward_references_and_reject_cycles() {
 }
 
 #[test]
-fn formula_method_is_lazy_and_scopes_its_attributes_and_bindings_to_each_select() {
-    use std::sync::atomic::{AtomicI64, Ordering};
-
+fn formula_method_is_an_error_and_declared_variables_scope_to_each_select() {
     let source = asqueel::asqueel!(db [packages [package { name: "sales" } [
         table { name: "invoice" } [
             column { name: "amount", sqlname: "net_amount" },
             formulaColumn { name: "adjusted", sql_formula: true, dtype: "I" },
+            formulaColumn { name: "scaled", sql_formula: "$amount * :factor", var_factor: 2, dtype: "I" },
         ],
     ]]])
     .unwrap();
-    let mut invoices = Table::from_source(&source, "sales.invoice").unwrap();
+    let invoices = Table::from_source(&source, "sales.invoice").unwrap();
     assert!(invoices.select("$amount", None, None).is_ok());
-    assert!(
-        matches!(invoices.select("$adjusted", None, None), Err(Error::FormulaMethod {method, ..})
-        if method == "sql_formula_adjusted")
-    );
-
-    let calls = AtomicI64::new(0);
-    invoices
-        .register_formula_method("sql_formula_adjusted", move |attrs| {
-            assert_eq!(attrs["name"], "adjusted");
-            assert_eq!(attrs["dtype"], "I");
-            assert_eq!(attrs["sql_formula"], true);
-            let factor = calls.fetch_add(1, Ordering::SeqCst) + 2;
-            assert!(attrs.insert("var_factor".into(), factor.into()).is_none());
-            Ok("$amount * :factor".into())
-        })
-        .unwrap();
-    for multiplier in [2, 3] {
-        let query = invoices
-            .select(
-                "$adjusted",
-                Some(("$amount = :f1_factor", json!(8))),
-                Some("$adjusted DESC"),
-            )
-            .unwrap();
-        assert_eq!(query.params["f1_factor"], 8);
-        assert_eq!(query.params["_f1_factor"], multiplier);
-        assert_eq!(
-            query
-                .sql
-                .matches(r#"( "t0"."net_amount" * :_f1_factor )"#)
-                .count(),
-            2
-        );
-    }
-
-    invoices
-        .register_formula_method("sql_formula_adjusted", |_| Ok("  ".into()))
-        .unwrap();
+    // Decision host-calls: the core runs no sql_formula_<name>(attr) method.
     assert!(matches!(
         invoices.select("$adjusted", None, None),
-        Err(Error::FormulaMethod { .. })
+        Err(Error::UnsupportedFeature(message))
+            if message == "sales.invoice.adjusted: missing table method sql_formula_adjusted(attr)"
     ));
+    let query = invoices
+        .select(
+            "$scaled",
+            Some(("$amount = :f1_factor", json!(8))),
+            Some("$scaled DESC"),
+        )
+        .unwrap();
+    assert_eq!(query.params["f1_factor"], 8);
+    assert_eq!(query.params["__asq_f1_factor"], 2);
+    assert_eq!(
+        query
+            .sql
+            .matches(r#"( "t0"."net_amount" * :__asq_f1_factor )"#)
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -305,9 +289,11 @@ fn repeated_self_relation_advances_the_alias_and_detects_formula_recursion() {
         person.select("@manager.@missing.name", None, None),
         Err(Error::Relation(_))
     ));
+    // Python _find_relation_alias finds the column node and fails on its
+    // missing joiner (KeyError 'joiner').
     assert!(matches!(
         person.select("@manager.manager.name", None, None),
-        Err(Error::Expression(_))
+        Err(Error::Relation(_))
     ));
 }
 
@@ -325,7 +311,11 @@ fn many_sum_keeps_the_authored_column_when_its_placeholder_name_is_taken() {
     .unwrap();
     let table = Table::from_source(&source, "app.entry").unwrap();
     let query = table
-        .select("$_many_0, @children.aggr(sum($_many_0))", None, Some("$id"))
+        .select(
+            "$_many_0, @children.aggregate(sum($_many_0))",
+            None,
+            Some("$id"),
+        )
         .unwrap();
     assert!(query.sql.contains(r#""t0"."amount" AS "_many_0""#));
     assert!(query.sql.contains(r#"SUM("t0_t0"."amount")"#));
@@ -333,11 +323,14 @@ fn many_sum_keeps_the_authored_column_when_its_placeholder_name_is_taken() {
         .sql
         .contains(r#"WHERE ("t0_t0"."parent_id"="t0"."id")"#));
     assert!(query.params.is_empty());
-    let err = table
-        .select("@children.sum($_many_0)", None, None)
-        .unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "@children.sum(...): many_sum is not available in this release"
-    );
+    let scalar = table.select("@children.sum($_many_0)", None, None).unwrap();
+    assert!(scalar.sql.contains(r#"SUM("t0_t0"."amount")"#));
+    for invalid in [
+        "@children.sum()",
+        "@children.count(*)",
+        "@children.avg($id,$id)",
+        "@children.aggr(count())",
+    ] {
+        assert!(table.select(invalid, None, None).is_err());
+    }
 }

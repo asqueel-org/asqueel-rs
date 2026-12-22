@@ -105,8 +105,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let environment = QueryEnvironment::default();
     let invoice = environment.table(&source, "app.invoice")?;
+    let invoice = if std::env::var("ASQUEEL_RAW_SQL").as_deref() == Ok("1") {
+        invoice.into_raw_sql()
+    } else {
+        invoice
+    };
     let line = environment.table(&source, "app.line")?;
+    let line = if std::env::var("ASQUEEL_RAW_SQL").as_deref() == Ok("1") {
+        line.into_raw_sql()
+    } else {
+        line
+    };
     let customer = environment.table(&source, "app.customer")?;
+    let customer = if std::env::var("ASQUEEL_RAW_SQL").as_deref() == Ok("1") {
+        customer.into_raw_sql()
+    } else {
+        customer
+    };
     let billed = || invoice.sql_query(kw! { columns: "$who AS c" });
     let buyers = || line.sql_query(kw! { columns: "@invoice_id.who AS b" });
     let vendors = || invoice.sql_query(kw! { columns: "$vendor AS v" });

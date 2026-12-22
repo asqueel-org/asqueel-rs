@@ -48,7 +48,10 @@ impl CompiledQuery {
         connection: &Connection,
         map_row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<Vec<T>> {
-        let mut statement = self.for_execution().prepare_bound(connection)?;
+        let mut statement = self
+            .for_execution()
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?
+            .prepare_bound(connection)?;
         statement.raw_query().mapped(map_row).collect()
     }
 
@@ -62,6 +65,21 @@ impl CompiledQuery {
         &self,
         connection: &'db Connection,
     ) -> rusqlite::Result<Statement<'db>> {
+        // Python SQLite _begin: a locked query takes the write reservation
+        // and leaves the transaction open for the caller.
+        if self.for_update.is_some() {
+            if connection.is_autocommit() {
+                connection.execute_batch("BEGIN IMMEDIATE")?;
+            } else {
+                let (Some(table), Some(column)) = (&self.lock_table, &self.lock_column) else {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(
+                        "A locked SQLite query requires a physical table and column".into(),
+                    ));
+                };
+                // Acquire the write reservation without changing rows or ending the transaction.
+                connection.execute(&format!("UPDATE {table} SET {column}={column} WHERE 0"), [])?;
+            }
+        }
         let mut statement = connection.prepare(&self.sql)?;
         for index in 1..=statement.parameter_count() {
             let placeholder = statement.parameter_name(index).unwrap_or("?");

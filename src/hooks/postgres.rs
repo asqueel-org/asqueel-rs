@@ -71,7 +71,7 @@ impl WriteDriver for PostgresDriver {
     }
 }
 
-fn read_scalar(row: &Row, i: usize) -> Result<Value, WriteError> {
+pub(crate) fn read_scalar(row: &Row, i: usize) -> Result<Value, WriteError> {
     let value = match *row.columns()[i].type_() {
         Type::INT2 => Value::from(row.try_get::<_, Option<i16>>(i)?),
         Type::INT4 => Value::from(row.try_get::<_, Option<i32>>(i)?),
