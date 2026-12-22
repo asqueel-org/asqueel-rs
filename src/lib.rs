@@ -671,6 +671,7 @@ pub mod hooks;
 mod postgres_fetch;
 mod query;
 pub mod raw;
+mod record_plan;
 mod relations;
 mod sql_lexer;
 mod sql_parameters;
