@@ -6,7 +6,11 @@ All notable changes to asqueel (Rust) are recorded here. The format follows
 
 ## [Unreleased]
 
-## [0.12.0] — Release candidate
+## [0.12.0] — 2026-12-23
+
+### Model validation
+
+- Reject explicit PostgreSQL `citext` primary keys and relation keys, including virtual relations.
 
 ### Added
 
