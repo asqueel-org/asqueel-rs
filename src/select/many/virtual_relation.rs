@@ -271,9 +271,14 @@ impl<'a> SelectContext<'a> {
         options.policies.ignore_partition = true;
         child.physical_rows = true;
         child.bound_order = Some(order.clone());
-        let plan = child
-            .compile("1", Some(&def.correlation), Some(&order.sql), options)?
-            .plan;
+        let compiled = child.compile("1", Some(&def.correlation), Some(&order.sql), options)?;
+        if let Some(n) = compiled.plan.dependencies.limit {
+            let keyed = self.keyed_source(&child, &compiled).map(|pair| {
+                super::super::shared_sources::slice(pair, &prefix, &compiled.ordering, n)
+            });
+            self.sources.keyed(&compiled.plan.sql, keyed);
+        }
+        let plan = compiled.plan;
         self.current.children.push(plan.dependencies);
         def.source_sql = Some(plan.sql);
         self.environment_keys.extend(plan.environment_keys);

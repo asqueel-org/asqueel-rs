@@ -22,6 +22,7 @@ mod many;
 mod period;
 mod projection_names;
 mod shared_exists;
+mod shared_sources;
 mod virtual_columns;
 mod where_clause;
 
@@ -81,6 +82,8 @@ pub(crate) struct Compiled {
     has_joins: bool,
     has_group: bool,
     has_order: bool,
+    ordering: String,
+    grouping: Option<String>,
 }
 
 /// The FROM placeholder of a derived SELECT, as Python plan.maintable.
@@ -125,6 +128,7 @@ struct SelectContext<'a> {
     physical_rows: bool,
     kind: Kind<'a>,
     composition: bool,
+    sources: shared_sources::Registry,
     measures: IndexMap<String, Measure>,
     measure_ids: Rc<Cell<usize>>,
 }
@@ -187,6 +191,7 @@ impl<'a> SelectContext<'a> {
             physical_rows: false,
             kind: Kind::Root,
             composition: false,
+            sources: Default::default(),
             measures: IndexMap::new(),
             measure_ids: Rc::new(Cell::new(0)),
             current: Default::default(),
@@ -1417,6 +1422,14 @@ impl<'a> SelectContext<'a> {
         } else {
             String::new()
         };
+        let consumer_order = if self.source_sql.is_some()
+            || matches!(self.kind, Kind::Derived(_))
+            || self.physical_rows
+        {
+            order_sql.clone()
+        } else {
+            String::new()
+        };
         let order_sql = if self.table.raw_sql && !result_columns.is_empty() && !order_sql.is_empty()
         {
             projection_names::projected_order(&order_sql, &projection, distinct)?
@@ -1468,6 +1481,23 @@ impl<'a> SelectContext<'a> {
                 &uses,
                 group_sql.is_some() || having_sql.is_some() || for_update.is_some(),
             );
+        }
+        if !self.sources.is_empty() {
+            let enabled = flag_source.is_none()
+                && !count
+                && !aggregate
+                && !numbered
+                && !distinct
+                && !self.collection
+                && !self.physical_rows
+                && group_sql.is_none()
+                && having_sql.is_none()
+                && for_update.is_none()
+                && !outer_sort;
+            let uses = format!("{} {}", projection.join(" "), clauses);
+            let (joins, leaves) = self.sources.lower(dialect, &uses, enabled);
+            self.scalar_sources.extend(joins);
+            replacements.extend(leaves);
         }
         let rendered = if self.physical_rows {
             format!("\"{}0\".*", self.alias_prefix)
@@ -1662,6 +1692,8 @@ impl<'a> SelectContext<'a> {
             has_joins: !self.joins.is_empty(),
             has_group: group_sql.is_some() || having_sql.is_some(),
             has_order,
+            ordering: consumer_order,
+            grouping: group_sql,
             projection,
             filter: filter_sql,
             plan: crate::SelectPlan {
@@ -1879,6 +1911,37 @@ impl<'a> SelectContext<'a> {
                 &compiled.plan,
                 &child.collection_order,
             );
+        }
+        if let Some(source) = &definition.source_sql {
+            if definition.cast.is_none() && !definition.distinct && !compiled.has_group {
+                let pick = scalar.is_some_and(many::Scalar::selects_row);
+                let op = shared_sources::Operation::new(definition.mode, definition.exists, pick);
+                if let Some(op) = op {
+                    let raw = if let Some(mode) = definition.mode {
+                        mode.render(
+                            self.table.dialect,
+                            &child.alias_prefix,
+                            &compiled.plan.sql,
+                            &compiled.projection,
+                            &child.collection_order,
+                        )?
+                    } else if definition.exists {
+                        format!("EXISTS  ( {} ) ", compiled.plan.sql)
+                    } else if pick {
+                        format!(
+                            " {} ",
+                            many::member_sql(
+                                self.table.dialect,
+                                &compiled.plan.columns,
+                                &compiled.plan.sql
+                            )
+                        )
+                    } else {
+                        format!(" ( {} ) ", compiled.plan.sql)
+                    };
+                    return Ok(self.retain_source(source, &child, &compiled, op, raw));
+                }
+            }
         }
         if let Some(mode) = definition.mode {
             return mode.render(

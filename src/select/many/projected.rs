@@ -223,7 +223,9 @@ impl<'a> SelectContext<'a> {
         opts.policies.include_deleted = true;
         opts.policies.include_draft = true;
         opts.policies.ignore_partition = true;
-        let inner = child.compile(columns, Some(&filter), None, opts)?.plan;
+        let compiled = child.compile(columns, Some(&filter), None, opts)?;
+        let mut keyed = self.keyed_source(&child, &compiled);
+        let inner = compiled.plan;
         let derived = Derived::from_child(self.table, target, &inner)?;
         let limit = rel.limit.as_ref().and_then(|v| v.as_u64());
         self.current.many[usage].limit_per_owner = limit;
@@ -299,18 +301,28 @@ impl<'a> SelectContext<'a> {
                 self.correlate(&mut outer, c, (owner, base), &[], active)?;
             }
             outer.bound_order = Some(base_order.clone());
-            let selected = outer
-                .compile(
-                    "*",
-                    condition.take().as_deref(),
-                    Some(&base_order.sql),
-                    SelectOptions {
-                        limit,
-                        composition: true,
-                        ..Default::default()
-                    },
-                )?
-                .plan;
+            let selected = outer.compile(
+                "*",
+                condition.take().as_deref(),
+                Some(&base_order.sql),
+                SelectOptions {
+                    limit,
+                    composition: true,
+                    ..Default::default()
+                },
+            )?;
+            keyed = keyed.and_then(|pair| {
+                if selected.has_joins || !selected.filter.is_empty() {
+                    return None;
+                }
+                Some(super::super::shared_sources::slice(
+                    pair,
+                    &outer.alias_prefix,
+                    &selected.ordering,
+                    limit?,
+                ))
+            });
+            let selected = selected.plan;
             source = selected.sql.replace(DERIVED_FROM, &format!("({source})"));
             self.environment_keys.extend(selected.environment_keys);
             outer = SelectContext::new(
@@ -401,37 +413,45 @@ impl<'a> SelectContext<'a> {
             });
             call.origin.replace(Some(selected));
         }
-        let mut deps = result.plan.dependencies;
+        let mut deps = result.plan.dependencies.clone();
         deps.inputs.push(inner.dependencies);
         self.current.children.push(deps);
-        self.environment_keys.extend(result.plan.environment_keys);
+        self.environment_keys
+            .extend(result.plan.environment_keys.iter().cloned());
         let sql = result
             .plan
             .sql
             .replace(DERIVED_FROM, &format!("({source})"));
-        if let Some(mode) = read.mode {
-            return mode.render(
+        self.sources.keyed(&source, keyed);
+        let op = super::super::shared_sources::Operation::new(
+            read.mode,
+            read.exists,
+            read.spec.is_some(),
+        );
+        let raw = if let Some(mode) = read.mode {
+            mode.render(
                 self.table.dialect,
                 &outer.alias_prefix,
                 &sql,
                 &result.projection,
                 &outer.collection_order,
-            );
-        }
-        if read.exists {
-            return Ok(format!("EXISTS ( {sql} )"));
-        }
-        if result.projection.len() != 1 {
+            )?
+        } else if read.exists {
+            format!("EXISTS ( {sql} )")
+        } else if result.projection.len() != 1 {
             return Err(invalid());
-        }
-        if read.spec.is_some() && !rel.one_one && limit != Some(1) && read.columns.starts_with('$')
+        } else if read.spec.is_some()
+            && !rel.one_one
+            && limit != Some(1)
+            && read.columns.starts_with('$')
         {
-            return Ok(super::member_sql(
-                self.table.dialect,
-                &result.plan.columns,
-                &sql,
-            ));
-        }
-        Ok(format!("( {sql} )"))
+            super::member_sql(self.table.dialect, &result.plan.columns, &sql)
+        } else {
+            format!("( {sql} )")
+        };
+        Ok(match op {
+            Some(op) => self.retain_source(&source, &outer, &result, op, raw),
+            None => raw,
+        })
     }
 }
