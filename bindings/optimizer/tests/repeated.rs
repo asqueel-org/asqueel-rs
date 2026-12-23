@@ -20,3 +20,19 @@ fn require_exact_and_deterministic_inputs() {
         assert_eq!(inspect_candidate(&s).unwrap()["rule"], "unchanged");
     }
 }
+
+#[test]
+fn ranked_group_keeps_equality_and_distinct_bindings() {
+    let win="(SELECT c.k AS k FROM child c WHERE c.pid=p.id AND c.v>=:a GROUP BY c.k ORDER BY SUM(c.v) DESC,c.k LIMIT 1)";
+    let units =
+        format!("(SELECT SUM(c.u) AS u FROM child c WHERE c.pid=p.id AND c.v>=:b AND c.k={win})");
+    let sql=format!("SELECT p.id AS id,{win} AS k,{units} AS u FROM parent p WHERE {units}>0 ORDER BY {units} DESC,p.id");
+    let plan = inspect_candidate(&sql).unwrap();
+    let after = plan["after"]["sql"].as_str().unwrap();
+    assert_eq!(after.matches("LIMIT 1").count(), 1);
+    assert!(after.contains(":a") && after.contains(":b") && after.contains("c.k = __asql_pick.k"));
+    assert_eq!(
+        inspect_candidate(&sql.replacen(":a", ":x", 1)).unwrap()["rule"],
+        "unchanged"
+    );
+}

@@ -30,6 +30,7 @@ struct Source {
 enum Output {
     Column(String),
     Next(Box<Row>),
+    Measure(String),
 }
 
 #[derive(Clone)]
@@ -47,6 +48,7 @@ struct Use {
 pub(super) struct Registry {
     lookups: BTreeMap<usize, Lookup>,
     reads: Vec<Use>,
+    measures: Vec<String>,
 }
 
 impl Row {
@@ -84,6 +86,13 @@ impl Row {
         let (expr, _) = split_alias(column).ok()?;
         let output = if plain_column(expr) {
             Output::Column(expr.into())
+        } else if child
+            .direct
+            .measures
+            .iter()
+            .any(|m| m.trim() == expr.trim())
+        {
+            Output::Measure(expr.into())
         } else {
             let [use_] = child.direct.reads.as_slice() else {
                 return None;
@@ -124,6 +133,24 @@ impl Lookup {
 }
 
 impl Registry {
+    pub(super) fn record_measure(&mut self, plan: &Compiled) {
+        let [col] = plan.projection.as_slice() else {
+            return;
+        };
+        let Ok((expr, _)) = split_alias(col) else {
+            return;
+        };
+        if plan.has_joins || plan.has_order || plan.has_group || !stable(&plan.filter) {
+            return;
+        }
+        if ["SUM(", "AVG(", "COUNT(", "MIN(", "MAX("].iter().any(|op| {
+            expr.strip_prefix(op)
+                .and_then(|v| v.strip_suffix(')'))
+                .is_some_and(|arg| arg == "*" || plain_column(arg))
+        }) {
+            self.measures.push(format!("( {} )", plan.plan.sql));
+        }
+    }
     pub(super) fn lookup(
         &mut self,
         n: usize,
@@ -230,6 +257,12 @@ impl Plan {
         }
         match &row.output {
             Output::Column(expr) => rebind(expr, &scope),
+            // An absent winner yields NULL even for a nested COUNT.
+            Output::Measure(expr) => format!(
+                "CASE WHEN {name}.{} IS NOT NULL THEN {} END",
+                src.key,
+                rebind(expr, &scope)
+            ),
             Output::Next(child) => self.project(d, child, &scope),
         }
     }

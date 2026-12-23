@@ -143,6 +143,8 @@ pub fn inspect_plan(sql: &str, keys: &Keys, plan: Plan) -> Option<serde_json::Va
         (kind, s)
     } else if let Some(s) = repeated::candidate(&before) {
         ("repeated_measures", s)
+    } else if let Some(s) = repeated::group_candidate(&before) {
+        ("ranked_measures", s)
     } else if let Some(s) = projected_exists_candidate(sql) {
         ("projected_exists", s)
     } else {

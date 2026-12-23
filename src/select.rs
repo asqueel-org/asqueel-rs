@@ -2046,6 +2046,15 @@ impl<'a> SelectContext<'a> {
                 )
             ));
         }
+        if self.table.raw_sql
+            && matches!(self.kind, Kind::Child)
+            && scalar.is_some()
+            && definition.source_sql.is_none()
+            && definition.limit.is_none()
+            && definition.offset.is_none()
+        {
+            self.direct.record_measure(&compiled);
+        }
         if self.table.compiler().share_aggregates()
             && !definition.distinct
             && definition.limit.is_none()
