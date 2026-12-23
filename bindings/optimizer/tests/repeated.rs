@@ -36,3 +36,13 @@ fn ranked_group_keeps_equality_and_distinct_bindings() {
         "unchanged"
     );
 }
+
+#[test]
+fn ranked_detail_allows_projection_pruning_on_views() {
+    let win="(SELECT c.k AS k FROM child c WHERE c.pid=p.id GROUP BY c.k ORDER BY SUM(c.score) DESC,c.k LIMIT 1)";
+    let sql=format!("SELECT p.id AS id,{win} AS k,(SELECT SUM(c.u) AS u FROM child c WHERE c.pid=p.id AND c.k={win}) AS u FROM parent p ORDER BY p.id");
+    let plan = inspect_candidate(&sql).unwrap();
+    let after = plan["after"]["sql"].as_str().unwrap();
+    assert!(after.contains("AS NOT MATERIALIZED"));
+    assert_eq!(after.matches("LIMIT 1").count(), 1);
+}

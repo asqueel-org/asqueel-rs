@@ -300,8 +300,8 @@ fn ranked(q: &Query) -> Option<String> {
     if measures.is_empty() {
         return None;
     }
-    let materialized = same && threshold.is_none();
-    let result = if materialized {
+    let common_detail = same && threshold.is_none();
+    let result = if common_detail {
         "__asql_values"
     } else {
         "__asql_pick"
@@ -309,9 +309,10 @@ fn ranked(q: &Query) -> Option<String> {
     for (idx, alias) in winners {
         projections[idx] = format!("{result}.k AS {alias}");
     }
-    let rel = if materialized {
-        // Materialize the eligible detail once. Aggregate only the winning
-        // group and retain SQL equality for NULL keys, including COUNT(*).
+    let rel = if common_detail {
+        // Inline both references so PostgreSQL prunes unused view columns.
+        // Materializing alias.* can divide by zero on a losing group.
+        // The winner is shared and the measures run only for its key.
         let TableFactor::Table { alias: Some(a), .. } = &table.relation else {
             return None;
         };
@@ -325,7 +326,7 @@ fn ranked(q: &Query) -> Option<String> {
             .collect::<Vec<_>>()
             .join(", ");
         let a = &a.name;
-        format!("LEFT JOIN LATERAL (WITH __asql_filtered AS MATERIALIZED (SELECT {a}.* FROM {table} WHERE {corr}) SELECT __asql_pick.k, __asql_totals.* FROM (SELECT (SELECT {key} FROM __asql_filtered AS {a} GROUP BY {key} {order} LIMIT 1) AS k) AS __asql_pick CROSS JOIN LATERAL (SELECT {fields} FROM __asql_filtered AS {a} WHERE {key} = __asql_pick.k) AS __asql_totals) AS __asql_values ON true")
+        format!("LEFT JOIN LATERAL (WITH __asql_filtered AS NOT MATERIALIZED (SELECT {a}.* FROM {table} WHERE {corr}) SELECT __asql_pick.k, __asql_totals.* FROM (SELECT (SELECT {key} FROM __asql_filtered AS {a} GROUP BY {key} {order} LIMIT 1) AS k) AS __asql_pick CROSS JOIN LATERAL (SELECT {fields} FROM __asql_filtered AS {a} WHERE {key} = __asql_pick.k) AS __asql_totals) AS __asql_values ON true")
     } else {
         let fields = measures
             .iter()
