@@ -242,17 +242,23 @@ impl RawCompiler {
         }
         for step in &steps {
             if let Step::Table { table, .. } | Step::Search { table, .. } = step {
-                let t = match self.tables.entry(table.clone()) {
-                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(e) => {
-                        let t = Table::from_source(&self.source, e.key())?.into_raw_sql();
-                        let t = match &self.application {
-                            Some(inputs) => t.with_application_inputs(inputs.clone())?,
-                            None => t,
-                        };
-                        e.insert(t)
-                    }
-                };
+                let t =
+                    match self.tables.entry(table.clone()) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            let mut t = Table::from_source(&self.source, e.key())?.into_raw_sql();
+                            if let Some(edits) = self.source.get_node("db").and_then(|db| {
+                                crate::declaration::attr(db, "_asql_live_conditions")
+                            }) {
+                                t.relations.apply_conditions(edits)?;
+                            }
+                            let t = match &self.application {
+                                Some(inputs) => t.with_application_inputs(inputs.clone())?,
+                                None => t,
+                            };
+                            e.insert(t)
+                        }
+                    };
                 t.environment = env.clone();
             }
         }
