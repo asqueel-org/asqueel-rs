@@ -6,6 +6,8 @@ All notable changes to asqueel (Rust) are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] — Release candidate
+
 ### Added
 
 - Shared native read compiler, raw ABI, Parol expression parser and PostgreSQL optimizer.

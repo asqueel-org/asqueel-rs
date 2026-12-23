@@ -45,8 +45,8 @@ def call(command, data):
     return json.loads(subprocess.check_output(command, input=json.dumps(data).encode()))
 
 
-def python_plans(config, requests, fixture):
-    shared = AsqueelDb(config, read_compiler="rust_raw")
+def python_plans(config, requests, fixture, **options):
+    shared = AsqueelDb(config, **options)
     results = []
     try:
         with (
@@ -162,7 +162,13 @@ def main():
     data = {"source": cfg.source.to_tytx(), "cases": requests}
     rust = call([BIN / ("examples/postgres" if PG else "examples/sqlite")], data)
     plans = call([BIN / "asqueel-raw"], data)
-    python_calls, python = python_plans(cfg, requests, fixture)
+    python_calls, python = python_plans(cfg, requests, fixture, read_compiler="rust_raw")
+    default_calls, default = python_plans(recipe(), requests, fixture)
+    assert default_calls == len(cases)
+    for case, raw, native in zip(cases, python, default, strict=True):
+        for key in ("rows", "columns", "names"):
+            assert native[key] == raw[key], (case["name"], key, native, raw)
+    print(f"Rust default and raw agree on {default_calls} reads")
     reference = reference_python(requests, fixture)
     node = call([os.getenv("JS_RUNTIME", "node"), ROOT / "asqueel-js/test/rust-raw.mjs"], requests)
     assert python_calls == node["calls"] == len(cases)
