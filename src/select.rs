@@ -1334,9 +1334,14 @@ impl<'a> SelectContext<'a> {
             };
             let resolved = references.substitute(&column, true)?;
             if let Some(sign) = required {
-                if let Some(literal) =
-                    direct_exists::literal(&resolved, &filter_sql, sign, dialect)?
-                {
+                if let Some(literal) = direct_exists::literal(
+                    &column,
+                    &filter_sql,
+                    sign,
+                    dialect,
+                    &calls,
+                    &references,
+                )? {
                     constants.push((projection.len(), literal));
                 }
             }

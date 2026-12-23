@@ -1,5 +1,5 @@
 //! Propagate a mandatory EXISTS into scalar result slots of this SELECT only.
-use super::{split_alias, Error};
+use super::{many::Scalar, split_alias, BTreeMap, Error, FieldReferences};
 use crate::asql_grammar::{Kind, Node};
 use crate::Dialect;
 use regex::Regex;
@@ -35,6 +35,9 @@ fn implied(filter: &str, operand: &str, required: bool) -> bool {
         // reject calls, subselects, comments and quoted function names.
         Regex::new(r#"(?x)^EXISTS\s*\(\s*SELECT\s+1\s+(?:AS\s+"_1"\s+)?FROM\s+(?:"\w+"\.)?"\w+"\s+AS\s+"\w+"\s+WHERE\s+(?:\s|\(|\)|AND\b|OR\b|[=<>!]|"\w+"\."\w+"|:\w+|\d+)+\)$"#).unwrap()
     });
+    // A qualified function such as "pg_catalog"."random"() can use the
+    // same identifier tokens as a column. Never fold a call through it.
+    static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""\s*\("#).unwrap());
     static TAIL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)^(?:AND\s+"\w+"\."\w+"\s*(?:=|<>|!=|<=?|>=?)\s*(?:\d+|:\w+)\s*)*$"#)
             .unwrap()
@@ -50,6 +53,7 @@ fn implied(filter: &str, operand: &str, required: bool) -> bool {
             .strip_prefix(operand)
             .is_some_and(|tail| TAIL.is_match(tail.trim()))
         && SIMPLE.is_match(operand)
+        && !CALL.is_match(operand)
 }
 
 pub(super) fn literal(
@@ -57,11 +61,25 @@ pub(super) fn literal(
     filter: &str,
     required: bool,
     dialect: Dialect,
+    calls: &BTreeMap<String, Scalar>,
+    references: &FieldReferences,
 ) -> Result<Option<String>, Error> {
     let (expr, Some(alias)) = split_alias(column)? else {
         return Ok(None);
     };
-    let (operand, sign) = positive(expr);
+    // The projected expression must itself be one lowered relation call.
+    // SQL that merely starts with EXISTS may have a different truth table.
+    let (slot, sign) = positive(expr);
+    let Some(token) = slot.strip_prefix('$') else {
+        return Ok(None);
+    };
+    if !calls.get(token).is_some_and(Scalar::is_exists) {
+        return Ok(None);
+    }
+    let Some(operand) = references.resolved.get(token) else {
+        return Ok(None);
+    };
+    let operand = operand.trim();
     if !operand.starts_with("EXISTS") || !implied(filter, operand, required) {
         return Ok(None);
     }
@@ -102,6 +120,8 @@ mod tests {
         assert!(implied(&format!(r#"(NOT {e} AND "c"."id">1)"#), e, false));
         assert!(!implied(&format!("({e} OR 1=1)"), e, true));
         assert!(!implied(e, &e.replace(":min", ":max"), true));
+        let qualified = e.replace(":min", r#""pg_catalog"."random" ()"#);
+        assert!(!implied(&qualified, &qualified, true));
         let volatile = e.replace(":min", "random()");
         assert!(!implied(&volatile, &volatile, true));
     }

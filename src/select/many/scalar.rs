@@ -67,6 +67,10 @@ impl Scalar {
         Ok(())
     }
 
+    pub(in crate::select) fn is_exists(&self) -> bool {
+        self.predicate.is_some()
+    }
+
     pub(in crate::select) fn selects_row(&self) -> bool {
         self.choice.is_some()
     }
