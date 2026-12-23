@@ -75,7 +75,12 @@ fn restrict_global_measures_to_selected_keys() {
     let r = inspect_plan(&format!("{sql} LIMIT 2"), &keys, Plan::Auto).unwrap();
     assert_eq!(r["rule"], "grouped_measures");
     let s = r["after"]["sql"].as_str().unwrap();
-    assert!(s.contains("i.cid IN (SELECT c.id FROM app.customers AS c WHERE c.id >= :start ORDER BY c.id LIMIT 2)"),"{s}");
+    assert!(
+        s.replace("app.customers AS c", "app.customers c").contains(
+            "i.cid IN (SELECT c.id FROM app.customers c WHERE c.id >= :start ORDER BY c.id LIMIT 2)"
+        ),
+        "{s}"
+    );
     let r = inspect_plan(&sql, &keys, Plan::Lateral).unwrap();
     assert_eq!(r["rule"], "lateral_measures");
     assert!(!r["after"]["sql"].as_str().unwrap().contains(" IN (SELECT"));
