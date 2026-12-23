@@ -225,9 +225,7 @@ impl SelectContext<'_> {
                 format!("{fk} IN (SELECT {owner} FROM {owners} AS {alias}\0eligible_owners\0)");
         }
         if let Some(extra) = edge.get(3) {
-            if plan.grouping.is_none() {
-                return None;
-            }
+            plan.grouping.as_ref()?;
             predicate += &format!(" AND {}", extra.as_str());
         }
         let projection = if child.physical_rows {
