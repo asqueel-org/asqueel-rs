@@ -95,7 +95,7 @@ impl SelectContext<'_> {
         {
             return original;
         }
-        let mut fields = Vec::new();
+        let mut fields: Vec<(String, String)> = Vec::new();
         for col in &plan.projection {
             let Ok((expr, name)) = split_alias(col) else {
                 return original;
@@ -122,6 +122,29 @@ impl SelectContext<'_> {
         {
             return original;
         }
+        // A computed MAX has no physical output column of its own. For
+        // physical slices resolve its argument against the child model, never
+        // against a projected query whose aliases can shadow physical names.
+        let expr: &str = &fields[0].0;
+        let argument = expr
+            .strip_prefix("MAX(")
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(expr);
+        let physical = child.source_sql.as_ref().and_then(|_| {
+            let col = argument.strip_prefix(&format!("\"{}0\".", child.alias_prefix))?;
+            let (logical, _) = child
+                .root
+                .columns
+                .iter()
+                .find(|(_, physical)| crate::ident(physical).as_deref().ok() == Some(col))?;
+            child.root.dtypes.get(logical).map(String::as_str)
+        });
+        let dtype = physical.or_else(|| plan.plan.columns.first()?.dtype.as_deref());
+        if op == Operation::Pick
+            && matches!(dtype, Some("B" | "X" | "J" | "JS" | "VEC" | "TSV" | "U"))
+        {
+            return original;
+        }
         let key = (source.to_owned(), format!("\"{}0\"", child.alias_prefix));
         let id = self.next_measure_id();
         let token = format!(
@@ -135,7 +158,7 @@ impl SelectContext<'_> {
         self.sources.groups.entry(key).or_default().push(Consumer {
             token: token.clone(),
             original,
-            integer:matches!(plan.plan.columns.as_slice(),[c] if matches!(c.dtype.as_deref(),Some("I"|"L"))),
+            integer: matches!(dtype, Some("I" | "L")),
             op,
             fields,
             predicate: plan.filter.clone(),
