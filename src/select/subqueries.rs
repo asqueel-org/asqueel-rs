@@ -42,6 +42,7 @@ pub(super) struct OwnerScope {
 
 #[derive(Default)]
 pub(super) struct SubqueryDefinition {
+    pub pivot: bool,
     pub selected_order: Option<super::many::SelectedOrder>,
     pub projection: Option<super::many::RetainedProjection>,
     pub source_sql: Option<String>,
@@ -327,6 +328,7 @@ impl SubqueryDefinition {
         let exclude_deleted = boolean("exclude_logical_deleted", false)?;
         let partition = !boolean("ignore_partition", true)?;
         Ok(Self {
+            pivot: false,
             source_sql: None,
             selected_order: None,
             projection: None,

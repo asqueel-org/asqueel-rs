@@ -16,6 +16,8 @@ mod legacy;
 pub(crate) mod search;
 use legacy::{projection_columns, split_alias, split_sql, terms, FieldReferences};
 use projection_names::{path_name, MeasureName};
+mod buckets;
+mod direct_rows;
 mod in_range;
 mod macros;
 mod many;
@@ -128,6 +130,8 @@ struct SelectContext<'a> {
     physical_rows: bool,
     kind: Kind<'a>,
     composition: bool,
+    buckets: buckets::Buckets,
+    direct: direct_rows::Registry,
     sources: shared_sources::Registry,
     measures: IndexMap<String, Measure>,
     measure_ids: Rc<Cell<usize>>,
@@ -191,6 +195,8 @@ impl<'a> SelectContext<'a> {
             physical_rows: false,
             kind: Kind::Root,
             composition: false,
+            buckets: Default::default(),
+            direct: Default::default(),
             sources: Default::default(),
             measures: IndexMap::new(),
             measure_ids: Rc::new(Cell::new(0)),
@@ -409,6 +415,19 @@ impl<'a> SelectContext<'a> {
                 .collect::<Vec<_>>()
                 .join(" AND ")
         };
+        if matches!(self.kind, Kind::Child)
+            && children.is_empty()
+            && !node.insensitive
+            && target_table.physical_keys.as_slice() == [target_column.as_str()]
+        {
+            self.direct.lookup(
+                alias,
+                target_table.qualified_name()?,
+                adapted_alias.clone(),
+                condition.clone(),
+                target_table.column(target_column)?,
+            );
+        }
         let mut source = format!("{} AS {adapted_alias}", target_table.qualified_name()?);
         if !children.is_empty() {
             source = format!("({} {})", source, children.join(" "));
@@ -1422,7 +1441,8 @@ impl<'a> SelectContext<'a> {
         } else {
             String::new()
         };
-        let consumer_order = if self.source_sql.is_some()
+        let consumer_order = if matches!(self.kind, Kind::Child)
+            || self.source_sql.is_some()
             || matches!(self.kind, Kind::Derived(_))
             || self.physical_rows
         {
@@ -1484,7 +1504,7 @@ impl<'a> SelectContext<'a> {
                 group_sql.is_some() || having_sql.is_some() || for_update.is_some(),
             );
         }
-        if !self.sources.is_empty() {
+        if !self.sources.is_empty() || self.direct.has_reads() || !self.buckets.is_empty() {
             let enabled = flag_source.is_none()
                 && !count
                 && !aggregate
@@ -1497,6 +1517,16 @@ impl<'a> SelectContext<'a> {
                 && for_update.is_none()
                 && !outer_sort;
             let uses = format!("{} {}", projection.join(" "), clauses);
+            let (joins, leaves) = self.direct.lower(
+                dialect,
+                &uses,
+                enabled && !self.joins.values().any(|j| j.contains('\0')),
+            );
+            self.scalar_sources.extend(joins);
+            replacements.extend(leaves);
+            let (joins, leaves) = self.buckets.lower(dialect, &uses, enabled);
+            self.scalar_sources.extend(joins);
+            replacements.extend(leaves);
             let (joins, leaves) = self.sources.lower(dialect, &uses, enabled);
             self.scalar_sources.extend(joins);
             replacements.extend(leaves);
@@ -1912,6 +1942,11 @@ impl<'a> SelectContext<'a> {
         }
         self.environment_keys
             .extend(compiled.plan.environment_keys.iter().cloned());
+        if self.table.raw_sql && definition.pivot {
+            if let Some(token) = self.bucket(&child, &compiled) {
+                return Ok(token);
+            }
+        }
         if let Some((mode, row_alias)) = &definition.legacy {
             if definition.cast.is_some() {
                 return Err(Error::UnsupportedFeature(
@@ -1925,6 +1960,24 @@ impl<'a> SelectContext<'a> {
                 &compiled.plan,
                 &child.collection_order,
             );
+        }
+        if self.table.raw_sql
+            && definition.source_sql.is_none()
+            && definition.cast.is_none()
+            && definition.mode.is_none()
+            && !definition.exists
+            && !definition.distinct
+            && definition.offset.is_none()
+            && definition.limit == Some(1)
+            && scalar.is_some_and(many::Scalar::selects_row)
+        {
+            if let Some(row) = direct_rows::Row::capture(&child, &compiled) {
+                let raw = format!(" ( {} ) ", compiled.plan.sql);
+                let token = format!("(\0pick{}\0)", self.next_measure_id());
+                return Ok(self
+                    .direct
+                    .retain(row, raw, token, matches!(self.kind, Kind::Child)));
+            }
         }
         if let Some(source) = &definition.source_sql {
             if definition.cast.is_none() && !definition.distinct && !compiled.has_group {

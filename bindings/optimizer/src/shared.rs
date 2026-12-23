@@ -190,7 +190,9 @@ pub(super) fn candidate(q: &Query, catalog: &super::Keys, plan: super::Plan) -> 
         let mut atoms = vec![];
         terms(w, &mut atoms);
         for e in atoms {
-            let (l, r) = pair(e, Op::GtEq).or_else(|| pair(e, Op::Eq))?;
+            let (l, r) = pair(e, Op::GtEq)
+                .or_else(|| pair(e, Op::Eq))
+                .or_else(|| pair(e, Op::LtEq))?;
             if !param(r) {
                 return None;
             }
@@ -237,7 +239,12 @@ pub(super) fn candidate(q: &Query, catalog: &super::Keys, plan: super::Plan) -> 
             limit: Some(n),
             offset: None,
             limit_by,
-        }) if number(n) && limit_by.is_empty() && sorted => format!(" LIMIT {n}"),
+        }) if number(n)
+            && limit_by.is_empty()
+            && (sorted || matches!(kind, Strategy::Threshold { .. })) =>
+        {
+            format!(" LIMIT {n}")
+        }
         None => String::new(),
         _ => return None,
     };
@@ -252,6 +259,9 @@ pub(super) fn candidate(q: &Query, catalog: &super::Keys, plan: super::Plan) -> 
         .join(", ");
     let local = !owner_filters.is_empty();
     let join = match kind {
+        Strategy::Threshold { field, avg } if local || !limit.is_empty() => {
+            format!("LATERAL (SELECT {measures} FROM {child} WHERE {ik} = {ok} AND {field} > (SELECT {avg} FROM {child} WHERE {ik} = {ok})) AS __asql_m ON true")
+        }
         Strategy::Ranking if !(ranked && sorted) => return None,
         Strategy::Range | Strategy::Ranking
             if (kind == Strategy::Range && local)

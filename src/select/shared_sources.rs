@@ -43,7 +43,7 @@ pub(super) struct Registry {
 
 // Volatility and exceptions matter even if two callers render identical SQL.
 // Admit plain keys, comparison parameters and a closed set of aggregates.
-fn stable(sql: &str) -> bool {
+pub(super) fn stable(sql: &str) -> bool {
     static CALL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"(?i)([a-z_][a-z_0-9]*|"[^"]+")\s*\("#).unwrap());
     !sql.contains(['\'', ';', '/', '%', '\0', '$'])
@@ -268,7 +268,7 @@ impl Registry {
     }
 }
 
-fn lateral(d: Dialect, sql: String, name: &str) -> String {
+pub(super) fn lateral(d: Dialect, sql: String, name: &str) -> String {
     match d {
         Dialect::Mssql => format!("\n OUTER APPLY ({sql}) AS {name}"),
         _ => format!("\n LEFT JOIN LATERAL ({sql}) AS {name} ON TRUE"),
@@ -348,7 +348,7 @@ fn chosen(
     Some((lateral(d, sql, name), values))
 }
 
-fn plain_column(expr: &str) -> bool {
+pub(super) fn plain_column(expr: &str) -> bool {
     static FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^"\w+"\."\w+"$"#).unwrap());
     FIELD.is_match(expr)
 }

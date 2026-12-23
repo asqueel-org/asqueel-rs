@@ -130,6 +130,7 @@ impl SelectContext<'_> {
         }
         let target = self.table.relation_target(&source.table)?;
         let definition = SubqueryDefinition {
+            pivot: bucket.is_some(),
             columns: aggregate.columns.clone(),
             projection: Some(aggregate.projection.clone()),
             mode: aggregate.mode,

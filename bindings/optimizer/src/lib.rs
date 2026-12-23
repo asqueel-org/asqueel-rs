@@ -115,6 +115,7 @@ pub fn projected_exists_candidate(sql: &str) -> Option<String> {
 
 mod aggregates;
 mod registry;
+mod repeated;
 mod shared;
 mod strategy;
 pub use registry::Keys;
@@ -140,6 +141,8 @@ pub fn inspect_plan(sql: &str, keys: &Keys, plan: Plan) -> Option<serde_json::Va
         ("shared_measures", s)
     } else if let Some((kind, s)) = aggregates::candidate(&before, keys, plan) {
         (kind, s)
+    } else if let Some(s) = repeated::candidate(&before) {
+        ("repeated_measures", s)
     } else if let Some(s) = projected_exists_candidate(sql) {
         ("projected_exists", s)
     } else {
