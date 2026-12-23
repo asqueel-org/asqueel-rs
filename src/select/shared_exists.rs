@@ -90,6 +90,7 @@ impl SelectContext<'_> {
         let mssql = dialect == Dialect::Mssql;
         let base = format!(r#""{}0""#, self.alias_prefix);
         let mut fields = Vec::new();
+        let mut grouped_inputs = vec![];
         let mut flags: Vec<(&str, String)> = Vec::new();
         let mut symbols = FieldReferences::new(vec![]).raw(true);
         // Only bare parent columns can cross this projection boundary.
@@ -177,6 +178,7 @@ impl SelectContext<'_> {
                     value.to_owned()
                 };
                 fields.push(format!(r#"{scalar} AS "{name}""#));
+                grouped_inputs.push((&req.calls[token], value, name));
                 flags.push((value, reference.clone()));
                 reference
             };
@@ -218,6 +220,13 @@ impl SelectContext<'_> {
         } else {
             format!("\nWHERE {}", inner.join(" AND "))
         };
+        if !ranked && !req.paged {
+            if let Some((join, outputs)) = self.grouped_flags(&grouped_inputs, &base, &inner) {
+                fields.truncate(fields.len() - outputs.len());
+                fields.extend(outputs);
+                clauses.insert_str(0, &join);
+            }
+        }
         clauses.push_str(match dialect {
             Dialect::Postgres => " OFFSET 0",
             Dialect::Sqlite => " LIMIT -1 OFFSET 0",

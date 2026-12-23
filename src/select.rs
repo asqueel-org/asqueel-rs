@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 pub(crate) mod dependencies;
 mod dialects;
 mod direct_exists;
+mod grouped_exists;
 mod legacy;
 pub(crate) mod search;
 use legacy::{projection_columns, split_alias, split_sql, terms, FieldReferences};
