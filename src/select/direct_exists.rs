@@ -20,7 +20,7 @@ pub(super) fn required(text: &str, predicate: &Node) -> Option<bool> {
     }
 }
 
-fn positive(expr: &str) -> (&str, bool) {
+pub(super) fn positive(expr: &str) -> (&str, bool) {
     match expr.split_once(char::is_whitespace) {
         Some((word, rest)) if word.eq_ignore_ascii_case("NOT") => (rest.trim_start(), false),
         _ => (expr, true),
@@ -29,7 +29,7 @@ fn positive(expr: &str) -> (&str, bool) {
 
 /// Compare complete resolved operands, including correlation, virtual filters
 /// and parameter names. Never compare the current values of two bindings.
-fn implied(filter: &str, operand: &str, required: bool) -> bool {
+pub(super) fn stable(operand: &str) -> bool {
     static SIMPLE: LazyLock<Regex> = LazyLock::new(|| {
         // Only generated SELECT 1 and simple column comparisons. In particular
         // reject calls, subselects, comments and quoted function names.
@@ -38,6 +38,10 @@ fn implied(filter: &str, operand: &str, required: bool) -> bool {
     // A qualified function such as "pg_catalog"."random"() can use the
     // same identifier tokens as a column. Never fold a call through it.
     static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""\s*\("#).unwrap());
+    SIMPLE.is_match(operand) && !CALL.is_match(operand)
+}
+
+fn implied(filter: &str, operand: &str, required: bool) -> bool {
     static TAIL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)^(?:AND\s+"\w+"\."\w+"\s*(?:=|<>|!=|<=?|>=?)\s*(?:\d+|:\w+)\s*)*$"#)
             .unwrap()
@@ -52,8 +56,7 @@ fn implied(filter: &str, operand: &str, required: bool) -> bool {
         && test
             .strip_prefix(operand)
             .is_some_and(|tail| TAIL.is_match(tail.trim()))
-        && SIMPLE.is_match(operand)
-        && !CALL.is_match(operand)
+        && stable(operand)
 }
 
 pub(super) fn literal(

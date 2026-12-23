@@ -20,6 +20,7 @@ mod macros;
 mod many;
 mod period;
 mod projection_names;
+mod shared_exists;
 mod virtual_columns;
 mod where_clause;
 
@@ -1271,6 +1272,25 @@ impl<'a> SelectContext<'a> {
             } else {
                 None
             };
+        let consider_flags = self.table.raw_sql
+            && !aggregate
+            && !count
+            && !numbered
+            && !self.collection
+            && !self.physical_rows
+            && self.joins.is_empty()
+            && self.scalar_sources.is_empty()
+            && self.measures.is_empty()
+            && bits.is_empty()
+            && !matches!(self.kind, Kind::Child)
+            && for_update.is_none()
+            && having.is_none()
+            && group.is_none()
+            && calls.values().any(many::Scalar::is_exists)
+            && filter
+                .as_ref()
+                .is_some_and(|s| s.to_ascii_uppercase().contains("OR"));
+        let mut slots = Vec::new();
         let mut constants = Vec::new();
         for column in projection_columns(&columns, ident, &names, self.table.raw_sql)? {
             let parts = split_sql(&column, " AS ")?;
@@ -1345,6 +1365,9 @@ impl<'a> SelectContext<'a> {
                     constants.push((projection.len(), literal));
                 }
             }
+            if consider_flags {
+                slots.push(column);
+            }
             projection.push(if dialect == crate::Dialect::Mssql {
                 dialects::project(dialects::conditions(resolved, &bits, false))?
             } else {
@@ -1409,6 +1432,24 @@ impl<'a> SelectContext<'a> {
             &projection,
             distinct && self.table.raw_sql,
         )?;
+        let shared = if consider_flags && !outer_sort && !result_columns.is_empty() {
+            self.share_exists(shared_exists::Request {
+                columns: &slots,
+                filter: filter.as_deref().unwrap_or_default(),
+                order: &order_sql,
+                paged: limit.is_some() || offset.is_some(),
+                calls: &calls,
+                references: &references,
+            })
+        } else {
+            None
+        };
+        let flag_source = shared.map(|plan| {
+            projection = plan.projection;
+            filter_sql = plan.filter;
+            clauses = format!("\nWHERE {filter_sql}");
+            plan.source
+        });
         let has_order = !order_sql.is_empty();
         if has_order && !outer_sort {
             clauses.push_str(&format!("\nORDER BY {order_sql}"));
@@ -1436,7 +1477,16 @@ impl<'a> SelectContext<'a> {
         // physical rows first, then count them. Keep pagination on the count
         // result, exactly as for count() without a lock.
         let locked_count = count && for_update.is_some() && dialect == crate::Dialect::Postgres;
-        let mut sql = if locked_count {
+        let mut sql = if let Some(source) = flag_source {
+            if dialect == crate::Dialect::Mssql {
+                self.render(&rendered, &format!("{source}{clauses}"), false)?
+            } else {
+                format!(
+                    "SELECT {rendered}\n FROM ({source}) AS \"{}0\"{clauses}",
+                    self.alias_prefix
+                )
+            }
+        } else if locked_count {
             let rows = self.render("1", &clauses, true)?;
             let mode = for_update.as_deref().unwrap_or_default();
             let suffix = if mode.is_empty() {
