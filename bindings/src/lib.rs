@@ -52,7 +52,17 @@ unsafe fn compile(handle: *mut Handle, request: *const c_char, optimize: bool) -
         let compiler = model.as_mut().map_err(|e| e.clone())?;
         let input = serde_json::from_slice(CStr::from_ptr(request).to_bytes())
             .map_err(|e| e.to_string())?;
-        let mut output = compiler.compile(input).map_err(|e| e.to_string())?;
+        let mut output = match compiler.compile(input) {
+            Ok(value) if value.get("error").is_some() => return Ok(value),
+            Ok(value) => value,
+            Err(asqueel::Error::UnsupportedFeature(message)) => {
+                return Ok(json!({"error":message, "kind":"unsupported_feature"}));
+            }
+            Err(error @ asqueel::Error::ManyRelation(_)) => {
+                return Ok(json!({"error":error.to_string(), "kind":"unsupported_feature"}));
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         #[cfg(target_arch = "wasm32")]
         if optimize {
             return Err("WebAssembly uses the raw compiler".into());
@@ -66,10 +76,16 @@ unsafe fn compile(handle: *mut Handle, request: *const c_char, optimize: bool) -
                 *keys = Some(Keys::from_model(compiler).map_err(|e| e.to_string())?);
             }
             let sql = output["sql"].as_str().ok_or("Missing SQL")?;
-            let plan =
-                inspect_with_keys(sql, keys.as_ref().unwrap()).ok_or("Optimizer rejected SQL")?;
-            output["sql"] = plan["after"]["sql"].clone();
-            output["optimization"] = plan["rule"].clone();
+            if let Some(plan) = inspect_with_keys(sql, keys.as_ref().unwrap()) {
+                output["sql"] = plan["after"]["sql"].clone();
+                output["optimization"] = plan["rule"].clone();
+            } else if sql.contains(';') {
+                return Err("Optimizer rejected SQL".into());
+            } else {
+                // SQL dialect extensions can exceed the optimizer parser's grammar.
+                // Keep the original Rust SELECT, including every bound parameter.
+                output["optimization"] = json!("unparsed");
+            }
         }
         Ok(output)
     }))

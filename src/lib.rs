@@ -71,6 +71,9 @@ impl std::fmt::Display for UnusedQueryParameterWarning {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SelectPlan {
+    /// Resolved source clauses before optional PostgreSQL rewrites.
+    #[serde(skip)]
+    pub(crate) clauses: Option<Box<Value>>,
     #[serde(skip)]
     pub dependencies: SelectDependencies,
     /// Unused direct keywords in scope order, sorted by name within a scope.

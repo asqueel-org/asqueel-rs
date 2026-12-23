@@ -35,6 +35,7 @@ pub(super) struct State {
     host_calls: BTreeMap<(String, String), usize>,
     pub names: BTreeSet<String>,
     pub generated: BTreeSet<String>,
+    pub calendar_dates: BTreeSet<String>,
     pub context_keys: BTreeSet<crate::environment::ContextKey>,
 }
 
@@ -222,6 +223,12 @@ impl SqlBindings {
     }
 
     /// Existing allocator for policy/period values, outside caller inputs.
+    pub fn add_calendar_date(&self, name: &str, value: Value) -> String {
+        let slot = self.add(name, value);
+        self.state.borrow_mut().calendar_dates.insert(slot.clone());
+        slot
+    }
+
     pub fn add(&self, name: &str, value: Value) -> String {
         let mut scope = self.scope_mut();
         let mut name = format!("{}{name}", scope.namespace);

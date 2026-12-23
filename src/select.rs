@@ -1239,6 +1239,7 @@ impl<'a> SelectContext<'a> {
             .collect();
         names.extend(many_names);
         let mut result_columns = Vec::new();
+        let mut aliases = std::collections::BTreeMap::new();
         let mut complete = true;
         let mut projection = Vec::new();
         let mut bits = HashSet::new();
@@ -1261,6 +1262,9 @@ impl<'a> SelectContext<'a> {
             let mut item = None;
             if parts.len() == 2 {
                 let (value, name) = (parts[0].trim(), parts[1].trim());
+                if self.table.raw_sql && matches!(self.kind, Kind::Root) {
+                    aliases.insert(name.to_owned(), value.to_owned());
+                }
                 let name = if QUOTED_NAME.is_match(name) {
                     Some(name[1..name.len() - 1].replace("\"\"", "\""))
                 } else if self.composition && SIMPLE_NAME.is_match(name) {
@@ -1568,6 +1572,20 @@ impl<'a> SelectContext<'a> {
             .collect();
         let input_parameters: Vec<_> = self.bindings.consumed.borrow().iter().cloned().collect();
         let local_parameters: Vec<_> = self.bindings.state().generated.iter().cloned().collect();
+        let resolved = (self.table.raw_sql && matches!(self.kind, Kind::Root)).then(|| {
+            let joins: Vec<_> = self
+                .join_order
+                .iter()
+                .map(|idx| &self.joins[*idx])
+                .collect();
+            Box::new(serde_json::json!({
+                "columns": projection.join(",\n"), "where": filter_sql, "joins": joins,
+                "group_by": group_sql, "having": having_sql, "order_by": order_sql,
+                "distinct": distinct, "limit": limit, "offset": offset,
+                "paths": references.paths, "aliases": aliases,
+                "calendar_dates": self.bindings.state().calendar_dates,
+            }))
+        });
         Ok(Compiled {
             has_joins: !self.joins.is_empty(),
             has_group: group_sql.is_some() || having_sql.is_some(),
@@ -1575,6 +1593,7 @@ impl<'a> SelectContext<'a> {
             projection,
             filter: filter_sql,
             plan: crate::SelectPlan {
+                clauses: resolved,
                 dependencies,
                 scoped: None,
                 warnings: Vec::new(),

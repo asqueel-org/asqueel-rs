@@ -282,6 +282,7 @@ impl RawCompiler {
                         "UNION ALL" => a.union_all(b)?,
                         "INTERSECT" => a.intersect(b)?,
                         "EXCEPT" => a.except(b)?,
+                        "RRF" if self.dialect == "postgres" => a.combine(b, "RRF")?,
                         _ => return Err(Error::Composition("Unknown set operation".into())),
                     }
                 }
@@ -362,6 +363,9 @@ impl RawCompiler {
             "environment_keys":p.environment_keys,"evaluate_bag_columns":p.evaluate_bag_columns,
             "for_update":p.for_update,"lock_table":p.lock_table,"lock_column":p.lock_column,
             "scopes":scopes,"dependencies":p.dependencies});
+        if let Some(clauses) = p.clauses {
+            response["clauses"] = *clauses;
+        }
         if !p.warnings.is_empty() {
             response["warnings"] = json!(p.warnings);
         }

@@ -147,7 +147,7 @@ impl<'t> SqlQuery<'t> {
     /// Python `_combine`. The Rust type of `other` replaces the TypeError for a
     /// value that is not a query. The session of a Rust table is its
     /// `QueryEnvironment` and its dialect: Python compares `self.db is other.db`.
-    fn combine(self, other: Self, operation: &'static str) -> Result<Self, Error> {
+    pub(crate) fn combine(self, other: Self, operation: &'static str) -> Result<Self, Error> {
         if !self.table.environment.same(&other.table.environment)
             || self.table.dialect != other.table.dialect
         {
@@ -1155,6 +1155,7 @@ pub(crate) fn compile_composition<C: QueryCompiler + ?Sized>(
         rows.sql = format!("WITH {definitions} {}", rows.sql);
     }
     Ok(SelectPlan {
+        clauses: None,
         dependencies: rows.dependencies,
         scoped: Some(scopes.scoped),
         warnings: scopes.warnings,

@@ -65,7 +65,7 @@ impl SelectContext<'_> {
                 format!(
                     ":{}",
                     self.bindings
-                        .add(&format!("{name}_{suffix}"), date.to_string().into())
+                        .add_calendar_date(&format!("{name}_{suffix}"), date.to_string().into())
                 )
             };
             let lower = period.start.map(|d| bind("from", d));
