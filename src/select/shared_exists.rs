@@ -37,7 +37,9 @@ fn supported(nodes: &[Node], text: &str) -> bool {
             n.text(text).to_ascii_uppercase().as_str(),
             "AND" | "OR" | "NOT" | "IN" | "IS" | "NULL" | "TRUE" | "FALSE"
         ),
-        Kind::Field | Kind::Parameter | Kind::Quoted | Kind::Comma => true,
+        Kind::Reference => matches!(n.children.as_slice(), [field] if field.kind==Kind::Field),
+        Kind::Quoted => n.text(text).starts_with('\''),
+        Kind::Field | Kind::Parameter | Kind::Comma => true,
         Kind::Native => n
             .text(text)
             .chars()
@@ -102,6 +104,14 @@ impl SelectContext<'_> {
                 fields.push(value.clone());
             }
             symbols.resolved.insert(key.clone(), value.clone());
+        }
+        // An explicitly quoted sort key may bypass field discovery. It
+        // cannot cross the derived-table boundary unless actually selected.
+        for term in req.order.split(',') {
+            let key = term.split_whitespace().next()?;
+            if key.starts_with('"') && !fields.iter().any(|f| f == key) {
+                return None;
+            }
         }
         let mut projection = Vec::new();
         let mut ranked = false;
@@ -244,7 +254,11 @@ mod tests {
             ("$name<>'AND OR' AND ($hit OR $name='Dan')", 2),
         ] {
             let tree = asql_grammar::parse(text, "where").unwrap();
-            assert!(supported(&tree.children, text), "{text}");
+            assert!(
+                supported(&tree.children, text),
+                "{text}: {:?}",
+                tree.children
+            );
             assert!(contains(&tree.children, text, "OR"));
             let mut chunks = vec![];
             conjuncts(&tree.children, text, &mut chunks);
