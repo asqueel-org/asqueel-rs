@@ -63,3 +63,20 @@ fn rank_reuses_each_winner_in_join_and_projection() {
         assert_eq!(inspect_candidate(&other).unwrap()["rule"], "unchanged");
     }
 }
+
+#[test]
+fn restrict_global_measures_to_selected_keys() {
+    use asqueel_optimizer::{inspect_plan, Keys, Plan};
+    let mut keys = Keys::default();
+    keys.insert("app", "customers", "id");
+    let sql = MEASURES
+        .replace("FROM customers", "FROM app.customers")
+        .replace("ORDER BY", "WHERE c.id >= :start ORDER BY");
+    let r = inspect_plan(&format!("{sql} LIMIT 2"), &keys, Plan::Auto).unwrap();
+    assert_eq!(r["rule"], "grouped_measures");
+    let s = r["after"]["sql"].as_str().unwrap();
+    assert!(s.contains("i.cid IN (SELECT c.id FROM app.customers AS c WHERE c.id >= :start ORDER BY c.id LIMIT 2)"),"{s}");
+    let r = inspect_plan(&sql, &keys, Plan::Lateral).unwrap();
+    assert_eq!(r["rule"], "lateral_measures");
+    assert!(!r["after"]["sql"].as_str().unwrap().contains(" IN (SELECT"));
+}

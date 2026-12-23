@@ -1,7 +1,7 @@
 //! Share scalar aggregates across projection, predicate and ranking. Only
 //! deterministic, exact inputs with matching equality semantics are eligible.
 use super::{
-    aggregates::{measure, simple},
+    aggregates::{measure, selected_keys, simple},
     pair, parse, peel,
     projected::{column, scope},
 };
@@ -180,7 +180,7 @@ pub(super) fn candidate(q: &Query, catalog: &super::Keys, plan: super::Plan) -> 
             .map(|(_, r)| r.clone())
     };
     let mut filters = vec![];
-    let mut local = false;
+    let mut owner_filters = vec![];
     let mut selection = super::strategy::Selection::default();
     let TableFactor::Table { name: physical, .. } = &source.relation else {
         return None;
@@ -203,7 +203,7 @@ pub(super) fn candidate(q: &Query, catalog: &super::Keys, plan: super::Plan) -> 
             } else if column(l)?.0 == parent {
                 filters.push(format!("({e})"));
                 selection.observe(e, physical, catalog);
-                local = true
+                owner_filters.push(format!("({e})"));
             } else {
                 return None;
             }
@@ -250,6 +250,7 @@ pub(super) fn candidate(q: &Query, catalog: &super::Keys, plan: super::Plan) -> 
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let local = !owner_filters.is_empty();
     let join = match kind {
         Strategy::Ranking if !(ranked && sorted) => return None,
         Strategy::Range | Strategy::Ranking
@@ -270,10 +271,18 @@ pub(super) fn candidate(q: &Query, catalog: &super::Keys, plan: super::Plan) -> 
             if local && !matches!(other, Strategy::Ranking) {
                 return None;
             }
-            let threshold = if let Strategy::Threshold { field, avg } = other {
-                format!(" JOIN (SELECT {ik} AS k, {avg} AS cutoff FROM {child} GROUP BY {ik}) AS __asql_t ON {ik} = __asql_t.k WHERE {field} > __asql_t.cutoff")
+            // Restrict only by parent predicates. Thresholds on measures
+            // and ranking limits must remain after the aggregation.
+            let owners = if local {
+                format!(" WHERE {}", owner_filters.join(" AND "))
             } else {
                 String::new()
+            };
+            let eligible = selected_keys(ik, ok, &source.relation, &owners);
+            let threshold = if let Strategy::Threshold { field, avg } = other {
+                format!(" JOIN (SELECT {ik} AS k, {avg} AS cutoff FROM {child} WHERE {eligible} GROUP BY {ik}) AS __asql_t ON {ik} = __asql_t.k WHERE {field} > __asql_t.cutoff")
+            } else {
+                format!(" WHERE {eligible}")
             };
             format!("(SELECT {ik} AS k, {measures} FROM {child}{threshold} GROUP BY {ik}) AS __asql_m ON __asql_m.k = {ok}")
         }

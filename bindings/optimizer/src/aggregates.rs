@@ -113,6 +113,13 @@ pub(super) fn measure(e: &Expr, alias: &str) -> Option<bool> {
     Some(function == "COUNT")
 }
 
+/// A global aggregate must not evaluate expressions on orphaned rows
+/// or on excluded owners. IN is a semi-join: repeated parent keys do
+/// not multiply measures and NULL cannot match an equality correlation.
+pub(super) fn selected_keys(ik: &Expr, ok: &Expr, parent: &TableFactor, selection: &str) -> String {
+    format!("{ik} IN (SELECT {ok} FROM {parent}{selection})")
+}
+
 pub(super) fn candidate(
     q: &Query,
     catalog: &super::Keys,
@@ -258,7 +265,14 @@ pub(super) fn candidate(
             source+=&format!(" LEFT JOIN LATERAL (SELECT {} FROM {child} WHERE {ik} = {ok}) AS __asql_group ON true",measures.join(", "));
             "lateral_measures"
         } else {
-            source+=&format!(" LEFT JOIN (SELECT {ik} AS k, {} FROM {child} GROUP BY {ik}) AS __asql_group ON __asql_group.k = {ok}",measures.join(", "));
+            // Only a proven, total parent order can reach this branch with
+            // LIMIT. Reproduce the page inside the semi-join before grouping.
+            let mut owners = predicate.clone();
+            if !limit.is_empty() {
+                owners.push_str(&format!(" {}{limit}", q.order_by.as_ref()?));
+            }
+            let eligible = selected_keys(ik, ok, &from.relation, &owners);
+            source+=&format!(" LEFT JOIN (SELECT {ik} AS k, {} FROM {child} WHERE {eligible} GROUP BY {ik}) AS __asql_group ON __asql_group.k = {ok}",measures.join(", "));
             "grouped_measures"
         }
     } else {
@@ -316,7 +330,8 @@ pub(super) fn candidate(
                 return None;
             }
             let rel = format!("__asql_top{i}");
-            source+=&format!(" LEFT JOIN (SELECT DISTINCT ON ({ik}) {ik} AS k, {group} AS winner FROM {} WHERE {ik} IS NOT NULL GROUP BY {ik}, {group} ORDER BY {ik}, {score}, {tie}) AS {rel} ON {rel}.k = {ok}",inner.from[0]);
+            let eligible = selected_keys(ik, ok, &from.relation, "");
+            source+=&format!(" LEFT JOIN (SELECT DISTINCT ON ({ik}) {ik} AS k, {group} AS winner FROM {} WHERE {eligible} GROUP BY {ik}, {group} ORDER BY {ik}, {score}, {tie}) AS {rel} ON {rel}.k = {ok}",inner.from[0]);
             lookups += &format!(" LEFT JOIN {} ON {rel}.winner = {rhs}", join.relation);
             projections[i] = format!("{rel}.winner AS {alias}");
         }
