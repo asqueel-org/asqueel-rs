@@ -77,7 +77,7 @@ fn restrict_global_measures_to_selected_keys() {
     let s = r["after"]["sql"].as_str().unwrap();
     assert!(
         s.replace("app.customers AS c", "app.customers c").contains(
-            "i.cid IN (SELECT c.id FROM app.customers c WHERE c.id >= :start ORDER BY c.id LIMIT 2)"
+            "(i.cid IN (SELECT c.id FROM app.customers c WHERE c.id >= :start ORDER BY c.id LIMIT 2)) IS TRUE"
         ),
         "{s}"
     );

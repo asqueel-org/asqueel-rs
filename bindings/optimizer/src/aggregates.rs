@@ -114,10 +114,11 @@ pub(super) fn measure(e: &Expr, alias: &str) -> Option<bool> {
 }
 
 /// A global aggregate must not evaluate expressions on orphaned rows
-/// or on excluded owners. IN is a semi-join: repeated parent keys do
-/// not multiply measures and NULL cannot match an equality correlation.
+/// or on excluded owners. IS TRUE keeps IN as a scan filter on PostgreSQL.
+/// A bare IN can become a join with partial aggregation below it, so
+/// expressions in a detail view could fail before unmatched rows drop out.
 pub(super) fn selected_keys(ik: &Expr, ok: &Expr, parent: &TableFactor, selection: &str) -> String {
-    format!("{ik} IN (SELECT {ok} FROM {parent}{selection})")
+    format!("({ik} IN (SELECT {ok} FROM {parent}{selection})) IS TRUE")
 }
 
 pub(super) fn candidate(
@@ -266,7 +267,7 @@ pub(super) fn candidate(
             "lateral_measures"
         } else {
             // Only a proven, total parent order can reach this branch with
-            // LIMIT. Reproduce the page inside the semi-join before grouping.
+            // LIMIT. Reproduce the page inside the membership filter before grouping.
             let mut owners = predicate.clone();
             if !limit.is_empty() {
                 owners.push_str(&format!(" {}{limit}", q.order_by.as_ref()?));
