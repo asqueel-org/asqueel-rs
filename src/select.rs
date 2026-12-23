@@ -10,15 +10,21 @@ use std::sync::LazyLock;
 
 pub(crate) mod dependencies;
 mod dialects;
+mod direct_exists;
+mod grouped_exists;
 mod legacy;
 pub(crate) mod search;
 use legacy::{projection_columns, split_alias, split_sql, terms, FieldReferences};
 use projection_names::{path_name, MeasureName};
+mod buckets;
+mod direct_rows;
 mod in_range;
 mod macros;
 mod many;
 mod period;
 mod projection_names;
+mod shared_exists;
+mod shared_sources;
 mod virtual_columns;
 mod where_clause;
 
@@ -78,6 +84,9 @@ pub(crate) struct Compiled {
     has_joins: bool,
     has_group: bool,
     has_order: bool,
+    ordering: String,
+    grouping: Option<String>,
+    having: Option<String>,
 }
 
 /// The FROM placeholder of a derived SELECT, as Python plan.maintable.
@@ -122,6 +131,9 @@ struct SelectContext<'a> {
     physical_rows: bool,
     kind: Kind<'a>,
     composition: bool,
+    buckets: buckets::Buckets,
+    direct: direct_rows::Registry,
+    sources: shared_sources::Registry,
     measures: IndexMap<String, Measure>,
     measure_ids: Rc<Cell<usize>>,
 }
@@ -184,6 +196,9 @@ impl<'a> SelectContext<'a> {
             physical_rows: false,
             kind: Kind::Root,
             composition: false,
+            buckets: Default::default(),
+            direct: Default::default(),
+            sources: Default::default(),
             measures: IndexMap::new(),
             measure_ids: Rc::new(Cell::new(0)),
             current: Default::default(),
@@ -401,6 +416,19 @@ impl<'a> SelectContext<'a> {
                 .collect::<Vec<_>>()
                 .join(" AND ")
         };
+        if matches!(self.kind, Kind::Child)
+            && children.is_empty()
+            && !node.insensitive
+            && target_table.physical_keys.as_slice() == [target_column.as_str()]
+        {
+            self.direct.lookup(
+                alias,
+                target_table.qualified_name()?,
+                adapted_alias.clone(),
+                condition.clone(),
+                target_table.column(target_column)?,
+            );
+        }
         let mut source = format!("{} AS {adapted_alias}", target_table.qualified_name()?);
         if !children.is_empty() {
             source = format!("({} {})", source, children.join(" "));
@@ -1239,6 +1267,7 @@ impl<'a> SelectContext<'a> {
             .collect();
         names.extend(many_names);
         let mut result_columns = Vec::new();
+        let mut aliases = std::collections::BTreeMap::new();
         let mut complete = true;
         let mut projection = Vec::new();
         let mut bits = HashSet::new();
@@ -1253,6 +1282,53 @@ impl<'a> SelectContext<'a> {
                     {
                         bits.insert(sql.clone());
                     }
+                }
+            }
+        }
+        let mut clauses = String::new();
+        let render = |clause: &String| references.substitute(clause, false);
+        let mut filter_sql = match &filter {
+            Some(filter) => dialects::conditions(render(filter)?, &bits, true),
+            None => String::new(),
+        };
+        let required =
+            if self.table.raw_sql && !aggregate && group.is_none() && having.is_none() && !numbered
+            {
+                direct_exists::required(predicate_text, &predicate_nodes)
+            } else {
+                None
+            };
+        let consider_flags = self.table.raw_sql
+            && !aggregate
+            && !count
+            && !numbered
+            && !self.collection
+            && !self.physical_rows
+            && self.joins.is_empty()
+            && self.scalar_sources.is_empty()
+            && self.measures.is_empty()
+            && bits.is_empty()
+            && !matches!(self.kind, Kind::Child)
+            && for_update.is_none()
+            && having.is_none()
+            && group.is_none()
+            && calls.values().any(many::Scalar::is_exists)
+            && filter
+                .as_ref()
+                .is_some_and(|s| s.to_ascii_uppercase().contains("OR"));
+        let mut slots = Vec::new();
+        let mut constants = Vec::new();
+        // The alias dictionary describes authored projections only. Names
+        // assigned by projection_columns belong to the result metadata.
+        if self.table.raw_sql && matches!(self.kind, Kind::Root) {
+            for term in split_sql(&columns, ",")? {
+                let (expr, alias) = split_alias(term.trim())?;
+                if let Some(label) = alias {
+                    let label = label
+                        .strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .unwrap_or(label);
+                    aliases.insert(label.replace("\"\"", "\""), expr.to_owned());
                 }
             }
         }
@@ -1314,6 +1390,21 @@ impl<'a> SelectContext<'a> {
                 column
             };
             let resolved = references.substitute(&column, true)?;
+            if let Some(sign) = required {
+                if let Some(literal) = direct_exists::literal(
+                    &column,
+                    &filter_sql,
+                    sign,
+                    dialect,
+                    &calls,
+                    &references,
+                )? {
+                    constants.push((projection.len(), literal));
+                }
+            }
+            if consider_flags {
+                slots.push(column);
+            }
             projection.push(if dialect == crate::Dialect::Mssql {
                 dialects::project(dialects::conditions(resolved, &bits, false))?
             } else {
@@ -1328,12 +1419,6 @@ impl<'a> SelectContext<'a> {
             }
             result_columns.clear();
         }
-        let mut clauses = String::new();
-        let render = |clause: &String| references.substitute(clause, false);
-        let mut filter_sql = match &filter {
-            Some(filter) => dialects::conditions(render(filter)?, &bits, true),
-            None => String::new(),
-        };
         if !filter_sql.is_empty() {
             clauses.push_str(&format!("\nWHERE {filter_sql}"));
         }
@@ -1368,18 +1453,51 @@ impl<'a> SelectContext<'a> {
         } else {
             String::new()
         };
+        let consumer_order = if matches!(self.kind, Kind::Child)
+            || self.source_sql.is_some()
+            || matches!(self.kind, Kind::Derived(_))
+            || self.physical_rows
+        {
+            // Window keys need the dialect's NULL emulation, but never
+            // the projection ordinals that are valid only in the outer sort.
+            dialects::order(order_sql.clone(), dialect, &projection, false)?.0
+        } else {
+            String::new()
+        };
         let order_sql = if self.table.raw_sql && !result_columns.is_empty() && !order_sql.is_empty()
         {
             projection_names::projected_order(&order_sql, &projection, distinct)?
         } else {
             order_sql
         };
+        // Match ORDER BY against the original expression before folding its slot.
+        for (index, literal) in constants {
+            projection[index] = literal;
+        }
         let (order_sql, outer_sort) = dialects::order(
             order_sql,
             dialect,
             &projection,
             distinct && self.table.raw_sql,
         )?;
+        let shared = if consider_flags && !outer_sort && !result_columns.is_empty() {
+            self.share_exists(shared_exists::Request {
+                columns: &slots,
+                filter: filter.as_deref().unwrap_or_default(),
+                order: &order_sql,
+                paged: limit.is_some() || offset.is_some(),
+                calls: &calls,
+                references: &references,
+            })
+        } else {
+            None
+        };
+        let flag_source = shared.map(|plan| {
+            projection = plan.projection;
+            filter_sql = plan.filter;
+            clauses = format!("\nWHERE {filter_sql}");
+            plan.source
+        });
         let has_order = !order_sql.is_empty();
         if has_order && !outer_sort {
             clauses.push_str(&format!("\nORDER BY {order_sql}"));
@@ -1398,6 +1516,54 @@ impl<'a> SelectContext<'a> {
                 group_sql.is_some() || having_sql.is_some() || for_update.is_some(),
             );
         }
+        if !self.sources.is_empty() || self.direct.has_reads() || !self.buckets.is_empty() {
+            let enabled = flag_source.is_none()
+                && !count
+                && !aggregate
+                && !numbered
+                && !distinct
+                && !self.collection
+                && !self.physical_rows
+                && group_sql.is_none()
+                && having_sql.is_none()
+                && for_update.is_none()
+                && !outer_sort;
+            let uses = format!("{} {}", projection.join(" "), clauses);
+            let (joins, leaves) = self.direct.lower(
+                dialect,
+                &uses,
+                enabled && !self.joins.values().any(|j| j.contains('\0')),
+            );
+            self.scalar_sources.extend(joins);
+            replacements.extend(leaves);
+            let all_owners = filter_sql.is_empty()
+                && limit.is_none()
+                && offset.is_none()
+                && self.join_order.is_empty();
+            let (joins, leaves) = self.buckets.lower(
+                dialect,
+                &uses,
+                enabled && (dialect != crate::Dialect::Sqlite || all_owners),
+            );
+            self.scalar_sources.extend(joins);
+            replacements.extend(leaves);
+            // A filter on the collection itself consumes the ranked result.
+            // It must not be evaluated inside the owner's eligibility scan.
+            let eligible = if limit.is_some() || offset.is_some() || !self.join_order.is_empty() {
+                None
+            } else if filter_sql.contains("\0collection")
+                && !filter_sql.to_ascii_uppercase().contains(" AND ")
+            {
+                Some("")
+            } else {
+                (shared_sources::stable(&filter_sql)
+                    && !filter_sql.to_ascii_uppercase().contains("SELECT"))
+                .then_some(filter_sql.as_str())
+            };
+            let (joins, leaves) = self.sources.lower(dialect, &uses, enabled, eligible);
+            self.scalar_sources.extend(joins);
+            replacements.extend(leaves);
+        }
         let rendered = if self.physical_rows {
             format!("\"{}0\".*", self.alias_prefix)
         } else {
@@ -1407,7 +1573,12 @@ impl<'a> SelectContext<'a> {
         // physical rows first, then count them. Keep pagination on the count
         // result, exactly as for count() without a lock.
         let locked_count = count && for_update.is_some() && dialect == crate::Dialect::Postgres;
-        let mut sql = if locked_count {
+        let mut sql = if let Some(source) = flag_source {
+            format!(
+                "SELECT {rendered}\n FROM ({source}) AS \"{}0\"{clauses}",
+                self.alias_prefix
+            )
+        } else if locked_count {
             let rows = self.render("1", &clauses, true)?;
             let mode = for_update.as_deref().unwrap_or_default();
             let suffix = if mode.is_empty() {
@@ -1482,7 +1653,7 @@ impl<'a> SelectContext<'a> {
         if let Some(mode) = &for_update {
             if dialect == crate::Dialect::DuckDb {
                 return Err(Error::UnsupportedFeature(
-                    "DuckDB does not support row locks".into(),
+                    "DuckDB does not support row locks (for_update)".into(),
                 ));
             }
             if dialect == crate::Dialect::Mssql && !mode.is_empty() {
@@ -1518,7 +1689,18 @@ impl<'a> SelectContext<'a> {
             Kind::Derived(_) => None,
             _ => Some(self.root.qualified_name()?),
         };
+        let mut order_sql = order_sql;
+        let mut group_sql = group_sql;
+        let mut having_sql = having_sql;
         for (token, value) in &replacements {
+            order_sql = order_sql.replace(token, value);
+            for text in group_sql
+                .iter_mut()
+                .chain(having_sql.iter_mut())
+                .chain(aliases.values_mut())
+            {
+                *text = text.replace(token, value);
+            }
             sql = sql.replace(token, value);
             filter_sql = filter_sql.replace(token, value);
             for column in &mut projection {
@@ -1568,13 +1750,39 @@ impl<'a> SelectContext<'a> {
             .collect();
         let input_parameters: Vec<_> = self.bindings.consumed.borrow().iter().cloned().collect();
         let local_parameters: Vec<_> = self.bindings.state().generated.iter().cloned().collect();
+        let resolved = (self.table.raw_sql && matches!(self.kind, Kind::Root)).then(|| {
+            let joins: Vec<_> = self
+                .join_order
+                .iter()
+                .map(|idx| &self.joins[*idx])
+                .chain(self.scalar_sources.iter())
+                .collect();
+            let mut clauses = serde_json::json!({
+                "columns": projection.join(",\n"), "where": filter_sql, "joins": joins,
+                "group_by": group_sql, "having": having_sql, "order_by": order_sql,
+                "distinct": distinct, "limit": limit, "offset": offset,
+                "paths": references.paths, "aliases": aliases,
+                "calendar_dates": self.bindings.state().calendar_dates,
+            });
+            if dialect == crate::Dialect::Postgres && !local_parameters.is_empty() {
+                let slots = self.bindings.constant_slots();
+                if !slots.is_empty() {
+                    clauses["constant_slots"] = serde_json::json!(slots);
+                }
+            }
+            Box::new(clauses)
+        });
         Ok(Compiled {
             has_joins: !self.joins.is_empty(),
             has_group: group_sql.is_some() || having_sql.is_some(),
             has_order,
+            ordering: consumer_order,
+            grouping: group_sql,
+            having: having_sql,
             projection,
             filter: filter_sql,
             plan: crate::SelectPlan {
+                clauses: resolved,
                 dependencies,
                 scoped: None,
                 warnings: Vec::new(),
@@ -1775,6 +1983,11 @@ impl<'a> SelectContext<'a> {
         }
         self.environment_keys
             .extend(compiled.plan.environment_keys.iter().cloned());
+        if self.table.raw_sql && definition.pivot {
+            if let Some(token) = self.bucket(&child, &compiled) {
+                return Ok(token);
+            }
+        }
         if let Some((mode, row_alias)) = &definition.legacy {
             if definition.cast.is_some() {
                 return Err(Error::UnsupportedFeature(
@@ -1788,6 +2001,55 @@ impl<'a> SelectContext<'a> {
                 &compiled.plan,
                 &child.collection_order,
             );
+        }
+        if self.table.raw_sql
+            && definition.source_sql.is_none()
+            && definition.cast.is_none()
+            && definition.mode.is_none()
+            && !definition.exists
+            && !definition.distinct
+            && definition.offset.is_none()
+            && definition.limit == Some(1)
+            && scalar.is_some_and(many::Scalar::selects_row)
+        {
+            if let Some(row) = direct_rows::Row::capture(&child, &compiled) {
+                let raw = format!(" ( {} ) ", compiled.plan.sql);
+                let token = format!("(\0pick{}\0)", self.next_measure_id());
+                return Ok(self
+                    .direct
+                    .retain(row, raw, token, matches!(self.kind, Kind::Child)));
+            }
+        }
+        if let Some(source) = &definition.source_sql {
+            if definition.cast.is_none() && !definition.distinct && !compiled.has_group {
+                let pick = scalar.is_some_and(many::Scalar::selects_row);
+                let op = shared_sources::Operation::new(definition.mode, definition.exists, pick);
+                if let Some(op) = op {
+                    let raw = if let Some(mode) = definition.mode {
+                        mode.render(
+                            self.table.dialect,
+                            &child.alias_prefix,
+                            &compiled.plan.sql,
+                            &compiled.projection,
+                            &child.collection_order,
+                        )?
+                    } else if definition.exists {
+                        format!("EXISTS  ( {} ) ", compiled.plan.sql)
+                    } else if pick {
+                        format!(
+                            " {} ",
+                            many::member_sql(
+                                self.table.dialect,
+                                &compiled.plan.columns,
+                                &compiled.plan.sql
+                            )
+                        )
+                    } else {
+                        format!(" ( {} ) ", compiled.plan.sql)
+                    };
+                    return Ok(self.retain_source(source, &child, &compiled, op, raw));
+                }
+            }
         }
         if let Some(mode) = definition.mode {
             return mode.render(
@@ -1824,6 +2086,15 @@ impl<'a> SelectContext<'a> {
                     &compiled.plan.sql
                 )
             ));
+        }
+        if self.table.raw_sql
+            && matches!(self.kind, Kind::Child)
+            && scalar.is_some()
+            && definition.source_sql.is_none()
+            && definition.limit.is_none()
+            && definition.offset.is_none()
+        {
+            self.direct.record_measure(&compiled);
         }
         if self.table.compiler().share_aggregates()
             && !definition.distinct

@@ -15,6 +15,7 @@ type Physical = (String, String, String);
 pub struct Keys {
     primary: HashSet<Physical>,
     dates: HashSet<Physical>,
+    text: HashSet<Physical>,
 }
 impl Keys {
     pub fn insert(&mut self, schema: &str, table: &str, key: &str) {
@@ -30,6 +31,14 @@ impl Keys {
     }
     pub(super) fn date(&self, table: &ObjectName, key: &str) -> bool {
         Self::contains(&self.dates, table, key)
+    }
+    pub(super) fn unverified_text(&self, source: &TableWithJoins, key: &Expr) -> Option<bool> {
+        let (alias, name) = column(key)?;
+        Some(Self::contains(
+            &self.text,
+            scope(source)?.get(&alias)?,
+            &name,
+        ))
     }
     fn contains(set: &HashSet<Physical>, table: &ObjectName, key: &str) -> bool {
         let [schema, rel] = table.0.as_slice() else {
@@ -379,7 +388,11 @@ impl Keys {
     /// Build once per prepared model, never per query.
     pub fn from_model(model: &asqueel::raw::RawCompiler) -> Result<Self, asqueel::Error> {
         let mut keys = Self::default();
-        for (schema, table, key, dates) in model.postgres_columns()? {
+        for metadata in model.postgres_metadata()? {
+            let (schema, table, key, dates) = metadata.columns;
+            for name in metadata.text {
+                keys.text.insert((schema.clone(), table.clone(), name));
+            }
             if let Some(key) = key {
                 keys.insert(&schema, &table, &key);
             }
@@ -388,5 +401,31 @@ impl Keys {
             }
         }
         Ok(keys)
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::Keys;
+
+    #[test]
+    fn text_correlation_keeps_the_original_equality() {
+        let sql = "SELECT c.id AS id,
+            (SELECT COUNT(*) AS n FROM app.invoices i WHERE i.cid = c.id) AS n,
+            (SELECT SUM(i.total) AS total FROM app.invoices i WHERE i.cid = c.id) AS total
+            FROM app.customers c ORDER BY c.id";
+        let mut keys = Keys::default();
+        assert_eq!(
+            crate::inspect_with_keys(sql, &keys).unwrap()["rule"],
+            "grouped_measures"
+        );
+        keys.text
+            .insert(("app".into(), "invoices".into(), "cid".into()));
+        let inspected = crate::inspect_with_keys(sql, &keys).unwrap();
+        assert_eq!(inspected["rule"], "lateral_measures");
+        assert!(!inspected["after"]["sql"]
+            .as_str()
+            .unwrap()
+            .contains("GROUP BY"));
     }
 }

@@ -62,6 +62,7 @@ pub(super) fn cache(source: &mut Bag) -> Result<(), Error> {
             ("sort_sqltable", "A"),
             ("sort_order_by", "T"),
             ("search_seed", "T"),
+            ("projection", "T"),
         ],
     )?;
     Ok(())

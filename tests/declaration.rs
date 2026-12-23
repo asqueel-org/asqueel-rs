@@ -146,3 +146,21 @@ fn ordered_index_maps_and_structural_keys() {
         matches!(asqueel::Table::from_source(&invalid,"app.item"),Err(asqueel::Error::InvalidModel(reason)) if reason == errors)
     );
 }
+
+#[test]
+fn explicit_citext_keys_have_a_domain_error() {
+    let source = asqueel!(
+        db {
+            implementation: "postgres"
+        }[packages[package { name: "app" }[table {
+            name: "item",
+            pkey: "code"
+        }[column {
+            name: "code",
+            dtype: "CiTeXt"
+        }]]]]
+    )
+    .unwrap();
+    let err = asqueel::declaration::validate_references(&source).unwrap_err();
+    assert!(err.contains("app.item.code: citext is forbidden"), "{err}");
+}

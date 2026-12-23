@@ -17,7 +17,7 @@ fn scalar(e: &Expr) -> Option<&Query> {
     }
 }
 
-fn expression(text: &str) -> Option<Expr> {
+pub(super) fn expression(text: &str) -> Option<Expr> {
     let q = parse(&format!("SELECT {text}"))?;
     match q.body.as_select()?.projection.first()? {
         SelectItem::UnnamedExpr(e) => Some(e.clone()),
@@ -89,7 +89,7 @@ fn one(q: &Query) -> Option<&Expr> {
 }
 
 pub(super) fn measure(e: &Expr, alias: &str) -> Option<bool> {
-    if *e == expression("COUNT(*)")? {
+    if e.to_string().eq_ignore_ascii_case("COUNT(*)") {
         return Some(true);
     }
     let Expr::Function(f) = e else { return None };
@@ -105,12 +105,22 @@ pub(super) fn measure(e: &Expr, alias: &str) -> Option<bool> {
         return None;
     }
     let function = f.name.to_string();
-    if !matches!(function.as_str(), "MIN" | "MAX" | "AVG" | "SUM" | "COUNT")
-        || *e != expression(&format!("{function}({col})"))?
+    if !matches!(
+        function.to_ascii_uppercase().as_str(),
+        "MIN" | "MAX" | "AVG" | "SUM" | "COUNT"
+    ) || *e != expression(&format!("{function}({col})"))?
     {
         return None;
     }
-    Some(function == "COUNT")
+    Some(function.eq_ignore_ascii_case("COUNT"))
+}
+
+/// A global aggregate must not evaluate expressions on orphaned rows
+/// or on excluded owners. IS TRUE keeps IN as a scan filter on PostgreSQL.
+/// A bare IN can become a join with partial aggregation below it, so
+/// expressions in a detail view could fail before unmatched rows drop out.
+pub(super) fn selected_keys(ik: &Expr, ok: &Expr, parent: &TableFactor, selection: &str) -> String {
+    format!("({ik} IN (SELECT {ok} FROM {parent}{selection})) IS TRUE")
 }
 
 pub(super) fn candidate(
@@ -163,7 +173,11 @@ pub(super) fn candidate(
             unique_order |= catalog.proves(physical, &col);
         }
         if let Some(e) = &outer.selection {
-            let (l, r) = pair(e, Op::Eq).or_else(|| pair(e, Op::GtEq))?;
+            let upper = pair(e, Op::LtEq);
+            let (l, r) = pair(e, Op::Eq).or_else(|| pair(e, Op::GtEq)).or(upper)?;
+            if upper.is_some() && q.limit_clause.is_some() {
+                selection.page = true;
+            }
             if column(l)?.0 != parent || !super::shared::param(r) {
                 return None;
             }
@@ -179,10 +193,16 @@ pub(super) fn candidate(
             else {
                 return None;
             };
-            if !unique_order || !limit_by.is_empty() || !super::shared::number(n) {
+            if (!unique_order && !selection.page)
+                || !limit_by.is_empty()
+                || !super::shared::number(n)
+            {
                 return None;
             }
             selection.page = n.to_string().parse::<u64>().ok()? <= 100;
+            if !unique_order && (!selection.page || plan == super::Plan::Global) {
+                return None;
+            }
             limit = format!(" LIMIT {n}");
         }
     }
@@ -248,15 +268,34 @@ pub(super) fn candidate(
                 && catalog.proves(physical, &column(ok)?.1)
                 && !matches!(first.options.sort, Some(sqlparser::ast::OrderBySort::Desc))
                 && first.options.nulls_first != Some(true)
+                && !outer
+                    .selection
+                    .as_ref()
+                    .is_some_and(|s| pair(s, Op::LtEq).is_some())
             {
                 selection.page = false;
             }
         }
-        if selection.lateral(plan) {
+        // The raw compiler also serves callers that never ran Migration.
+        // GROUP BY on citext can collapse two distinct text owner keys.
+        if selection.lateral(plan) || catalog.unverified_text(child, ik)? {
+            if selection.page && !limit.is_empty() {
+                let order = q.order_by.as_ref()?;
+                source=format!("(SELECT {alias_name}.* FROM {source}{predicate} {order}{limit}) AS {alias_name}",alias_name=alias.name);
+                predicate.clear();
+                limit.clear();
+            }
             source+=&format!(" LEFT JOIN LATERAL (SELECT {} FROM {child} WHERE {ik} = {ok}) AS __asql_group ON true",measures.join(", "));
             "lateral_measures"
         } else {
-            source+=&format!(" LEFT JOIN (SELECT {ik} AS k, {} FROM {child} GROUP BY {ik}) AS __asql_group ON __asql_group.k = {ok}",measures.join(", "));
+            // Only a proven, total parent order can reach this branch with
+            // LIMIT. Reproduce the page inside the membership filter before grouping.
+            let mut owners = predicate.clone();
+            if !limit.is_empty() {
+                owners.push_str(&format!(" {}{limit}", q.order_by.as_ref()?));
+            }
+            let eligible = selected_keys(ik, ok, &from.relation, &owners);
+            source+=&format!(" LEFT JOIN (SELECT {ik} AS k, {} FROM {child} WHERE {eligible} GROUP BY {ik}) AS __asql_group ON __asql_group.k = {ok}",measures.join(", "));
             "grouped_measures"
         }
     } else {
@@ -314,7 +353,8 @@ pub(super) fn candidate(
                 return None;
             }
             let rel = format!("__asql_top{i}");
-            source+=&format!(" LEFT JOIN (SELECT DISTINCT ON ({ik}) {ik} AS k, {group} AS winner FROM {} WHERE {ik} IS NOT NULL GROUP BY {ik}, {group} ORDER BY {ik}, {score}, {tie}) AS {rel} ON {rel}.k = {ok}",inner.from[0]);
+            let eligible = selected_keys(ik, ok, &from.relation, "");
+            source+=&format!(" LEFT JOIN (SELECT DISTINCT ON ({ik}) {ik} AS k, {group} AS winner FROM {} WHERE {eligible} GROUP BY {ik}, {group} ORDER BY {ik}, {score}, {tie}) AS {rel} ON {rel}.k = {ok}",inner.from[0]);
             lookups += &format!(" LEFT JOIN {} ON {rel}.winner = {rhs}", join.relation);
             projections[i] = format!("{rel}.winner AS {alias}");
         }

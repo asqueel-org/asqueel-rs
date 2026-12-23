@@ -3,7 +3,7 @@
 use crate::{
     ident,
     postgres_fetch::{bindings, prepare},
-    Error, FetchError, Kwargs, QueryArg, Table,
+    Error, FetchConnection, FetchError, Kwargs, QueryArg, Table,
 };
 use postgres::{types::ToSql, Client, Row};
 use serde_json::Value;
@@ -32,8 +32,9 @@ pub fn install(client: &mut Client) -> Result<(), CacheError> {
         CREATE TABLE IF NOT EXISTS "_asql_"."_asql_cached_fetch" (
             id text PRIMARY KEY, owner text, name text, tablename text, sqlschema text,
             sqltable text, rowcount bigint, created timestamptz, "user" text,
-            sort_sqltable text, sort_order_by text, search_seed text
+            sort_sqltable text, sort_order_by text, search_seed text, projection text
         );
+        ALTER TABLE "_asql_"."_asql_cached_fetch" ADD COLUMN IF NOT EXISTS projection text;
         "#,
     )?;
     tx.commit()?;
@@ -105,9 +106,25 @@ impl Table {
             ));
         };
         let dest = Destination::parse(&key)?;
-        let query = self
-            .compile_query(options, true)?
-            .prepare_arguments(self.dialect, Some(&self.environment))?;
+        let plan = self.compile_query(options, true)?;
+        let mut columns = Vec::new();
+        for field in &plan.columns {
+            if field.encrypted.is_some() {
+                return Err(CacheError::Invalid("Cannot cache encrypted fields".into()));
+            }
+            let mut item = serde_json::json!(field);
+            item["origin"] = serde_json::json!(self.cache_origin(field));
+            item["kind"] = Value::from(if field.name == "_rowidx" {
+                "technical"
+            } else if field.source.is_some() {
+                "column"
+            } else {
+                "expression"
+            });
+            columns.push(item);
+        }
+        let projection = serde_json::json!({"version":1,"columns":columns}).to_string();
+        let query = plan.prepare_arguments(self.dialect, Some(&self.environment))?;
         let query = query.for_execution()?;
         let (select, values) = bindings(&query)?;
         let params: Vec<_> = values.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
@@ -162,8 +179,8 @@ impl Table {
             });
         let catalog = format!(
             "INSERT INTO _asql_._asql_cached_fetch
-            (id, owner, name, tablename, sqlschema, sqltable, rowcount, created, \"user\")
-            SELECT $1, $2, $3, $4, '_asql_', $5, count(*), CURRENT_TIMESTAMP, $6 FROM {result}
+            (id, owner, name, tablename, sqlschema, sqltable, rowcount, created, \"user\", projection)
+            SELECT $1, $2, $3, $4, '_asql_', $5, count(*), CURRENT_TIMESTAMP, $6, $7 FROM {result}
             RETURNING rowcount::bigint"
         );
         let count = tx
@@ -176,6 +193,7 @@ impl Table {
                     &self.model.fullname,
                     &physical,
                     &user,
+                    &projection,
                 ],
             )?
             .get(0);
@@ -197,6 +215,56 @@ pub struct CachedSelection<'a> {
 }
 
 impl CachedSelection<'_> {
+    /// Execute an ordinary read against the saved rows and the current search.
+    pub fn query(
+        &self,
+        client: &mut Client,
+        options: Kwargs<QueryArg>,
+    ) -> Result<Vec<Row>, CacheError> {
+        self.run(client, options, false)
+    }
+
+    /// Count matching groups (or rows) before pagination.
+    pub fn count(
+        &self,
+        client: &mut Client,
+        mut options: Kwargs<QueryArg>,
+    ) -> Result<i64, CacheError> {
+        options.retain(|(k, _)| !matches!(*k, "limit" | "offset" | "order_by"));
+        Ok(self.run(client, options, true)?[0].try_get(0)?)
+    }
+
+    fn run(
+        &self,
+        client: &mut Client,
+        options: Kwargs<QueryArg>,
+        count: bool,
+    ) -> Result<Vec<Row>, CacheError> {
+        let mut tx = client.transaction()?;
+        let row=tx.query_one("SELECT sqltable,sort_sqltable,projection FROM _asql_._asql_cached_fetch WHERE id=$1 AND tablename=$2 FOR SHARE",&[&self.dest.key,&self.table.model.fullname])?;
+        let physical: &str = row.try_get(0)?;
+        let sort: Option<&str> = row.try_get(1)?;
+        let metadata: Option<&str> = row.try_get(2)?;
+        let invalid = || CacheError::Invalid("Recreate the cached selection".into());
+        let mut data: Value =
+            serde_json::from_str(metadata.ok_or_else(invalid)?).map_err(|_| invalid())?;
+        if data["version"] != 1
+            || physical != self.dest.physical_name('p')
+            || sort.is_some_and(|s| s != self.dest.physical_name('s'))
+        {
+            return Err(invalid());
+        }
+        let fields = serde_json::from_value(data["columns"].take()).map_err(|_| invalid())?;
+        let q = self
+            .table
+            .cache_source(physical, sort, fields)?
+            .query(options);
+        let plan = if count { q.count()? } else { q.compiled()? };
+        let result = (&mut tx).fetch_query(&plan)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     /// Read a zero-based window, in the persisted numbering order.
     pub fn fetch(&self, client: &mut Client, options: Kwargs<i64>) -> Result<Vec<Row>, CacheError> {
         let (mut start, mut count) = (None, None);

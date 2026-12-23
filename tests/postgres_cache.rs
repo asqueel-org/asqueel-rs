@@ -94,6 +94,18 @@ fn sort_search_and_cleanup() -> Result<(), Box<dyn std::error::Error>> {
     // The search keeps the sort; every word must match and wildcards are literal.
     assert_eq!(snapshot.search(&mut client, Some("o'neil"))?, 2);
     assert_eq!(ids(&mut client)?, [4, 2]);
+    let groups = snapshot.query(
+        &mut client,
+        kw! {columns:"COUNT(*) AS n",having:"COUNT(*) > 1"},
+    )?;
+    assert_eq!(groups[0].get::<_, i64>("n"), 2);
+    assert_eq!(
+        snapshot.count(
+            &mut client,
+            kw! {columns:"$id, COUNT(*) AS n", group_by:"$id",limit:1}
+        )?,
+        2
+    );
     assert_eq!(snapshot.search(&mut client, Some("mc_"))?, 1);
     assert_eq!(snapshot.search(&mut client, Some("mc%"))?, 0);
     assert_eq!(snapshot.sort(&mut client, None)?, 0);
@@ -104,5 +116,66 @@ fn sort_search_and_cleanup() -> Result<(), Box<dyn std::error::Error>> {
     assert!(snapshot.search(&mut client, Some(" ")).is_err());
     assert_eq!(cached_fetch::cleanup(&mut client, &owner)?, 1);
     assert_eq!(cached_fetch::cleanup(&mut client, &owner)?, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses ASQUEEL_TEST_DSN pointing to a disposable PostgreSQL database"]
+fn grouped_cache_parity() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = Client::connect(&std::env::var("ASQUEEL_TEST_DSN")?, NoTls)?;
+    cached_fetch::install(&mut client)?;
+    client.batch_execute("CREATE TEMP TABLE customer (id bigint primary key, state text);
+        CREATE TEMP TABLE invoice (id bigint primary key, cid bigint, amount bigint, label text);
+        INSERT INTO customer VALUES (1,'VIC'),(2,'NSW');
+        INSERT INTO invoice VALUES (1,1,10,'yes'),(2,1,20,'yes'),(3,2,15,'yes'),(4,NULL,17,'yes'),(5,1,900,'no')")?;
+    let source = asqueel::asqueel!(db { implementation: "postgres" } [packages [
+        package { name: "app", sqlschema: "pg_temp", sqlprefix: false } [
+            table { name:"customer",pkey:"id" } [
+                column {name:"id",dtype:"L"},column {name:"state",dtype:"T"}
+            ],
+            table {name:"invoice",pkey:"id"} [
+                column {name:"id",dtype:"L"},
+                column {name:"cid",dtype:"L"} [relation {related_column:"app.customer.id"}],
+                column {name:"amount",dtype:"L"},column {name:"label",dtype:"T"}
+            ]
+        ]
+    ]])?;
+    let invoice = Table::from_source(&source, "app.invoice")?;
+    let owner = format!("rs{}", std::process::id());
+    let key = format!("{owner}:invoices");
+    invoice.fetch(&mut client,kw!{destinationName:&*key,columns:"$id, $cid AS client, @cid.state AS state, $amount, $label, $amount * 2 AS doubled",order_by:"$id"})?;
+    let cache = invoice.cached(&key)?;
+    assert_eq!(cache.search(&mut client, Some("yes"))?, 4);
+    cache.sort(&mut client, Some("amount DESC"))?;
+    client.batch_execute("UPDATE customer SET state='WA' WHERE id=1")?;
+    let mut keys = vec![key];
+    if let Ok(others) = std::env::var("ASQUEEL_PARITY_KEYS") {
+        keys.extend(others.split(',').map(str::to_owned));
+    }
+    for key in &keys {
+        let cache = invoice.cached(key)?;
+        let grouped = || {
+            kw! {columns:"$state, COUNT(*) AS n, SUM($amount)::bigint AS total",
+            where:"$amount >= :minimum",group_by:"$state",having:"SUM($amount) >= :threshold",
+            order_by:"total DESC, $state",limit:1,offset:1,sqlparams:kw!{minimum:10,threshold:17}}
+        };
+        assert_eq!(cache.count(&mut client, grouped())?, 2);
+        let rows = cache.query(&mut client, grouped())?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<_, Option<String>>("state"), None);
+        assert_eq!(rows[0].get::<_, i64>("n"), 1);
+        assert_eq!(rows[0].get::<_, i64>("total"), 17);
+        let rows = cache.query(
+            &mut client,
+            kw! {columns:"$state, @client.state AS live",where:"$id=1"},
+        )?;
+        assert_eq!(rows[0].get::<_, String>("state"), "VIC");
+        assert_eq!(rows[0].get::<_, String>("live"), "WA");
+    }
+    if keys.len() == 1 {
+        cached_fetch::cleanup(&mut client, &owner)?;
+    } else {
+        println!("PARITY_KEY={}", keys[0]);
+    }
     Ok(())
 }

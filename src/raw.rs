@@ -10,6 +10,13 @@ use std::collections::BTreeMap;
 /// Physical schema, table, optional scalar primary key and DATE columns.
 pub type PostgresColumns = (String, String, Option<String>, Vec<String>);
 
+/// Column metadata used to protect correlated PostgreSQL aggregates.
+pub struct PostgresMetadata {
+    pub columns: PostgresColumns,
+    /// T cannot distinguish a physical text column from an unmanaged citext column.
+    pub text: Vec<String>,
+}
+
 pub struct RawCompiler {
     source: std::sync::Arc<Bag>,
     application: Option<crate::ApplicationInputs>,
@@ -43,6 +50,12 @@ const OPTIONS: &[&str] = &[
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Step {
+    Cached {
+        table: String,
+        physical: String,
+        sort: Option<String>,
+        columns: Vec<crate::composition::CacheField>,
+    },
     Table {
         table: String,
         options: serde_json::Map<String, Value>,
@@ -234,18 +247,27 @@ impl RawCompiler {
             return Err(Error::Composition("Expected 1 to 256 query steps".into()));
         }
         for step in &steps {
-            if let Step::Table { table, .. } | Step::Search { table, .. } = step {
-                let t = match self.tables.entry(table.clone()) {
-                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(e) => {
-                        let t = Table::from_source(&self.source, e.key())?.into_raw_sql();
-                        let t = match &self.application {
-                            Some(inputs) => t.with_application_inputs(inputs.clone())?,
-                            None => t,
-                        };
-                        e.insert(t)
-                    }
-                };
+            if let Step::Cached { table, .. }
+            | Step::Table { table, .. }
+            | Step::Search { table, .. } = step
+            {
+                let t =
+                    match self.tables.entry(table.clone()) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            let mut t = Table::from_source(&self.source, e.key())?.into_raw_sql();
+                            if let Some(edits) = self.source.get_node("db").and_then(|db| {
+                                crate::declaration::attr(db, "_asql_live_conditions")
+                            }) {
+                                t.relations.apply_conditions(edits)?;
+                            }
+                            let t = match &self.application {
+                                Some(inputs) => t.with_application_inputs(inputs.clone())?,
+                                None => t,
+                            };
+                            e.insert(t)
+                        }
+                    };
                 t.environment = env.clone();
             }
         }
@@ -253,6 +275,12 @@ impl RawCompiler {
         for step in steps {
             let shared = matches!(step, Step::Cte { .. });
             let query = match step {
+                Step::Cached {
+                    table,
+                    physical,
+                    sort,
+                    columns,
+                } => self.tables[&table].cache_source(&physical, sort.as_deref(), columns)?,
                 Step::Table {
                     table,
                     options: opts,
@@ -282,6 +310,7 @@ impl RawCompiler {
                         "UNION ALL" => a.union_all(b)?,
                         "INTERSECT" => a.intersect(b)?,
                         "EXCEPT" => a.except(b)?,
+                        "RRF" if self.dialect == "postgres" => a.combine(b, "RRF")?,
                         _ => return Err(Error::Composition("Unknown set operation".into())),
                     }
                 }
@@ -344,24 +373,32 @@ impl RawCompiler {
                     table,
                     method,
                     reason,
-                }) => Ok(
-                    json!({"error":reason.to_string(),"missing_input":{"table":table,"method":method}}),
-                ),
+                }) => {
+                    let mut msg = json!({"error":reason.to_string(),"missing_input":{"table":table,"method":method}});
+                    if matches!(*reason, Error::UnsupportedFeature(_)) {
+                        msg["kind"] = json!("unsupported_feature");
+                    }
+                    Ok(msg)
+                }
                 result => result,
             };
         }
         let (query, count) = self.resolve(request)?;
         let p = query.read_plan(count)?;
+        let origins = query.cache_origins(&p.columns);
         let scopes = p
             .scoped
             .as_ref()
             .map(|s| json!({"targets":s.targets,"missing":s.missing,"fixed":s.fixed}));
         let mut response = json!({"compiler":"asqueel-rust-raw/1","dialect":self.dialect,
-            "sql":p.sql,"params":p.params,"columns":p.columns,
+            "sql":p.sql,"params":p.params,"columns":p.columns,"origins":origins,
             "input_parameters":p.input_parameters,"local_parameters":p.local_parameters(),
             "environment_keys":p.environment_keys,"evaluate_bag_columns":p.evaluate_bag_columns,
             "for_update":p.for_update,"lock_table":p.lock_table,"lock_column":p.lock_column,
             "scopes":scopes,"dependencies":p.dependencies});
+        if let Some(clauses) = p.clauses {
+            response["clauses"] = *clauses;
+        }
         if !p.warnings.is_empty() {
             response["warnings"] = json!(p.warnings);
         }
@@ -382,6 +419,15 @@ impl RawCompiler {
 
     /// Physical schema, table, scalar primary key and plain DATE columns.
     pub fn postgres_columns(&self) -> Result<Vec<PostgresColumns>, Error> {
+        Ok(self
+            .postgres_metadata()?
+            .into_iter()
+            .map(|m| m.columns)
+            .collect())
+    }
+
+    /// Collect all optimizer metadata in one traversal of the prepared model.
+    pub fn postgres_metadata(&self) -> Result<Vec<PostgresMetadata>, Error> {
         use crate::declaration;
         if self.dialect != "postgres" {
             return Ok(Vec::new());
@@ -405,14 +451,25 @@ impl RawCompiler {
                     .filter(|(_, dtype)| dtype.as_str() == "D")
                     .filter_map(|(column, _)| model.columns.get(column).cloned())
                     .collect();
+                let text = model
+                    .dtypes
+                    .iter()
+                    .filter(|(_, dtype)| dtype.as_str() == "T")
+                    .filter_map(|(column, _)| model.columns.get(column).cloned())
+                    .collect();
                 keys.entry((model.schema, model.name))
                     .and_modify(|v| *v = None)
-                    .or_insert(Some((key, dates)));
+                    .or_insert(Some((key, dates, text)));
             }
         }
         Ok(keys
             .into_iter()
-            .filter_map(|((s, t), metadata)| metadata.map(|(key, dates)| (s, t, key, dates)))
+            .filter_map(|((s, t), metadata)| {
+                metadata.map(|(key, dates, text)| PostgresMetadata {
+                    columns: (s, t, key, dates),
+                    text,
+                })
+            })
             .collect())
     }
 }

@@ -64,6 +64,7 @@ impl VirtualRelation {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Endpoint {
     pub table: String,
     pub column: String,
@@ -80,6 +81,7 @@ impl Endpoint {
     }
 }
 
+#[derive(Clone)]
 struct Joiner {
     many: Endpoint,
     one: Endpoint,
@@ -119,6 +121,73 @@ pub(crate) struct Traversal<'a> {
 
 #[derive(Clone, Default)]
 pub(crate) struct Relations(BTreeMap<String, BTreeMap<String, Result<Edge, String>>>);
+
+fn between_condition(spec: &str) -> Result<String, Error> {
+    let parts: Vec<_> = spec.split(';').collect();
+    let [value, low, high] = parts.as_slice() else {
+        return Err(Error::Relation("between needs value;low;high".into()));
+    };
+    Ok(format!(
+        "
+                ({low} IS NULL AND {high} IS NOT NULL AND {value}<{high}) OR
+                ({low} IS NOT NULL AND {high} IS NULL AND {value}>={low}) OR
+                ({low} IS NOT NULL AND {high} IS NOT NULL AND
+                    {value} >= {low} AND {value} < {high}) OR
+                ({low} IS NULL AND {high} IS NULL)
+            "
+    ))
+}
+
+/// Model edits are directional. Do not change the Arc shared by the opposite
+/// traversal. Apply them after alias inheritance, before caching this table.
+type LiveCondition = (String, String, Option<(String, String)>);
+
+impl Relations {
+    pub(crate) fn apply_conditions(&mut self, encoded: &str) -> Result<(), Error> {
+        let edits: Vec<LiveCondition> =
+            serde_json::from_str(encoded).map_err(|e| Error::InvalidModel(e.to_string()))?;
+        for (table, label, edit) in edits {
+            let item = self
+                .0
+                .get_mut(&table)
+                .and_then(|edges| edges.get_mut(&label))
+                .ok_or_else(|| Error::Relation(format!("Unknown relation {table}.@{label}")))?;
+            let edge = item.as_mut().map_err(|e| Error::Relation(e.clone()))?;
+            let (j, many) = match edge {
+                Edge::Forward(j) => (Arc::make_mut(j), false),
+                Edge::Inverse(j) => {
+                    let j = Arc::make_mut(j);
+                    let many = !j.one_one;
+                    (j, many)
+                }
+            };
+            let Some((kind, value)) = edit else {
+                j.condition = None;
+                j.custom_condition = None;
+                continue;
+            };
+            let key = match kind.as_str() {
+                "join_on" => "join_on",
+                "cnd" => "cnd",
+                "between" => "between",
+                _ => {
+                    return Err(Error::Relation(format!(
+                        "Invalid condition on {table}.@{label}"
+                    )))
+                }
+            };
+            j.custom_condition = Some(key);
+            // Many operations reject custom conditions by name before
+            // evaluating the expression, even for an invalid interval.
+            j.condition = Some(if key == "between" && !many {
+                between_condition(&value)?
+            } else {
+                value
+            });
+        }
+        Ok(())
+    }
+}
 
 impl Relations {
     pub fn build(packages: &[BagNode]) -> Result<Self, Error> {
@@ -182,19 +251,7 @@ impl Relations {
         let condition = if let Some(sql) = condition {
             Some(sql.to_owned())
         } else if let Some(spec) = attr(node, "between").filter(|s| !s.is_empty()) {
-            let parts: Vec<_> = spec.split(';').collect();
-            let [value, low, high] = parts.as_slice() else {
-                return Err(Error::Relation("between needs value;low;high".into()));
-            };
-            Some(format!(
-                "
-                ({low} IS NULL AND {high} IS NOT NULL AND {value}<{high}) OR
-                ({low} IS NOT NULL AND {high} IS NULL AND {value}>={low}) OR
-                ({low} IS NOT NULL AND {high} IS NOT NULL AND
-                    {value} >= {low} AND {value} < {high}) OR
-                ({low} IS NULL AND {high} IS NULL)
-            "
-            ))
+            Some(between_condition(spec)?)
         } else {
             None
         };

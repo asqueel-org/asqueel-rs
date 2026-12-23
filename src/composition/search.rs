@@ -285,6 +285,15 @@ impl Table {
 }
 
 pub(super) fn fuse(text: Rows, vector: Rows) -> Result<Rows, Error> {
+    if text.fields.last().map(|f| f.name.as_str()) != Some("rank")
+        || vector.fields.last().map(|f| f.name.as_str()) != Some("distance")
+        || !text.fields.iter().any(|f| f.name == "pkey")
+        || !vector.fields.iter().any(|f| f.name == "pkey")
+    {
+        return Err(Error::Composition(
+            "Invalid hybrid search projections".into(),
+        ));
+    }
     let mut fields = set_fields(
         &text.fields[..text.fields.len() - 1],
         &vector.fields[..vector.fields.len() - 1],
@@ -361,6 +370,7 @@ impl SqlQuery<'_> {
     /// renamed. The outer page must not capture the binding.
     pub(crate) fn bind_search_inputs(&mut self, values: &[(String, Value)]) {
         match &mut self.source {
+            super::Source::Cached(_) => {}
             super::Source::Table => self.bindings.extend_from_slice(values),
             super::Source::Derived(parent) => parent.bind_search_inputs(values),
             super::Source::Set(_, left, right) => {

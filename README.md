@@ -154,6 +154,24 @@ let page = item.cached("page1:all")?.fetch(&mut cache_db, kw! {
 })?;
 ```
 
+Re-run the installer (or Python migration) to upgrade the catalog. Refresh
+old snapshots to populate the projection before using the read compiler.
+The original window method also works without projection metadata.
+
+```rust
+let cached = item.cached("page1:all")?;
+let groups = cached.query(&mut cache_db, kw! {
+    columns: "$grp, COUNT(*) AS n", group_by: "$grp", order_by: "n DESC, $grp", limit: 30,
+})?;
+let group_count = cached.count(&mut cache_db, kw! {
+    columns: "$grp, COUNT(*) AS n", group_by: "$grp",
+})?;
+```
+
+Search restricts the rows before grouping. Count ignores outer pagination.
+Projected foreign keys support navigation using the projected alias.
+A related field is read live, whereas a saved field keeps its original value.
+
 PostgreSQL creates an indexed, unlogged table in the reserved schema `_asql_`.
 `total` is the number of materialized rows. The window starts at zero, uses
 the requested sort and breaks ties with the declared primary key. The snapshot
@@ -823,3 +841,16 @@ running `tests/raw_dialects.py`. Use that file as standard input to
 `cargo run --locked --example dialect_syntax` in the sibling
 `asqueel-optimizer-rs` directory. The example uses sqlparser only.
 This checks SQL Server syntax without opening a SQL Server connection.
+
+### PostgreSQL primary keys and relations
+
+**Never use `citext` in a primary key or at either end of a relation.**
+The rule applies to every component of a composite key, nullable references,
+logical relations without an SQL foreign key and virtual relations.
+Use `text` for identity. Keep case-insensitive search on a separate descriptive
+column. In particular, `ABC` and `abc` must not collapse into one group.
+
+Asqueel's `T` does not prove that the physical column is `text`. Run the
+Migration preflight against existing PostgreSQL databases before deploying.
+A physical `citext` key must be reviewed and corrected explicitly. A descriptive
+`citext` field that is not a key may still be read as `T`.
