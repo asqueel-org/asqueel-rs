@@ -86,6 +86,7 @@ pub(crate) struct Compiled {
     has_order: bool,
     ordering: String,
     grouping: Option<String>,
+    having: Option<String>,
 }
 
 /// The FROM placeholder of a derived SELECT, as Python plan.maintable.
@@ -1317,14 +1318,25 @@ impl<'a> SelectContext<'a> {
                 .is_some_and(|s| s.to_ascii_uppercase().contains("OR"));
         let mut slots = Vec::new();
         let mut constants = Vec::new();
+        // The alias dictionary describes authored projections only. Names
+        // assigned by projection_columns belong to the result metadata.
+        if self.table.raw_sql && matches!(self.kind, Kind::Root) {
+            for term in split_sql(&columns, ",")? {
+                let (expr, alias) = split_alias(term.trim())?;
+                if let Some(label) = alias {
+                    let label = label
+                        .strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .unwrap_or(label);
+                    aliases.insert(label.replace("\"\"", "\""), expr.to_owned());
+                }
+            }
+        }
         for column in projection_columns(&columns, ident, &names, self.table.raw_sql)? {
             let parts = split_sql(&column, " AS ")?;
             let mut item = None;
             if parts.len() == 2 {
                 let (value, name) = (parts[0].trim(), parts[1].trim());
-                if self.table.raw_sql && matches!(self.kind, Kind::Root) {
-                    aliases.insert(name.to_owned(), value.to_owned());
-                }
                 let name = if QUOTED_NAME.is_match(name) {
                     Some(name[1..name.len() - 1].replace("\"\"", "\""))
                 } else if self.composition && SIMPLE_NAME.is_match(name) {
@@ -1535,7 +1547,20 @@ impl<'a> SelectContext<'a> {
             );
             self.scalar_sources.extend(joins);
             replacements.extend(leaves);
-            let (joins, leaves) = self.sources.lower(dialect, &uses, enabled);
+            // A filter on the collection itself consumes the ranked result.
+            // It must not be evaluated inside the owner's eligibility scan.
+            let eligible = if limit.is_some() || offset.is_some() || !self.join_order.is_empty() {
+                None
+            } else if filter_sql.contains("\0collection")
+                && !filter_sql.to_ascii_uppercase().contains(" AND ")
+            {
+                Some("")
+            } else {
+                (shared_sources::stable(&filter_sql)
+                    && !filter_sql.to_ascii_uppercase().contains("SELECT"))
+                .then_some(filter_sql.as_str())
+            };
+            let (joins, leaves) = self.sources.lower(dialect, &uses, enabled, eligible);
             self.scalar_sources.extend(joins);
             replacements.extend(leaves);
         }
@@ -1628,7 +1653,7 @@ impl<'a> SelectContext<'a> {
         if let Some(mode) = &for_update {
             if dialect == crate::Dialect::DuckDb {
                 return Err(Error::UnsupportedFeature(
-                    "DuckDB does not support row locks".into(),
+                    "DuckDB does not support row locks (for_update)".into(),
                 ));
             }
             if dialect == crate::Dialect::Mssql && !mode.is_empty() {
@@ -1753,6 +1778,7 @@ impl<'a> SelectContext<'a> {
             has_order,
             ordering: consumer_order,
             grouping: group_sql,
+            having: having_sql,
             projection,
             filter: filter_sql,
             plan: crate::SelectPlan {

@@ -358,9 +358,13 @@ impl RawCompiler {
                     table,
                     method,
                     reason,
-                }) => Ok(
-                    json!({"error":reason.to_string(),"missing_input":{"table":table,"method":method}}),
-                ),
+                }) => {
+                    let mut msg = json!({"error":reason.to_string(),"missing_input":{"table":table,"method":method}});
+                    if matches!(*reason, Error::UnsupportedFeature(_)) {
+                        msg["kind"] = json!("unsupported_feature");
+                    }
+                    Ok(msg)
+                }
                 result => result,
             };
         }

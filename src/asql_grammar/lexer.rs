@@ -81,6 +81,11 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
     while i < tokens.len() {
         let token = tokens[i];
         let word = token.as_str();
+        // The SQL lexer yields strings, identifiers and comments as whole
+        // tokens. A standalone separator cannot belong to a read clause.
+        if word == ";" {
+            return Err(Error::Query(format!("statement separator in {role}")));
+        }
         let range = token.range();
         let at = |n: usize| tokens.get(i + n).map_or("", |t| t.as_str());
         let next = at(1);
@@ -149,7 +154,11 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
                     let close = tokens[i + 1..]
                         .iter()
                         .position(|t| t.as_str() == "]")
-                        .ok_or_else(|| Error::Query("wrong level: missing :)".into()))?
+                        .ok_or_else(|| {
+                            Error::Query(
+                                "wrong level: missing :) (missing closing parenthesis)".into(),
+                            )
+                        })?
                         + i
                         + 1;
                     enc.put("QUOTED_NAME", token.start()..tokens[close].end())?;
@@ -181,7 +190,9 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
                     return Err(Error::Query("list index out of range".into()));
                 };
                 if (word == "]") != (&s[enc.spans[begin].clone()] == "[") {
-                    return Err(Error::Query("wrong level: missing :)".into()));
+                    return Err(Error::Query(
+                        "wrong level: missing :) (missing closing parenthesis)".into(),
+                    ));
                 }
                 enc.ends[begin] = enc.spans.len();
                 after_selector = matches!(closed, "@" | "@min" | "@max");
@@ -248,7 +259,7 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
                 if !after_selector && next != "@" && at(2) == "(" {
                     if terminal(next).is_none() {
                         return Err(Error::UnsupportedFeature(format!(
-                            ".{next}() is not a relation operation"
+                            ".{next}() is not a relation operation: many_{next} is not available in this release"
                         )));
                     }
                     next_mode = Some(next);
@@ -315,6 +326,11 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
                     "to_json" => "to_json",
                     _ => word,
                 });
+                if terminal(&word.to_ascii_lowercase()).is_none() {
+                    return Err(Error::UnsupportedFeature(format!(
+                        "aggregate: {word}() is not available in this release"
+                    )));
+                }
                 enc.put(&word.to_ascii_lowercase(), range)?;
                 i += 1;
                 continue;
@@ -421,7 +437,9 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
         ));
     }
     if !enc.stack.is_empty() {
-        return Err(Error::Query("wrong level: missing :)".into()));
+        return Err(Error::Query(
+            "wrong level: missing :) (missing closing parenthesis)".into(),
+        ));
     }
     Ok((enc.output, enc.spans, enc.ends))
 }

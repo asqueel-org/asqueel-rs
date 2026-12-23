@@ -103,7 +103,10 @@ impl<'a> SelectContext<'a> {
     ) -> Result<Option<(&'a TableModel, usize, &'a VirtualRelation)>, Error> {
         let mut steps = path.split('.').collect::<Vec<_>>();
         let name = steps.pop().unwrap().trim_start_matches('@');
-        let (base, owner) = self.find_relation_alias(&steps, model, alias)?;
+        let (base, owner) = self.find_relation_alias(&steps, model, alias).map_err(|error|match error{
+            Error::ManyRelation(edge)=>Error::UnsupportedFeature(format!("{path}: a path through the many relation @{edge} is not available in this release")),
+            other=>other
+        })?;
         // Resolve an authored edge here. Only a missing edge inside the
         // definition of a virtual relation needs the qualified model error.
         let relation = owner.virtual_relations.get(name);

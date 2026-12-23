@@ -412,6 +412,24 @@ pub(crate) fn parse(text: &str, role: &str) -> Result<Node, Error> {
     let mut grammar = AsqlGrammar::default();
     crate::asql_parser::parse_into(&encoded, &mut tree, "expression", &mut grammar).map_err(
         |e| {
+            let term = text.trim();
+            if role == "columns" && term.starts_with("*@") && crate::symbol(&term[2..]) {
+                return Error::UnsupportedFeature(format!(
+                    "column wildcard '{term}' is not available"
+                ));
+            }
+            if role == "where" && term.starts_with("#ENV(") {
+                return Error::Query("#ENV is expanded only in a formulaColumn sql_formula".into());
+            }
+            if role == "where"
+                && term.starts_with("#TSQUERY(")
+                && term.ends_with(')')
+                && !term.contains(',')
+            {
+                return Error::UnsupportedFeature(
+                    "macro #TSQUERY is not available in this release with a single argument".into(),
+                );
+            }
             diagnostic(
                 text,
                 role,

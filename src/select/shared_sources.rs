@@ -176,7 +176,8 @@ impl SelectContext<'_> {
         plan: &Compiled,
     ) -> Option<(String, String)> {
         if self.table.dialect != Dialect::Sqlite
-            || !matches!(self.kind, Kind::Root)
+            || matches!(self.kind, Kind::Child)
+            || self.source_sql.is_some()
             || self.root.physical_keys.len() != 1
             || plan.plan.dependencies.offset.is_some()
             || child
@@ -185,7 +186,7 @@ impl SelectContext<'_> {
                 .values()
                 .any(|s| s.to_ascii_lowercase().starts_with("__asq_"))
             || !stable(&plan.plan.sql)
-            || plan.plan.sql.contains("\nHAVING ")
+            || (plan.having.is_some() && plan.grouping.is_none())
         {
             return None;
         }
@@ -193,12 +194,41 @@ impl SelectContext<'_> {
         if !matches!(self.root.dtypes.get(pk)?.as_str(), "I" | "L") {
             return None;
         }
-        let owner = format!("\"{}0\".{}", self.alias_prefix, self.root.column(pk).ok()?);
-        let expr = plan.filter.replace(['(', ')', ' '], "");
-        let (fk, rhs) = expr.split_once('=')?;
-        static COL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^"\w+"\."\w+"$"#).unwrap());
-        if rhs != owner || !COL.is_match(fk) || plan.plan.sql.matches(&owner).count() != 1 {
+        let alias = format!("\"{}0\"", self.alias_prefix);
+        let id = match self.kind {
+            Kind::Root => self.root.column(pk).ok()?,
+            Kind::Derived(d) if plan.grouping.is_some() => d.root_field(self.root, pk).ok()?,
+            _ => return None,
+        };
+        let owner = format!("{alias}.{id}");
+        // Only a single owner equality and an optional local comparison may
+        // be lifted. A second outer reference changes the partition.
+        static EDGE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"^\(\(?("\w+"\."\w+")=\(?("\w+"\."\w+")\)?\)?(?: AND ("\w+"\."\w+" *(?:>=|<=|>|<|=) *:\w+))?\)$"#).unwrap()
+        });
+        let edge = EDGE.captures(&plan.filter)?;
+        let fk = &edge[1];
+        if edge[2] != owner
+            || plan.plan.sql.matches(&owner).count() != 1
+            || plan.plan.sql.matches(&format!("{alias}.")).count() != 1
+        {
             return None;
+        }
+        let mut predicate = format!("{fk} IS NOT NULL");
+        if plan.grouping.is_some() {
+            let owners = if matches!(self.kind, Kind::Root) {
+                self.root.qualified_name().ok()?
+            } else {
+                super::DERIVED_FROM.into()
+            };
+            predicate =
+                format!("{fk} IN (SELECT {owner} FROM {owners} AS {alias}\0eligible_owners\0)");
+        }
+        if let Some(extra) = edge.get(3) {
+            if plan.grouping.is_none() {
+                return None;
+            }
+            predicate += &format!(" AND {}", extra.as_str());
         }
         let projection = if child.physical_rows {
             format!("\"{}0\".*", child.alias_prefix)
@@ -211,8 +241,13 @@ impl SelectContext<'_> {
             .map(|g| format!(" GROUP BY {fk}, {g}"))
             .unwrap_or_default();
         let cols = format!("{fk} AS \"__asq_owner\", {projection}");
+        let having = plan
+            .having
+            .as_ref()
+            .map(|h| format!(" HAVING {h}"))
+            .unwrap_or_default();
         let query = child
-            .render(&cols, &format!(" WHERE {fk} IS NOT NULL{group}"), false)
+            .render(&cols, &format!(" WHERE {predicate}{group}{having}"), false)
             .ok()?;
         Some((query, owner))
     }
@@ -243,6 +278,7 @@ impl Registry {
         d: Dialect,
         uses: &str,
         enabled: bool,
+        owner_filter: Option<&str>,
     ) -> (Vec<String>, Vec<(String, String)>) {
         let mut joins = Vec::new();
         let mut leaves = Vec::new();
@@ -258,6 +294,19 @@ impl Registry {
                 }
             }
             if let Some((join, values)) = rewrite {
+                let mut join = join;
+                if join.contains("\0eligible_owners\0") {
+                    let Some(filter) = owner_filter else {
+                        leaves.extend(all.iter().map(|v| (v.token.clone(), v.original.clone())));
+                        continue;
+                    };
+                    let filter = if filter.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" WHERE {filter}")
+                    };
+                    join = join.replace("\0eligible_owners\0", &filter);
+                }
                 joins.push(join);
                 leaves.extend(used.iter().zip(values).map(|(v, s)| (v.token.clone(), s)));
             } else {
@@ -321,11 +370,17 @@ fn chosen(
     if d == Dialect::Sqlite {
         // With an additional key lookup the row must be chosen only once.
         // Leave simple scalar lookups alone until a window is costed.
-        if longest.joins.is_empty() || !first.predicate.is_empty() {
+        let (keyed, owner) = keyed?;
+        let grouped = keyed.contains("\0eligible_owners\0");
+        if !grouped && (longest.joins.is_empty() || !first.predicate.is_empty()) {
             return None;
         }
-        let (keyed, owner) = keyed?;
-        let body=format!("SELECT {alias}.\"__asq_owner\", {}, ROW_NUMBER() OVER (PARTITION BY {alias}.\"__asq_owner\" ORDER BY {}) AS \"__asq_choice\" FROM ({keyed}) AS {alias} {}",
+        let filter = if first.predicate.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", first.predicate)
+        };
+        let body=format!("SELECT {alias}.\"__asq_owner\", {}, ROW_NUMBER() OVER (PARTITION BY {alias}.\"__asq_owner\" ORDER BY {}) AS \"__asq_choice\" FROM ({keyed}) AS {alias} {}{filter}",
             project(fields), first.order,longest.joins.join(" "));
         return Some((format!("\n LEFT JOIN ({body}) AS {name} ON {name}.\"__asq_owner\" = {owner} AND {name}.\"__asq_choice\" = 1"),values));
     }

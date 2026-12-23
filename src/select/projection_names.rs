@@ -123,7 +123,14 @@ pub(super) fn projected_order(
         // predicate or a DISTINCT projection needs a positional reference.
         let upper = expr.to_ascii_uppercase();
         let selects = upper.matches("SELECT ").count();
-        if (distinct || selects == 0 || (selects == 1 && upper.contains("EXISTS")))
+        // SQL Server renders a nullable predicate twice to distinguish
+        // false from unknown. Match the complete projected CASE expression.
+        let boolean_case = selects == 2
+            && upper.starts_with("CASE WHEN ")
+            && upper.matches("EXISTS").count() == 2
+            && upper.contains(" THEN 1 WHEN NOT (")
+            && upper.ends_with(" THEN 0 END");
+        if (distinct || selects == 0 || boolean_case || (selects == 1 && upper.contains("EXISTS")))
             && !SIMPLE.is_match(expr)
             && !expr.contains("--")
             && !expr.contains("/*")
