@@ -1531,7 +1531,7 @@ impl<'a> SelectContext<'a> {
             let (joins, leaves) = self.buckets.lower(
                 dialect,
                 &uses,
-                enabled && (dialect != Dialect::Sqlite || all_owners),
+                enabled && (dialect != crate::Dialect::Sqlite || all_owners),
             );
             self.scalar_sources.extend(joins);
             replacements.extend(leaves);

@@ -122,7 +122,18 @@ impl Lookup {
         // A custom join may replace the declared FK. Require the actual
         // equality to cover the full target PK and exclude disjunctions.
         let rhs = format!("{}.{}", self.alias, self.key);
-        let Some((lhs, right)) = self.condition.rsplit_once('=') else {
+        // A nullable forward edge adds a PK guard around the next lookup.
+        // Match the exact wrapper emitted by get_relation_alias.
+        let condition = match self.condition.split_once(" IS NOT NULL AND (") {
+            Some((guard, rest)) if plain_column(guard) && !guard.starts_with(&self.alias) => {
+                let Some(inner) = rest.strip_suffix(')') else {
+                    return false;
+                };
+                inner
+            }
+            _ => self.condition.as_str(),
+        };
+        let Some((lhs, right)) = condition.rsplit_once('=') else {
             return false;
         };
         right.trim() == rhs
