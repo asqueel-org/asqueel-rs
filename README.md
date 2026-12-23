@@ -823,3 +823,16 @@ running `tests/raw_dialects.py`. Use that file as standard input to
 `cargo run --locked --example dialect_syntax` in the sibling
 `asqueel-optimizer-rs` directory. The example uses sqlparser only.
 This checks SQL Server syntax without opening a SQL Server connection.
+
+### PostgreSQL primary keys and relations
+
+**Never use `citext` in a primary key or at either end of a relation.**
+The rule applies to every component of a composite key, nullable references,
+logical relations without an SQL foreign key and virtual relations.
+Use `text` for identity. Keep case-insensitive search on a separate descriptive
+column. In particular, `ABC` and `abc` must not collapse into one group.
+
+Asqueel's `T` does not prove that the physical column is `text`. Run the
+Migration preflight against existing PostgreSQL databases before deploying.
+A physical `citext` key must be reviewed and corrected explicitly. A descriptive
+`citext` field that is not a key may still be read as `T`.

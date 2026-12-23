@@ -10,6 +10,13 @@ use std::collections::BTreeMap;
 /// Physical schema, table, optional scalar primary key and DATE columns.
 pub type PostgresColumns = (String, String, Option<String>, Vec<String>);
 
+/// Column metadata used to protect correlated PostgreSQL aggregates.
+pub struct PostgresMetadata {
+    pub columns: PostgresColumns,
+    /// T cannot distinguish a physical text column from an unmanaged citext column.
+    pub text: Vec<String>,
+}
+
 pub struct RawCompiler {
     source: std::sync::Arc<Bag>,
     application: Option<crate::ApplicationInputs>,
@@ -386,6 +393,15 @@ impl RawCompiler {
 
     /// Physical schema, table, scalar primary key and plain DATE columns.
     pub fn postgres_columns(&self) -> Result<Vec<PostgresColumns>, Error> {
+        Ok(self
+            .postgres_metadata()?
+            .into_iter()
+            .map(|m| m.columns)
+            .collect())
+    }
+
+    /// Collect all optimizer metadata in one traversal of the prepared model.
+    pub fn postgres_metadata(&self) -> Result<Vec<PostgresMetadata>, Error> {
         use crate::declaration;
         if self.dialect != "postgres" {
             return Ok(Vec::new());
@@ -409,14 +425,25 @@ impl RawCompiler {
                     .filter(|(_, dtype)| dtype.as_str() == "D")
                     .filter_map(|(column, _)| model.columns.get(column).cloned())
                     .collect();
+                let text = model
+                    .dtypes
+                    .iter()
+                    .filter(|(_, dtype)| dtype.as_str() == "T")
+                    .filter_map(|(column, _)| model.columns.get(column).cloned())
+                    .collect();
                 keys.entry((model.schema, model.name))
                     .and_modify(|v| *v = None)
-                    .or_insert(Some((key, dates)));
+                    .or_insert(Some((key, dates, text)));
             }
         }
         Ok(keys
             .into_iter()
-            .filter_map(|((s, t), metadata)| metadata.map(|(key, dates)| (s, t, key, dates)))
+            .filter_map(|((s, t), metadata)| {
+                metadata.map(|(key, dates, text)| PostgresMetadata {
+                    columns: (s, t, key, dates),
+                    text,
+                })
+            })
             .collect())
     }
 }

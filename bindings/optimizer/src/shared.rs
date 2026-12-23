@@ -142,6 +142,9 @@ pub(super) fn candidate(q: &Query, catalog: &super::Keys, plan: super::Plan) -> 
             if column(ik)?.0 != local || column(ok)?.0 != parent {
                 return None;
             }
+            if catalog.unverified_text(child, ik)? {
+                return None;
+            }
             let (kind, filter) = classify(&pred, child, &local, &parent)?;
             let group = (child, ik, ok, kind);
             if shared.as_ref().is_some_and(|prev| prev != &group) {

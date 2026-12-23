@@ -252,7 +252,9 @@ pub(super) fn candidate(
                 selection.page = false;
             }
         }
-        if selection.lateral(plan) {
+        // The raw compiler also serves callers that never ran Migration.
+        // GROUP BY on citext can collapse two distinct text owner keys.
+        if selection.lateral(plan) || catalog.unverified_text(child, ik)? {
             source+=&format!(" LEFT JOIN LATERAL (SELECT {} FROM {child} WHERE {ik} = {ok}) AS __asql_group ON true",measures.join(", "));
             "lateral_measures"
         } else {

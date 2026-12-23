@@ -243,6 +243,17 @@ fn resolve_types(source: &mut Cow<'_, Bag>) -> Result<(), Error> {
                     let Some(name) = attr(col, "dtype").filter(|s| !super::builtin_dtype(s)) else {
                         continue;
                     };
+                    if name
+                        .trim()
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|s| s.trim_matches('"').eq_ignore_ascii_case("citext"))
+                    {
+                        return Err(Error::InvalidModel(format!(
+                            "{}.{}.{}: citext is forbidden in primary keys and relation keys, including virtual relations. Use T for descriptive text",
+                            pkg.label, table.label, col.label
+                        )));
+                    }
                     let ty = members(pkg, "options")
                         .iter()
                         .find(|ty| {
