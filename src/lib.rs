@@ -238,6 +238,7 @@ struct TableModel {
     virtual_relations: BTreeMap<String, relations::VirtualRelation>,
     pkey: Option<String>,
     physical_keys: Vec<String>,
+    probe_indexes: Vec<Vec<String>>,
     policies: policies::Policies,
     dtypes: BTreeMap<String, String>,
     vector_sizes: BTreeMap<String, usize>,
@@ -298,6 +299,7 @@ impl TableModel {
             fullname,
             pkey: None,
             physical_keys: Vec::new(),
+            probe_indexes: Vec::new(),
             remote_store: false,
             virtual_relations: Default::default(),
             policies: Default::default(),
@@ -333,6 +335,30 @@ impl TableModel {
             &name,
             columns,
         )?;
+        // A declared regular index may make a correlated lookup cheaper.
+        // Ignore partial and expression indexes. Preserve logical key order.
+        for index in declaration::members(table, "indexes") {
+            if index.attrs.contains_key("where")
+                || declaration::attr(index, "method")
+                    .is_some_and(|s| !s.eq_ignore_ascii_case("btree"))
+            {
+                continue;
+            }
+            let Some(cols) = index.attrs.get("columns").and_then(declaration::json_data) else {
+                continue;
+            };
+            let names: Vec<String> = match cols {
+                Value::String(s) => s.split(',').map(|n| n.trim().to_owned()).collect(),
+                Value::Array(values) => values
+                    .iter()
+                    .map_while(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+                _ => continue,
+            };
+            if !names.is_empty() && names.iter().all(|n| model.columns.contains_key(n)) {
+                model.probe_indexes.push(names);
+            }
+        }
         model.remote_store =
             !matches!(declaration::attr(pkg, "storename"), None | Some("_main_db"));
         model.implicit_schema = [table, pkg]

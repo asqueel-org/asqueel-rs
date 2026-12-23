@@ -89,7 +89,7 @@ impl SelectContext<'_> {
         let mut keys = vec![];
         for (pk, fk) in local.iter().zip(remote) {
             let t = self.root.dtypes.get(pk)?;
-            if !matches!(t.as_str(), "I" | "L" | "H") || child.dtypes.get(fk) != Some(t) {
+            if !matches!(t.as_str(), "I" | "L") || child.dtypes.get(fk) != Some(t) {
                 return None;
             }
             keys.push((child.column(fk).ok()?, self.root.column(pk).ok()?));
@@ -107,6 +107,23 @@ impl SelectContext<'_> {
             output.push(format!(r#"COALESCE("__asql_hits"."f{i}",0) AS "{name}""#));
         }
         let alias = common?;
+        // A covering index on the ordered correlation keys followed by
+        // the compared column avoids the materialization on these shapes.
+        if (self.table.dialect == Dialect::Sqlite
+            || (self.table.dialect == Dialect::Mysql && remote.len() > 1))
+            && child.probe_indexes.iter().any(|cols| {
+                cols.starts_with(remote)
+                    && cols
+                        .get(remote.len())
+                        .and_then(|n| child.column(n).ok())
+                        .is_some_and(|field| {
+                            let prefix = format!("{alias}.{field}");
+                            tests.iter().all(|test| test.starts_with(&prefix))
+                        })
+            })
+        {
+            return None;
+        }
         let mut projection = vec![];
         let mut on = vec![];
         let mut group = vec![];
