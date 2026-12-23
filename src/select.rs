@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 
 pub(crate) mod dependencies;
 mod dialects;
+mod direct_exists;
 mod legacy;
 pub(crate) mod search;
 use legacy::{projection_columns, split_alias, split_sql, terms, FieldReferences};
@@ -1257,6 +1258,20 @@ impl<'a> SelectContext<'a> {
                 }
             }
         }
+        let mut clauses = String::new();
+        let render = |clause: &String| references.substitute(clause, false);
+        let mut filter_sql = match &filter {
+            Some(filter) => dialects::conditions(render(filter)?, &bits, true),
+            None => String::new(),
+        };
+        let required =
+            if self.table.raw_sql && !aggregate && group.is_none() && having.is_none() && !numbered
+            {
+                direct_exists::required(predicate_text, &predicate_nodes)
+            } else {
+                None
+            };
+        let mut constants = Vec::new();
         for column in projection_columns(&columns, ident, &names, self.table.raw_sql)? {
             let parts = split_sql(&column, " AS ")?;
             let mut item = None;
@@ -1318,6 +1333,13 @@ impl<'a> SelectContext<'a> {
                 column
             };
             let resolved = references.substitute(&column, true)?;
+            if let Some(sign) = required {
+                if let Some(literal) =
+                    direct_exists::literal(&resolved, &filter_sql, sign, dialect)?
+                {
+                    constants.push((projection.len(), literal));
+                }
+            }
             projection.push(if dialect == crate::Dialect::Mssql {
                 dialects::project(dialects::conditions(resolved, &bits, false))?
             } else {
@@ -1332,12 +1354,6 @@ impl<'a> SelectContext<'a> {
             }
             result_columns.clear();
         }
-        let mut clauses = String::new();
-        let render = |clause: &String| references.substitute(clause, false);
-        let mut filter_sql = match &filter {
-            Some(filter) => dialects::conditions(render(filter)?, &bits, true),
-            None => String::new(),
-        };
         if !filter_sql.is_empty() {
             clauses.push_str(&format!("\nWHERE {filter_sql}"));
         }
@@ -1378,6 +1394,10 @@ impl<'a> SelectContext<'a> {
         } else {
             order_sql
         };
+        // Match ORDER BY against the original expression before folding its slot.
+        for (index, literal) in constants {
+            projection[index] = literal;
+        }
         let (order_sql, outer_sort) = dialects::order(
             order_sql,
             dialect,
