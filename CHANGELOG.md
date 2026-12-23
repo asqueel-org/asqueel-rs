@@ -8,6 +8,11 @@ All notable changes to asqueel (Rust) are recorded here. The format follows
 
 ## [0.12.0] — 2026-12-23
 
+### Cached selections
+
+- Read saved PostgreSQL projections with the ordinary query compiler,
+  including grouping, projected relations and counts before pagination.
+
 ### Model validation
 
 - Reject explicit PostgreSQL `citext` primary keys and relation keys, including virtual relations.

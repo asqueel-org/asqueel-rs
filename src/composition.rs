@@ -51,6 +51,7 @@ impl Snapshot {
             .clone();
         let source = match &query.source {
             Source::Table => Source::Table,
+            Source::Cached(rows) => Source::Cached(rows.clone()),
             Source::Derived(q) => Source::Derived(Box::new(self.own(q))),
             Source::Set(op, a, b) => Source::Set(op, Box::new(self.own(a)), Box::new(self.own(b))),
             Source::Cte(name, hint, body) => {
@@ -85,6 +86,7 @@ pub struct SqlQuery<'t> {
 
 #[derive(Clone)]
 enum Source<'t> {
+    Cached(Arc<Rows>),
     Table,
     Derived(Box<SqlQuery<'t>>),
     Cte(String, Option<bool>, std::sync::Arc<SqlQuery<'t>>),
@@ -324,7 +326,7 @@ impl<'t> std::ops::Sub for SqlQuery<'t> {
 
 /// Python ColumnOrigin. The scope distinguishes two instances of the same table
 /// reached by different joins.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ColumnOrigin {
     source: String,
     scope: Vec<String>,
@@ -985,6 +987,7 @@ impl<C: QueryCompiler + ?Sized> Scopes<'_, C> {
                 self.ctes.insert(key, (id, rows.clone(), sql));
                 return Ok(rows);
             }
+            Source::Cached(rows) => return Ok((**rows).clone()),
             Source::Table => None,
             Source::Derived(source) => Some(self.render(source, true)?),
         };
@@ -1133,6 +1136,15 @@ pub(crate) fn compile_composition<C: QueryCompiler + ?Sized>(
         ctes: IndexMap::new(),
     };
     let mut rows = scopes.render(query, false)?;
+    // Only carry an origin across a set when the branches agree.
+    for (i, field) in rows.fields.iter_mut().enumerate() {
+        field.path = None;
+        field.selected = rows
+            .origins
+            .first()
+            .and_then(|b| b[i].clone())
+            .filter(|o| rows.origins.iter().all(|b| b[i].as_ref() == Some(o)));
+    }
     if count {
         rows.dependencies = crate::SelectDependencies::composed("count", vec![rows.dependencies]);
         rows.sql = format!(
@@ -1173,4 +1185,86 @@ pub(crate) fn compile_composition<C: QueryCompiler + ?Sized>(
         projected_terms: rows.fields.len(),
         columns: rows.fields,
     })
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct CacheField {
+    name: String,
+    dtype: Option<String>,
+    source: Option<String>,
+    #[serde(default)]
+    ui: BTreeMap<String, String>,
+    origin: Option<ColumnOrigin>,
+}
+
+impl Table {
+    pub(crate) fn cache_origin(&self, field: &ResultColumn) -> Option<ColumnOrigin> {
+        field.selected.clone().or_else(|| {
+            field
+                .path
+                .as_deref()
+                .and_then(|p| origin(self, &self.model, p, vec!["0".into()]))
+        })
+    }
+
+    /// The catalog supplies identifiers and logical origins, never a SQL fragment.
+    pub(crate) fn cache_source(
+        &self,
+        physical: &str,
+        sort: Option<&str>,
+        columns: Vec<CacheField>,
+    ) -> Result<SqlQuery<'_>, Error> {
+        let mut fields = Vec::new();
+        let mut branch = Vec::new();
+        let mut names = HashSet::new();
+        let mut projection = Vec::new();
+        for field in columns {
+            if !names.insert(field.name.clone()) {
+                return Err(Error::Composition("Duplicate cache column".into()));
+            }
+            projection.push(format!("r.{}", ident(&field.name)?));
+            branch.push(field.origin);
+            fields.push(ResultColumn {
+                name: field.name,
+                dtype: field.dtype,
+                source: field.source,
+                ui: field.ui,
+                ..Default::default()
+            });
+        }
+        if !names.contains("_rowidx") || !physical.starts_with('p') {
+            return Err(Error::Composition("Invalid cached projection".into()));
+        }
+        let mut sql = format!(
+            "SELECT {} FROM \"_asql_\".{} AS r",
+            projection.join(", "),
+            ident(physical)?
+        );
+        if let Some(s) = sort {
+            if !s.starts_with('s') {
+                return Err(Error::Identifier);
+            }
+            sql=format!("SELECT {}, s._sortidx FROM \"_asql_\".{} AS r JOIN \"_asql_\".{} AS s ON s._rowidx=r._rowidx",projection.join(", "),ident(physical)?,ident(s)?);
+            fields.push(ResultColumn {
+                name: "_sortidx".into(),
+                dtype: Some("L".into()),
+                ..Default::default()
+            });
+            branch.push(None);
+        }
+        let mut q = self.sql_query(vec![]);
+        q.source = Source::Cached(Arc::new(Rows {
+            sql,
+            fields,
+            bags: vec![],
+            origins: vec![branch],
+            dependencies: crate::SelectDependencies::composed("cache", vec![]),
+        }));
+        Ok(q)
+    }
+}
+impl SqlQuery<'_> {
+    pub(crate) fn cache_origins(&self, fields: &[ResultColumn]) -> Vec<Option<ColumnOrigin>> {
+        fields.iter().map(|f| self.table.cache_origin(f)).collect()
+    }
 }

@@ -50,6 +50,12 @@ const OPTIONS: &[&str] = &[
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Step {
+    Cached {
+        table: String,
+        physical: String,
+        sort: Option<String>,
+        columns: Vec<crate::composition::CacheField>,
+    },
     Table {
         table: String,
         options: serde_json::Map<String, Value>,
@@ -241,7 +247,10 @@ impl RawCompiler {
             return Err(Error::Composition("Expected 1 to 256 query steps".into()));
         }
         for step in &steps {
-            if let Step::Table { table, .. } | Step::Search { table, .. } = step {
+            if let Step::Cached { table, .. }
+            | Step::Table { table, .. }
+            | Step::Search { table, .. } = step
+            {
                 let t =
                     match self.tables.entry(table.clone()) {
                         std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
@@ -266,6 +275,12 @@ impl RawCompiler {
         for step in steps {
             let shared = matches!(step, Step::Cte { .. });
             let query = match step {
+                Step::Cached {
+                    table,
+                    physical,
+                    sort,
+                    columns,
+                } => self.tables[&table].cache_source(&physical, sort.as_deref(), columns)?,
                 Step::Table {
                     table,
                     options: opts,
@@ -370,12 +385,13 @@ impl RawCompiler {
         }
         let (query, count) = self.resolve(request)?;
         let p = query.read_plan(count)?;
+        let origins = query.cache_origins(&p.columns);
         let scopes = p
             .scoped
             .as_ref()
             .map(|s| json!({"targets":s.targets,"missing":s.missing,"fixed":s.fixed}));
         let mut response = json!({"compiler":"asqueel-rust-raw/1","dialect":self.dialect,
-            "sql":p.sql,"params":p.params,"columns":p.columns,
+            "sql":p.sql,"params":p.params,"columns":p.columns,"origins":origins,
             "input_parameters":p.input_parameters,"local_parameters":p.local_parameters(),
             "environment_keys":p.environment_keys,"evaluate_bag_columns":p.evaluate_bag_columns,
             "for_update":p.for_update,"lock_table":p.lock_table,"lock_column":p.lock_column,

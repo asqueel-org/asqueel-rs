@@ -370,6 +370,7 @@ impl SqlQuery<'_> {
     /// renamed. The outer page must not capture the binding.
     pub(crate) fn bind_search_inputs(&mut self, values: &[(String, Value)]) {
         match &mut self.source {
+            super::Source::Cached(_) => {}
             super::Source::Table => self.bindings.extend_from_slice(values),
             super::Source::Derived(parent) => parent.bind_search_inputs(values),
             super::Source::Set(_, left, right) => {
