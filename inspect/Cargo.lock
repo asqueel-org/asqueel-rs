@@ -445,9 +445,9 @@ dependencies = [
 
 [[package]]
 name = "genro-bag"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ceb8033a3e717de4b6acc0f9c4c9541007de4bce7b3e94cc34de66d2fbc7225"
+checksum = "9878e075d6a373c5693805dff379e7c657953d159d839c71e33a81b72a9c9d33"
 dependencies = [
  "genro-tytx",
  "indexmap",
