@@ -1426,7 +1426,9 @@ impl<'a> SelectContext<'a> {
             || matches!(self.kind, Kind::Derived(_))
             || self.physical_rows
         {
-            order_sql.clone()
+            // Window keys need the dialect's NULL emulation, but never
+            // the projection ordinals that are valid only in the outer sort.
+            dialects::order(order_sql.clone(), dialect, &projection, false)?.0
         } else {
             String::new()
         };
@@ -1624,7 +1626,18 @@ impl<'a> SelectContext<'a> {
             Kind::Derived(_) => None,
             _ => Some(self.root.qualified_name()?),
         };
+        let mut order_sql = order_sql;
+        let mut group_sql = group_sql;
+        let mut having_sql = having_sql;
         for (token, value) in &replacements {
+            order_sql = order_sql.replace(token, value);
+            for text in group_sql
+                .iter_mut()
+                .chain(having_sql.iter_mut())
+                .chain(aliases.values_mut())
+            {
+                *text = text.replace(token, value);
+            }
             sql = sql.replace(token, value);
             filter_sql = filter_sql.replace(token, value);
             for column in &mut projection {
@@ -1679,6 +1692,7 @@ impl<'a> SelectContext<'a> {
                 .join_order
                 .iter()
                 .map(|idx| &self.joins[*idx])
+                .chain(self.scalar_sources.iter())
                 .collect();
             Box::new(serde_json::json!({
                 "columns": projection.join(",\n"), "where": filter_sql, "joins": joins,

@@ -228,9 +228,9 @@ impl Registry {
             let name = format!("\"__asq_src{}\"", joins.len());
             let mut rewrite = None;
             if enabled && used.len() > 1 && !uses.contains(&name) {
-                if d != Dialect::Sqlite && used.iter().all(|v| v.op == Operation::Pick) {
-                    rewrite = chosen(d, source, alias, &used, &name);
-                } else if used.iter().any(|v| v.op != Operation::Pick) {
+                if used.iter().all(|v| v.op == Operation::Pick) {
+                    rewrite = chosen(d, source, alias, &used, &name, self.keyed.get(source));
+                } else {
                     rewrite = summary(d, source, alias, &used, &name, self.keyed.get(source));
                 }
             }
@@ -270,6 +270,7 @@ fn chosen(
     alias: &str,
     uses: &[&Consumer],
     name: &str,
+    keyed: Option<&(String, String)>,
 ) -> Option<(String, Vec<String>)> {
     let first = uses[0];
     let longest = uses.iter().max_by_key(|v| v.joins.len())?;
@@ -293,6 +294,17 @@ fn chosen(
         } else {
             col
         });
+    }
+    if d == Dialect::Sqlite {
+        // With an additional key lookup the row must be chosen only once.
+        // Leave simple scalar lookups alone until a window is costed.
+        if longest.joins.is_empty() || !first.predicate.is_empty() {
+            return None;
+        }
+        let (keyed, owner) = keyed?;
+        let body=format!("SELECT {alias}.\"__asq_owner\", {}, ROW_NUMBER() OVER (PARTITION BY {alias}.\"__asq_owner\" ORDER BY {}) AS \"__asq_choice\" FROM ({keyed}) AS {alias} {}",
+            project(fields), first.order,longest.joins.join(" "));
+        return Some((format!("\n LEFT JOIN ({body}) AS {name} ON {name}.\"__asq_owner\" = {owner} AND {name}.\"__asq_choice\" = 1"),values));
     }
     let (top, limit) = if d == Dialect::Mssql {
         ("TOP (1) ", "")
