@@ -1732,13 +1732,20 @@ impl<'a> SelectContext<'a> {
                 .map(|idx| &self.joins[*idx])
                 .chain(self.scalar_sources.iter())
                 .collect();
-            Box::new(serde_json::json!({
+            let mut clauses = serde_json::json!({
                 "columns": projection.join(",\n"), "where": filter_sql, "joins": joins,
                 "group_by": group_sql, "having": having_sql, "order_by": order_sql,
                 "distinct": distinct, "limit": limit, "offset": offset,
                 "paths": references.paths, "aliases": aliases,
                 "calendar_dates": self.bindings.state().calendar_dates,
-            }))
+            });
+            if dialect == crate::Dialect::Postgres && !local_parameters.is_empty() {
+                let slots = self.bindings.constant_slots();
+                if !slots.is_empty() {
+                    clauses["constant_slots"] = serde_json::json!(slots);
+                }
+            }
+            Box::new(clauses)
         });
         Ok(Compiled {
             has_joins: !self.joins.is_empty(),

@@ -7,7 +7,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 #[cfg(target_arch = "wasm32")]
 type Keys = ();
 #[cfg(not(target_arch = "wasm32"))]
-use asqueel_optimizer::{inspect_with_keys, Keys};
+use asqueel_optimizer::{inspect_bound, Keys};
 
 pub struct Handle(Result<RawCompiler, String>, Option<Keys>);
 
@@ -76,7 +76,11 @@ unsafe fn compile(handle: *mut Handle, request: *const c_char, optimize: bool) -
                 *keys = Some(Keys::from_model(compiler).map_err(|e| e.to_string())?);
             }
             let sql = output["sql"].as_str().ok_or("Missing SQL")?;
-            if let Some(plan) = inspect_with_keys(sql, keys.as_ref().unwrap()) {
+            if let Some(plan) = inspect_bound(
+                sql,
+                keys.as_ref().unwrap(),
+                output["clauses"]["constant_slots"].as_object(),
+            ) {
                 output["sql"] = plan["after"]["sql"].clone();
                 output["optimization"] = plan["rule"].clone();
             } else if sql.contains(';') {

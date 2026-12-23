@@ -114,6 +114,7 @@ pub fn projected_exists_candidate(sql: &str) -> Option<String> {
 }
 
 mod aggregates;
+mod locals;
 mod registry;
 mod repeated;
 mod shared;
@@ -132,9 +133,28 @@ pub fn inspect_with_keys(sql: &str, keys: &Keys) -> Option<serde_json::Value> {
 }
 
 pub fn inspect_plan(sql: &str, keys: &Keys, plan: Plan) -> Option<serde_json::Value> {
+    inspect_inner(sql, keys, plan, None)
+}
+
+/// Only the compiler may supply equivalence classes of immutable SQL slots.
+pub fn inspect_bound(
+    sql: &str,
+    keys: &Keys,
+    slots: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<serde_json::Value> {
+    inspect_inner(sql, keys, Plan::Auto, slots)
+}
+fn inspect_inner(
+    sql: &str,
+    keys: &Keys,
+    plan: Plan,
+    slots: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<serde_json::Value> {
     let before = parse(sql)?;
     let (rule, after) = if sql.contains("--") || sql.contains("/*") {
         ("unchanged", sql.to_owned())
+    } else if let Some(s) = slots.and_then(|m| locals::candidate(&before, m)) {
+        ("local_measures", s)
     } else if let Some(s) = registry::candidate(&before, keys) {
         ("shared_choices", s)
     } else if let Some(s) = shared::candidate(&before, keys, plan) {

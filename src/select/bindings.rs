@@ -200,6 +200,20 @@ impl SqlBindings {
         Self::new(values, Some(self), prefix, self.dialect)
     }
 
+    /// Only immutable model locals are eligible. Never infer identity from
+    /// request values, which may change independently on the next fetch.
+    pub fn constant_slots(&self) -> BTreeMap<String, String> {
+        let mut first = BTreeMap::new();
+        let mut slots = BTreeMap::new();
+        for name in &self.state.borrow().generated {
+            if let Identity::Constant(value) = self.identity(name) {
+                let representative = first.entry(value).or_insert_with(|| name.clone());
+                slots.insert(name.clone(), representative.clone());
+            }
+        }
+        slots
+    }
+
     /// Stable key for a bound placeholder. Caller inputs can change at fetch.
     #[allow(
         dead_code,
