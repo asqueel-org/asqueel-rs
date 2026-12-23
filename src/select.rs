@@ -1478,14 +1478,10 @@ impl<'a> SelectContext<'a> {
         // result, exactly as for count() without a lock.
         let locked_count = count && for_update.is_some() && dialect == crate::Dialect::Postgres;
         let mut sql = if let Some(source) = flag_source {
-            if dialect == crate::Dialect::Mssql {
-                self.render(&rendered, &format!("{source}{clauses}"), false)?
-            } else {
-                format!(
-                    "SELECT {rendered}\n FROM ({source}) AS \"{}0\"{clauses}",
-                    self.alias_prefix
-                )
-            }
+            format!(
+                "SELECT {rendered}\n FROM ({source}) AS \"{}0\"{clauses}",
+                self.alias_prefix
+            )
         } else if locked_count {
             let rows = self.render("1", &clauses, true)?;
             let mode = for_update.as_deref().unwrap_or_default();

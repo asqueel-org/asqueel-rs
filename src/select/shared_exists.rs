@@ -87,7 +87,7 @@ impl SelectContext<'_> {
             return None;
         }
         let dialect = self.table.dialect;
-        let apply = dialect == Dialect::Mssql;
+        let mssql = dialect == Dialect::Mssql;
         let base = format!(r#""{}0""#, self.alias_prefix);
         let mut fields = Vec::new();
         let mut flags: Vec<(&str, String)> = Vec::new();
@@ -95,6 +95,11 @@ impl SelectContext<'_> {
         // Only bare parent columns can cross this projection boundary.
         for (key, value) in &req.references.resolved {
             if req.calls.contains_key(key) {
+                continue;
+            }
+            // The compiler also resolves the implicit pkey for composite
+            // identities. It need not cross the boundary unless referenced.
+            if key == "pkey" && !FIELD.is_match(value) {
                 continue;
             }
             if !FIELD.is_match(value) || !value.starts_with(&base) {
@@ -141,11 +146,7 @@ impl SelectContext<'_> {
                 {
                     name.push('_');
                 }
-                let reference = if apply {
-                    format!(r#""__asql_flags"."{name}""#)
-                } else {
-                    format!(r#"{base}."{name}""#)
-                };
+                let reference = format!(r#"{base}."{name}""#);
                 let mut used = false;
                 for (id, call) in req.calls {
                     if call.is_exists()
@@ -159,7 +160,7 @@ impl SelectContext<'_> {
                         used = true;
                         symbols.resolved.insert(
                             id.clone(),
-                            if apply {
+                            if mssql {
                                 format!("({reference}=1)")
                             } else {
                                 reference.clone()
@@ -170,7 +171,7 @@ impl SelectContext<'_> {
                 if !used {
                     return None;
                 }
-                let scalar = if apply {
+                let scalar = if mssql {
                     format!("CASE WHEN {value} THEN 1 ELSE 0 END")
                 } else {
                     value.to_owned()
@@ -187,7 +188,7 @@ impl SelectContext<'_> {
             });
             let out = if positive {
                 flag
-            } else if apply {
+            } else if mssql {
                 format!("(1 - {flag})")
             } else {
                 format!("NOT {flag}")
@@ -196,14 +197,6 @@ impl SelectContext<'_> {
         }
         if flags.is_empty() || (req.paged && !ranked) {
             return None;
-        }
-        if apply {
-            let computed = fields.split_off(fields.len() - flags.len()).join(", ");
-            return Some(Shared {
-                source: format!(r#" CROSS APPLY (SELECT {computed}) AS "__asql_flags""#),
-                filter: symbols.substitute(req.filter, false).ok()?,
-                projection,
-            });
         }
         let mut parts = vec![];
         conjuncts(&tree.children, req.filter, &mut parts);
@@ -250,6 +243,7 @@ mod tests {
                 "($id>=:start and ($hit or $region IS NULL)) AND $id<=:end_id",
                 3,
             ),
+            ("$org_id IN :orgs AND ($hit OR $office_no=2)", 2),
             ("$id=4 OR $a AND NOT ($b OR $id=3)", 1),
             ("$name<>'AND OR' AND ($hit OR $name='Dan')", 2),
         ] {
