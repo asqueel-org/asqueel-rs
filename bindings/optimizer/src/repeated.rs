@@ -248,6 +248,7 @@ fn ranked(q: &Query) -> Option<String> {
     let mut measures = vec![];
     let mut slots = vec![];
     let mut same = true;
+    let mut winners = vec![];
     for item in &s.projection {
         let SelectItem::ExprWithAlias { expr, alias } = item else {
             return None;
@@ -258,7 +259,8 @@ fn ranked(q: &Query) -> Option<String> {
         }
         let sub = scalar(expr)?;
         if sub == win {
-            projections.push(format!("__asql_pick.k AS {alias}"));
+            winners.push((projections.len(), alias));
+            projections.push(String::new());
             continue;
         }
         simple(sub, false)?;
@@ -298,7 +300,16 @@ fn ranked(q: &Query) -> Option<String> {
     if measures.is_empty() {
         return None;
     }
-    let rel = if same && threshold.is_none() {
+    let materialized = same && threshold.is_none();
+    let result = if materialized {
+        "__asql_values"
+    } else {
+        "__asql_pick"
+    };
+    for (idx, alias) in winners {
+        projections[idx] = format!("{result}.k AS {alias}");
+    }
+    let rel = if materialized {
         // Materialize the eligible detail once. Aggregate only the winning
         // group and retain SQL equality for NULL keys, including COUNT(*).
         let TableFactor::Table { alias: Some(a), .. } = &table.relation else {
@@ -314,12 +325,7 @@ fn ranked(q: &Query) -> Option<String> {
             .collect::<Vec<_>>()
             .join(", ");
         let a = &a.name;
-        for p in &mut projections {
-            if p.starts_with("__asql_pick.k ") {
-                *p = p.replacen("__asql_pick.k", "__asql_values.k", 1)
-            }
-        }
-        format!("WITH __asql_filtered AS MATERIALIZED (SELECT {a}.* FROM {table} WHERE {corr}) SELECT __asql_pick.k, __asql_totals.* FROM (SELECT (SELECT {key} FROM __asql_filtered AS {a} GROUP BY {key} {order} LIMIT 1) AS k) AS __asql_pick CROSS JOIN LATERAL (SELECT {fields} FROM __asql_filtered AS {a} WHERE {key} = __asql_pick.k) AS __asql_totals")
+        format!("LEFT JOIN LATERAL (WITH __asql_filtered AS MATERIALIZED (SELECT {a}.* FROM {table} WHERE {corr}) SELECT __asql_pick.k, __asql_totals.* FROM (SELECT (SELECT {key} FROM __asql_filtered AS {a} GROUP BY {key} {order} LIMIT 1) AS k) AS __asql_pick CROSS JOIN LATERAL (SELECT {fields} FROM __asql_filtered AS {a} WHERE {key} = __asql_pick.k) AS __asql_totals) AS __asql_values ON true")
     } else {
         let fields = measures
             .iter()
@@ -327,7 +333,7 @@ fn ranked(q: &Query) -> Option<String> {
             .map(|(i, (v, f))| format!("{v}{f} AS m{i}"))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("SELECT {key} AS k FROM {table} WHERE {pred} GROUP BY {key} {order} LIMIT 1) AS __asql_pick ON true LEFT JOIN LATERAL (SELECT {fields} FROM {table} WHERE {corr} AND {key} = __asql_pick.k")
+        format!("LEFT JOIN LATERAL (SELECT {key} AS k FROM {table} WHERE {pred} GROUP BY {key} {order} LIMIT 1) AS __asql_pick ON true LEFT JOIN LATERAL (SELECT {fields} FROM {table} WHERE {corr} AND {key} = __asql_pick.k) AS __asql_values ON true")
     };
     let resolve = |v: &Expr| {
         if local(v, &parent) {
@@ -337,10 +343,7 @@ fn ranked(q: &Query) -> Option<String> {
         let (_, i) = slots.iter().find(|(t, _)| *t == sub)?;
         expression(&format!("__asql_values.m{i}"))
     };
-    let mut sql = format!(
-        "SELECT {} FROM {owner} LEFT JOIN LATERAL ({rel}) AS __asql_values ON true",
-        projections.join(", ")
-    );
+    let mut sql = format!("SELECT {} FROM {owner} {rel}", projections.join(", "));
     if let Some(sel) = &s.selection {
         let (v, t) = pair(sel, Op::Gt)?;
         if !number(t) {

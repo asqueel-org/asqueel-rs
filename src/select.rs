@@ -1524,7 +1524,15 @@ impl<'a> SelectContext<'a> {
             );
             self.scalar_sources.extend(joins);
             replacements.extend(leaves);
-            let (joins, leaves) = self.buckets.lower(dialect, &uses, enabled);
+            let all_owners = filter_sql.is_empty()
+                && limit.is_none()
+                && offset.is_none()
+                && self.join_order.is_empty();
+            let (joins, leaves) = self.buckets.lower(
+                dialect,
+                &uses,
+                enabled && (dialect != Dialect::Sqlite || all_owners),
+            );
             self.scalar_sources.extend(joins);
             replacements.extend(leaves);
             let (joins, leaves) = self.sources.lower(dialect, &uses, enabled);
