@@ -86,7 +86,7 @@ jobs:
         with:
           path: asqueel
           repository: asqueel-org/asqueel
-          ref: d1a51b2631e929866da39f6f0b05dc38936e1c89
+          ref: 2284a69b5270e33def11501338f8c4daf56b9533
       - uses: actions/checkout@v7.0.1
         with:
           path: asqueel-js
