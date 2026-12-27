@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [develop, main]
+    branches: [develop, main, ci/compiler-parity-0121]
   pull_request:
     branches: [develop, main]
 
@@ -56,3 +56,62 @@ jobs:
       # The other PostgreSQL tests read fixtures that the Python parity scripts write.
       - name: Run the PostgreSQL cache test
         run: cargo test --test postgres_cache -- --ignored
+
+  cross-language:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:19.0@sha256:d455254c50c665d80688ad9e17f061fcb1ce9c317a213ef8a3816022f10efd81
+        env:
+          POSTGRES_PASSWORD: local-test
+          POSTGRES_DB: compiler_parity
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PARITY_DSN: postgresql://postgres:local-test@127.0.0.1:5432/compiler_parity
+      PYTHON: python
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: asqueel-rs
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: asqueel
+          repository: asqueel-org/asqueel
+          ref: dc38bc3540a86e6d4335e8d005303c588487b615
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: asqueel-js
+          repository: asqueel-org/asqueel-js
+          ref: 4b846e5a0af7df35a8793c2a74136d2d75725018
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '26.15.1'
+      - run: |
+          python -m pip install -e './asqueel[postgresql,migration]' pytest
+          npm ci --prefix asqueel-js
+      - name: Shared build and SQLite parity
+        run: |
+          sh asqueel-rs/bindings/verify.sh
+          sha256sum target/release/libasqueel_raw.so asqueel-js/native/build/raw.node
+      - name: PostgreSQL parity and regression tests
+        if: always()
+        run: |
+          export ASQUEEL_RAW_ADDON="$PWD/asqueel-js/native/build/raw.node"
+          export ASQUEEL_RAW_LIBRARY="$PWD/target/release/libasqueel_raw.so"
+          export ASQUEEL_BUILD_LIBRARY="$ASQUEEL_RAW_LIBRARY"
+          export ASQUEEL_TEST_DSN="$PARITY_DSN"
+          PARITY_BACKEND=postgres PARITY_SEED=yes python asqueel-rs/bindings/parity/check.py
+          cd asqueel
+          python -m pytest -o addopts= -q tests/native_compiler/test_rust_raw_dates.py tests/many_aggregations/test_aggregate_alias.py
+      - name: JavaScript regression tests with candidate
+        if: always()
+        run: |
+          export ASQUEEL_RAW_ADDON="$PWD/asqueel-js/native/build/raw.node"
+          test -f "$ASQUEEL_RAW_ADDON"
+          cd asqueel-js
+          npm test
