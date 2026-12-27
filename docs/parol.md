@@ -45,11 +45,51 @@ The bundle handler consumes the path, aggregate name, ordering and quoted argume
 
 The trace checks independently remove direct actions for 34 node kinds, including scalar calls, operands, measures and pivot dimensions, and change an entry reduction in isolated copies of the logs. The suite also removes an ORDER BY and a GROUP BY term in separate copies of the saved plans. Three additional mutations clear the column metadata, input names and bound parameters individually. Three more checks inject a parser reduction into a retained projection, remove its opening event or remove the entire event pair. The same three corruptions are checked independently for measure projections, selector ordering, conditions, ordered bundles and implicit paths. The corpus requires a retained order for each direct Choice in a compiled probe. The official workload also includes generated orders, so its reuse count is recorded separately. The suite also removes three pieces of unresolved-reference evidence and four pieces of independent collection evidence. Each damaged input must fail validation.
 
-For the combined run, activate the sibling Python environment, set LOG and ASQUEEL_TEST_DSN as above, and run `tests/support/check_parol.sh sqlite duckdb mysql mssql`. MySQL requires ASQUEEL_MYSQL_PORT and ASQUEEL_MYSQL_PASSWORD for an isolated loopback instance with permission to create the randomly named fixture database. The script drops that database on exit. SQLite and DuckDB use in-memory connections. By default mssql only compiles plans. For an authorized local SQL Server Developer test, set ASQUEEL_TEST_MSSQL=1 with pymssql installed and the amd64 2022-latest image already present. The runner accepts the Developer EULA for this invocation, uses a disposable container with a random password and loopback port, waits for a successful version query, creates a fixture database and removes the container in a finally block. The same switch enables SQL Server execution in tests/raw_dialects.py. Remove optional engine arguments that are unavailable. The matrix lists each requested engine separately.
+For the combined run, activate the sibling Python environment, set LOG and ASQUEEL_TEST_DSN as above, and run `tests/support/check_parol.sh sqlite duckdb mysql mssql`. MySQL requires ASQUEEL_MYSQL_PORT and ASQUEEL_MYSQL_PASSWORD for an isolated loopback instance with permission to create the randomly named fixture database. The script drops that database on exit. SQLite and DuckDB use in-memory connections. By default mssql only compiles plans. For a SQL Server Developer test on a hosted runner, set ASQUEEL_TEST_MSSQL=1 with pymssql installed and the amd64 2025-latest image already present. A failed initial login may be retried once with a fresh container. Fixture and query errors propagate immediately. The runner accepts the Developer EULA for this invocation, uses a disposable container with a random password and loopback port, waits for a successful version query, creates a fixture database and removes the container in a finally block. The same switch enables SQL Server execution in tests/raw_dialects.py. Remove optional engine arguments that are unavailable. The matrix lists each requested engine separately.
 
 The compiler example emits the model as TYTX alongside the input options and Rust plan. The Python reference replays the model and compiles the original options with its own tree compiler. Neither compiler reads the other's SQL. For every pair of compiled plans the matrix compares result metadata (name, dtype, source, UI and encryption), ordered input names and typed bindings separately from database execution. A successful contract comparison alone does not count as a successful execution. Row selectors propagate the chosen field metadata through nested choices and projected relations. The child path remains local to its row source. The comparison keeps failed plans, backend-only errors, PostgreSQL-only macros and unsupported cases separate. Rows of unordered selects on the optional engines are compared as multisets. Output includes the individual case numbers and outcomes in parol.json. A comparison of the JSON-serialized bindings cannot distinguish a calendar date from an ISO date string. The official PostgreSQL harness also checks native Python binding types.
 
-## Local validation boundaries
+## Raw SQL on 0.12.0
+
+The official PostgreSQL fixture uses the same snapshot for the Rust raw SQL,
+the Python reference, direct SQL and oracle.sql. Check aliases strictly against
+Python. The six differences with the hand-written references are listed below.
+Use the matching Python bridge with date handling for nested parameter scopes.
+The published bridge loses the date type in C08, C09 and C14.
+
+The expression corpus has 159 probes and three datasets. Of 214 generated
+alternatives, 214 have parser visits and mutation checks. The 213 reductions
+with SQL evidence include 92 direct actions, 111 through an enclosing node
+and 10 through a clause. The remaining native call is syntax-only.
+See [expression evidence](parol-coverage.md) and [grammar coverage](raw-coverage.md).
+An execution count requires a successful read on all three datasets.
+
+| Engine | Successful Rust plans per dataset | Same-engine Python matches | Rust succeeded while Python failed |
+|---|---:|---:|---:|
+| PostgreSQL | 115 | 115 | 0 |
+| SQLite | 98 | 98 | 0 |
+| DuckDB | 100 | 100 | 0 |
+| MySQL | 94 | 91 | 3 |
+| SQL Server 2025 | 93 | 86 | 7 |
+
+SQL Server 17.0.5075.4 supports concatenation in probe 90. Both compilers
+retain the native syntax in 40 and 116, which this server rejects. These two
+failures remain in the denominator of 95 positive plans. Negative probes 38
+and 39 are separate. Tests also check the cursor types of all 279 successful
+Rust results. The historical SQL Server 2022 figures below refer to an older
+engine. The decimal scale differences in probes 30, 62 and 137 still apply.
+
+The 0.12.0 hosted run used one raw library for the official API, bridge and
+application checks. The unmodified application assertions yielded 2,141 passes,
+85 failures on plan shape, 44 skips and six expected failures. A separate copy
+omitted 41 specific shape or scan-count assertions in those 85 tests. All 85
+passed the semantic replay. The MySQL integer maximum check was retained and
+passed in the original run. The same run exercised 2,240 option reads per
+engine, including 864 SQL Server cases with an invalid Python query checked
+against PostgreSQL. Keep direct comparisons separate from reference errors
+and the owner-scope discrepancies documented below.
+
+## Earlier local validation boundaries
 
 The per-alternative backend matrix records compiled probes, successful Rust execution, Python parity and direct actions with parity separately. Each stage requires a non-native semantic event for the reduction. Each execution must return rows or an empty result in all three distinct datasets. The trace tests duplicate a dataset and alter a row count on each additional engine, then omit the SQL Server results in an isolated copy. The latter must retain compilation evidence with zero executions or matches.
 
@@ -59,7 +99,7 @@ The per-alternative backend matrix records compiled probes, successful Rust exec
 * SQL Server 2022 Developer 16.0.4335.5 executed 92 of 95 non-negative plans per dataset. Cases 38 and 39 were rejected separately as intended. Native PostgreSQL syntax in 40, the native concatenation operator in 90 and NOW() in 116 fail on this server with both compilers. All 85 locally comparable cases agreed on rows, names, cursor type codes, ordering where required and bindings. Python failed to execute seven additional cases. These involved NULLS placement (24, 83), one-argument CONCAT (27), a reserved alias (79) and nested aggregation (30, 62, 137). Rust uses CROSS APPLY to provide the scalar operands required by T-SQL. The SQL Server run also covers mixed nullable predicates and policy queries in raw_dialects.py. The lock check exercises a read with UPDLOCK and ROWLOCK without concurrent contention. The additional BIT test exercises a physical nullable flag in a projection, a negation, a CASE condition and an explicit filter.
 * For 30, 62 and 137 an independent check accumulates the fixture amounts per invoice, then averages non-empty invoices per customer. All nine SQL Server executions returned the expected NULLs and DECIMAL values at scale six. Exact cross-engine comparisons remain different on the two nonempty datasets. For example, 626.666666 on SQL Server compares to 626.666667 on MySQL and 626.6666666666666 on DuckDB and SQLite. The reports preserve both values. No tolerance is used to classify these as exact matches.
 * For the 20 internal official queries, bound PostgreSQL types, values, order, duplicates and cardinality matched Rust, Python, plain SQL and oracle.sql across 1,121,015 rows. Rust and Python also agree on names. Plain and oracle use different aliases from both compilers for C04, C05, C06, C09, C14 and C17. These six naming differences are informational. The official gate requires matching aliases between Rust and Python and matching data and types across all four paths. All 20 passed. The benchmark input and references remain unchanged.
-* The Python test bridge still reports 11 aggregation and 100 composition failures on the same SQL shape assertions as before integration. The current Python reference and Rust now both report R for cosine distance in cases 43 and 50 with both source forms. PostgreSQL reports OID 701 (double precision). Set ASQUEEL_DISTANCE_REPORT to a JSON output path when running tests/search_parity.py to record the four comparisons. The test still compares all metadata and executed rows.
+* The earlier Python test bridge reported 11 aggregation and 100 composition failures on the same SQL shape assertions as before integration. The current Python reference and Rust now both report R for cosine distance in cases 43 and 50 with both source forms. PostgreSQL reports OID 701 (double precision). Set ASQUEEL_DISTANCE_REPORT to a JSON output path when running tests/search_parity.py to record the four comparisons. The test still compares all metadata and executed rows.
 
 ## Model validation and search evidence
 
