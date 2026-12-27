@@ -1517,10 +1517,7 @@ impl<'a> SelectContext<'a> {
             );
         }
         if !self.sources.is_empty() || self.direct.has_reads() || !self.buckets.is_empty() {
-            // The raw contract keeps each correlated source independent.
-            // Lower retained slots to their original SQL without merging joins.
-            let enabled = !self.table.raw_sql
-                && flag_source.is_none()
+            let enabled = flag_source.is_none()
                 && !count
                 && !aggregate
                 && !numbered
