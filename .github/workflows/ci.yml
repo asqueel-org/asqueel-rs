@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [develop, main]
+    branches: [develop, main, ci/c11-threshold-bounds]
   pull_request:
     branches: [develop, main]
 
@@ -56,3 +56,89 @@ jobs:
       # The other PostgreSQL tests read fixtures that the Python parity scripts write.
       - name: Run the PostgreSQL cache test
         run: cargo test --test postgres_cache -- --ignored
+
+  cross-language:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:19.0@sha256:d455254c50c665d80688ad9e17f061fcb1ce9c317a213ef8a3816022f10efd81
+        env:
+          POSTGRES_PASSWORD: local-test
+          POSTGRES_DB: compiler_parity
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+      mysql:
+        image: mysql:lts
+        env:
+          MYSQL_ROOT_PASSWORD: local-test
+          MYSQL_ROOT_HOST: '%'
+        ports: ['3306:3306']
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -plocal-test" --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      PARITY_DSN: postgresql://postgres:local-test@127.0.0.1:5432/compiler_parity
+      PYTHON: python
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: asqueel-rs
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: asqueel
+          repository: asqueel-org/asqueel
+          ref: 3e4e1ccbb35085747b4b5769d38ba39b9161b4e9
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: asqueel-js
+          repository: asqueel-org/asqueel-js
+          ref: 4b846e5a0af7df35a8793c2a74136d2d75725018
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '26.15.1'
+      - run: |
+          python -m pip install -e './asqueel[postgresql,migration,mysql]' cryptography pytest
+          npm ci --prefix asqueel-js
+      - name: Shared build and SQLite parity
+        run: |
+          (while true; do df -B1 --output=used . | tail -1 >> "$RUNNER_TEMP/usage"; sleep 3; done) &
+          sh asqueel-rs/bindings/verify.sh
+          echo "Peak sampled filesystem use in bytes: $(sort -n "$RUNNER_TEMP/usage" | tail -1)"
+          sha256sum target/release/libasqueel_raw.so asqueel-js/native/build/raw.node
+      - name: PostgreSQL parity and regression tests
+        if: always()
+        run: |
+          export ASQUEEL_RAW_ADDON="$PWD/asqueel-js/native/build/raw.node"
+          export ASQUEEL_RAW_LIBRARY="$PWD/target/release/libasqueel_raw.so"
+          export ASQUEEL_BUILD_LIBRARY="$ASQUEEL_RAW_LIBRARY"
+          export ASQUEEL_TEST_DSN="$PARITY_DSN"
+          PARITY_BACKEND=postgres PARITY_SEED=yes python asqueel-rs/bindings/parity/check.py
+          cd asqueel
+          python -m pytest -o addopts= -q tests/native_compiler/test_rust_raw_dates.py tests/many_aggregations/test_aggregate_alias.py
+      - name: JavaScript regression tests with candidate
+        if: always()
+        run: |
+          export ASQUEEL_RAW_ADDON="$PWD/asqueel-js/native/build/raw.node"
+          test -f "$ASQUEEL_RAW_ADDON"
+          cd asqueel-js
+          npm test
+
+      - name: MySQL regression tests with candidate
+        if: always()
+        env:
+          GNR_TEST_MYSQL_PASSWORD: local-test
+        run: |
+          export ASQUEEL_RAW_LIBRARY="$PWD/target/release/libasqueel_raw.so"
+          export ASQUEEL_BUILD_LIBRARY="$ASQUEEL_RAW_LIBRARY"
+          cd asqueel
+          python -c "import pymysql; print(pymysql.connect(host='127.0.0.1',user='root',password='local-test').get_server_info())"
+          python -m pytest -o addopts= -q -rs tests/mysql
+      - name: C11 historical average with bounded dates
+        if: always()
+        run: |
+          export ASQUEEL_RAW_ADDON="$PWD/asqueel-js/native/build/raw.node"
+          export ASQUEEL_RAW_LIBRARY="$PWD/target/release/libasqueel_raw.so"
+          export ASQUEEL_BUILD_LIBRARY="$ASQUEEL_RAW_LIBRARY"
+          PARITY_BACKEND=postgres python asqueel-rs/bindings/parity/threshold.py
