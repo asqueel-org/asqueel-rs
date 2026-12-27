@@ -35,12 +35,26 @@ pub(super) fn param(e: &Expr) -> bool {
 pub(super) fn number(e: &Expr) -> bool {
     matches!(peel(e),Expr::Value(v) if matches!(&v.value,Value::Number(n,false) if n.bytes().all(|c|c.is_ascii_digit())))
 }
-fn local_filter(e: &Expr, alias: &str) -> Option<()> {
-    let (a, b) = pair(e, Op::GtEq)?;
-    (column(a)?.0 == alias
-        && (param(b)
-            || matches!(b,Expr::Value(v) if matches!(v.value,Value::SingleQuotedString(_)))))
-    .then_some(())
+// Keep the full conjunction as the measure identity. Bounds apply to
+// individual aggregates, never to the history used to compute AVG.
+fn local_filters(filters: &[&Expr], alias: &str) -> Option<()> {
+    let bound = |e| {
+        param(e) || matches!(e,Expr::Value(v) if matches!(v.value,Value::SingleQuotedString(_)))
+    };
+    match filters {
+        [] => Some(()),
+        [lo] => {
+            let (field, start) = pair(lo, Op::GtEq)?;
+            (column(field)?.0 == alias && bound(start)).then_some(())
+        }
+        [a, b] => {
+            let ((left, start), (right, end)) = pair(a, Op::GtEq)
+                .zip(pair(b, Op::Lt))
+                .or_else(|| pair(b, Op::GtEq).zip(pair(a, Op::Lt)))?;
+            (left == right && column(left)?.0 == alias && bound(start) && bound(end)).then_some(())
+        }
+        _ => None,
+    }
 }
 
 #[derive(PartialEq)]
@@ -55,9 +69,9 @@ fn classify<'a>(
     child: &TableWithJoins,
     local: &str,
     parent: &str,
-) -> Option<(Strategy, Option<&'a Expr>)> {
+) -> Option<(Strategy, Vec<&'a Expr>)> {
     match pred {
-        [_] => Some((Strategy::Ranking, None)),
+        [_] => Some((Strategy::Ranking, vec![])),
         [_, lo, hi] if pair(lo, Op::GtEq).is_some() => {
             let (l, bound) = pair(lo, Op::GtEq)?;
             let (r, end) = pair(hi, Op::Lt)?;
@@ -67,9 +81,9 @@ fn classify<'a>(
                 && column(l)?.0 == local
                 && column(end)?.0 == parent
                 && number(n))
-            .then_some((Strategy::Range, None))
+            .then_some((Strategy::Range, vec![]))
         }
-        [corr, cmp, ..] if pred.len() <= 3 => {
+        [corr, cmp, filters @ ..] => {
             let (field, sub) = pair(cmp, Op::Gt)?;
             let threshold = scalar(sub)?;
             let avg = value(threshold)?;
@@ -84,16 +98,13 @@ fn classify<'a>(
             if avg.to_string() != format!("AVG({field})") {
                 return None;
             }
-            let filter = pred.get(2).copied();
-            if let Some(f) = filter {
-                local_filter(f, local)?
-            }
+            local_filters(filters, local)?;
             Some((
                 Strategy::Threshold {
                     field: field.clone(),
                     avg: avg.clone(),
                 },
-                filter,
+                filters.to_vec(),
             ))
         }
         _ => None,
@@ -251,9 +262,16 @@ pub(super) fn candidate(q: &Query, catalog: &super::Keys, plan: super::Plan) -> 
     let measures = measures
         .iter()
         .enumerate()
-        .map(|(i, (ag, filter))| match filter {
-            Some(f) => format!("{ag} FILTER (WHERE {f}) AS m{i}"),
-            None => format!("{ag} AS m{i}"),
+        .map(|(i, (ag, filters))| {
+            if filters.is_empty() {
+                return format!("{ag} AS m{i}");
+            }
+            let condition = filters
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            format!("{ag} FILTER (WHERE {condition}) AS m{i}")
         })
         .collect::<Vec<_>>()
         .join(", ");
