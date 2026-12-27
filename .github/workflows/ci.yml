@@ -99,7 +99,7 @@ jobs:
         with:
           node-version: '26.15.1'
       - run: |
-          python -m pip install -e './asqueel[postgresql,migration,mysql] cryptography' pytest
+          python -m pip install -e './asqueel[postgresql,migration,mysql]' cryptography pytest
           npm ci --prefix asqueel-js
       - name: Shared build and SQLite parity
         run: |
