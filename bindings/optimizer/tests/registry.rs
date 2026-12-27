@@ -58,3 +58,48 @@ fn lookup_follows_limit_and_uses_a_fresh_alias() {
     assert_eq!(sql.matches("invc_product").count(), 1);
     assert!(!sql.contains("t0_q_d1"));
 }
+
+const FORMULA: &str = include_str!("formula_key.sql");
+
+#[test]
+fn formula_key_is_chosen_once_and_projected_before_the_lookup() {
+    for suffix in ["", " LIMIT 1", " LIMIT 20"] {
+        let q = format!("{FORMULA}{suffix}");
+        let plan = inspect_with_keys(&q, &keys()).unwrap();
+        assert_eq!(plan["rule"], "shared_choices");
+        let s = plan["after"]["sql"].as_str().unwrap();
+        assert_eq!(s.matches("SUM(").count(), 1);
+        assert_eq!(s.matches("GROUP BY").count(), 1);
+        assert_eq!(s.matches("LEFT JOIN LATERAL").count(), 1);
+        assert_eq!(s.matches("__asql_key.\"product_id\"").count(), 2);
+        assert!(s.ends_with(suffix));
+        assert_eq!(inspect_with_keys(s, &keys()).unwrap()["rule"], "unchanged");
+    }
+}
+
+#[test]
+fn formula_key_requires_identity_total_order_and_a_verified_lookup() {
+    assert_eq!(
+        inspect_with_keys(FORMULA, &Keys::default()).unwrap()["rule"],
+        "unchanged"
+    );
+    for sql in [
+        FORMULA.replacen(" DESC", " ASC", 1),
+        FORMULA.replacen("customer_id", "other_id", 1),
+        FORMULA.replace(" DESC, \"t0_t0\".\"product_id\"", " DESC"),
+        FORMULA.replace("SUM(\"t0_t0\".\"tot_price\")", "random()"),
+        FORMULA.replace("LIMIT 1", "LIMIT 2"),
+        FORMULA.replace("\"t1\".\"id\"", "\"t1\".\"name\""),
+        FORMULA.replace(
+            "LEFT JOIN \"invc\".\"invc_product\"",
+            "FULL JOIN \"invc\".\"invc_product\"",
+        ),
+        FORMULA.replace("\"t1\"", "\"__asql_key\""),
+    ] {
+        assert_ne!(sql, FORMULA);
+        assert_eq!(
+            inspect_with_keys(&sql, &keys()).unwrap()["after"]["sql"],
+            sql
+        );
+    }
+}
