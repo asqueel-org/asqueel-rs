@@ -161,6 +161,8 @@ fn inspect_inner(
         ("shared_measures", s)
     } else if let Some((kind, s)) = aggregates::candidate(&before, keys, plan) {
         (kind, s)
+    } else if let Some(s) = aggregates::nested_pivot(&before, keys, plan) {
+        ("nested_pivot", s)
     } else if let Some(s) = repeated::candidate(&before) {
         ("repeated_measures", s)
     } else if let Some(s) = repeated::group_candidate(&before) {

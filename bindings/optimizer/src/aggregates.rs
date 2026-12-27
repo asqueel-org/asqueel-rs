@@ -373,3 +373,89 @@ pub(super) fn candidate(
     parse(&result)?;
     Some((kind, result))
 }
+
+// A composed read can wrap its annual measures in several derived tables.
+// Rewrite only the leaf. Its output names, the consumers' predicates and
+// grouping, and the SELECT scopes of bound parameters must survive unchanged.
+pub(super) fn nested_pivot(
+    query: &Query,
+    catalog: &super::Keys,
+    plan: super::Plan,
+) -> Option<String> {
+    use sqlparser::ast::SetExpr;
+    let outer = query.body.as_select()?;
+    if !matches!(outer.from.first()?.relation, TableFactor::Derived { .. }) {
+        return None;
+    }
+    let mut depth = 0;
+    let mut current = query;
+    loop {
+        if current.with.is_some()
+            || current.limit_clause.is_some()
+            || current.fetch.is_some()
+            || !current.locks.is_empty()
+        {
+            return None;
+        }
+        let SetExpr::Select(select) = current.body.as_ref() else {
+            return None;
+        };
+        let [source] = select.from.as_slice() else {
+            return None;
+        };
+        if !source.joins.is_empty() || select.into.is_some() {
+            return None;
+        }
+        match &source.relation {
+            TableFactor::Derived {
+                lateral: false,
+                subquery,
+                alias: Some(a),
+                ..
+            } if a.columns.is_empty() => {
+                depth += 1;
+                current = subquery;
+            }
+            TableFactor::Table { alias: Some(a), .. } => {
+                if select.selection.is_some() || current.order_by.is_some() {
+                    return None;
+                }
+                let parent = name(&a.name)?;
+                let mut filtered = 0;
+                for item in &select.projection {
+                    let SelectItem::ExprWithAlias { expr, .. } = item else {
+                        return None;
+                    };
+                    if let Some(sub) = scalar(expr) {
+                        if keys(sub, &parent)?.2.is_some() {
+                            filtered += 1;
+                        }
+                    } else if column(expr)?.0 != parent {
+                        return None;
+                    }
+                }
+                if filtered < 2 {
+                    return None;
+                }
+                break;
+            }
+            _ => return None,
+        }
+    }
+    // Use the ordinary pivot eligibility checks, including date metadata,
+    // equality guards and the lateral alternative for unverified text keys.
+    let (_, sql) = candidate(current, catalog, plan)?;
+    let mut result = query.clone();
+    let mut leaf = &mut result;
+    for _ in 0..depth {
+        let SetExpr::Select(select) = leaf.body.as_mut() else {
+            return None;
+        };
+        let TableFactor::Derived { subquery, .. } = &mut select.from.first_mut()?.relation else {
+            return None;
+        };
+        leaf = subquery;
+    }
+    *leaf = *parse(&sql)?;
+    Some(result.to_string())
+}
