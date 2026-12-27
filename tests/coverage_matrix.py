@@ -448,7 +448,7 @@ def evidence(section, name):
     clauses = {
         "columns": ("quattro proiezioni", "seconda colonna sconosciuta"),
         "projection": ("campo e MAX", "campo sconosciuto con alias"),
-        "alias": ("alias semplice, virgolette e delimitatore raddoppiato in choice_variants.py. In identifier_parity.py 70 letture con nomi letterali sui cinque motori, di cui 20 concordi con Python, 20 rifiutate da Python e 30 con SQL Python non valido. In support/word_aliases.py 75 letture Rust sui cinque motori con 2nd, 123 e città. Python concorda sui 30 aggregati, omette 18 descrizioni delle colonne e genera 27 SQL non validi", "virgolette aperte. In macros.rs otto rifiuti lessicali di alias dopo AS in proiezione e in #TEMPLATE"),
+        "alias": ("alias semplice, virgolette e delimitatore raddoppiato in choice_variants.py. In identifier_parity.py 70 letture con nomi letterali sui cinque motori, con confronto di nomi, tipi e valori. Rifiuti Python e delimitatori letterali della misura sono registrati separatamente. In support/word_aliases.py 75 letture Rust sui cinque motori con 2nd, 123 e città. Python concorda sui 30 aggregati, omette 18 descrizioni delle colonne e genera 27 SQL non validi", "virgolette aperte. In macros.rs otto rifiuti lessicali di alias dopo AS in proiezione e in #TEMPLATE"),
         "where": ("esclusione per id", "campo assente nel filtro"),
         "having": ("COUNT con OR e NULL", "campo assente in MAX"),
         "group_by": ("fino a tre chiavi con duplicati e somma NULL in list_variants.py. Due coppie in support/parol_effects.py con cardinalità diverse su cinque motori", "seconda chiave assente"),

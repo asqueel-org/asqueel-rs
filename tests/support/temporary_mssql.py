@@ -4,20 +4,42 @@ import os
 import secrets
 import subprocess
 import time
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 
-IMAGE = "mcr.microsoft.com/mssql/server:2022-latest"
+IMAGE = "mcr.microsoft.com/mssql/server:2025-latest"
+
+
+class _StartupTimeout(RuntimeError):
+    pass
 
 
 @contextmanager
 def temporary_mssql(*, pytest_env=False):
+    # Retry only a failed login during startup, never a fixture or a query.
+    with ExitStack() as stack:
+        for attempt in range(2):
+            try:
+                connection = stack.enter_context(_instance(pytest_env))
+                break
+            except _StartupTimeout:
+                if attempt:
+                    raise
+                print(
+                    "SQL Server startup failed, retrying in a fresh container",
+                    flush=True,
+                )
+        yield connection
+
+
+@contextmanager
+def _instance(pytest_env):
     import pymssql
 
     if os.environ.get("ASQUEEL_TEST_MSSQL") != "1":
         raise RuntimeError(
             "Enable the disposable SQL Server Developer container explicitly"
         )
-    password = secrets.token_urlsafe(27) + "aZ9!"
+    password = "aZ9!" + secrets.token_urlsafe(27)
     container = subprocess.check_output(
         [
             "docker",
@@ -25,7 +47,6 @@ def temporary_mssql(*, pytest_env=False):
             "--pull=never",
             "--platform=linux/amd64",
             "--detach",
-            "--rm",
             "-p",
             "127.0.0.1::1433",
             "-e",
@@ -58,9 +79,13 @@ def temporary_mssql(*, pytest_env=False):
                     autocommit=True,
                 )
                 break
-            except pymssql.Error:
-                if time.monotonic() >= deadline:
-                    raise
+            except pymssql.Error as exc:
+                running = subprocess.check_output(
+                    ["docker", "inspect", "-f", "{{.State.Running}}", container],
+                    text=True,
+                ).strip()
+                if running != "true" or time.monotonic() >= deadline:
+                    raise _StartupTimeout("SQL Server unavailable at startup") from exc
                 time.sleep(1)
         with closing(db):
             with closing(db.cursor()) as c:
@@ -81,6 +106,6 @@ def temporary_mssql(*, pytest_env=False):
                 yield db
     finally:
         subprocess.run(
-            ["docker", "rm", "-f", container], check=True, stdout=subprocess.DEVNULL
+            ["docker", "rm", "-fv", container], check=True, stdout=subprocess.DEVNULL
         )
         print("SQL Server container removed", flush=True)

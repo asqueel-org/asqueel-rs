@@ -572,7 +572,10 @@ fn behavior_options() -> Result<(), Box<dyn std::error::Error>> {
     let rows = t
         .query(kw! {columns:"*",order_by:"$id"})?
         .query_sqlite(&db, |r| {
-            assert_eq!(r.as_ref().column_names(), ["id", "state"]);
+            assert_eq!(
+                r.as_ref().column_names().collect::<Vec<_>>(),
+                ["id", "state"]
+            );
             Ok((r.get::<_, i32>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
     assert_eq!(rows, [(3, None), (4, Some("x".into()))]);
@@ -673,7 +676,10 @@ fn existing_cache_catalog_keeps_user_fields() -> Result<(), Box<dyn std::error::
     let rows = table
         .query(kw! {columns:"$id,$extra,$rowcount",order_by:"$id"})?
         .query_sqlite(&db, |row| {
-            assert_eq!(row.as_ref().column_names(), ["id", "extra", "rowcount"]);
+            assert_eq!(
+                row.as_ref().column_names().collect::<Vec<_>>(),
+                ["id", "extra", "rowcount"]
+            );
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,

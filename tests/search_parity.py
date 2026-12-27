@@ -6,11 +6,11 @@ import re
 import sqlite3
 import subprocess
 import tempfile
-from dataclasses import asdict
 from pathlib import Path
 
 from asqueel import AsqueelDb, SqlDatabaseConfig
 from asqueel.model_source import prepare_source
+from support.result_metadata import plan_column
 from virtual_parity import execute
 
 
@@ -263,7 +263,7 @@ def fixtures(dialect, variant=None, *, queries=None):
                 sql, metadata = plan.get_sqltext(db.adapter), plan.result_columns
             case["python"] = {
                 "sql": sql,
-                "metadata": [asdict(m) for m in metadata],
+                "metadata": [plan_column(m) for m in metadata],
                 "params": dict(plan.params),
                 "inputs": list(plan.input_parameters),
             }

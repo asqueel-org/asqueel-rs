@@ -154,11 +154,7 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
                     let close = tokens[i + 1..]
                         .iter()
                         .position(|t| t.as_str() == "]")
-                        .ok_or_else(|| {
-                            Error::Query(
-                                "wrong level: missing :) (missing closing parenthesis)".into(),
-                            )
-                        })?
+                        .ok_or_else(|| Error::Query("wrong level: missing :)".into()))?
                         + i
                         + 1;
                     enc.put("QUOTED_NAME", token.start()..tokens[close].end())?;
@@ -190,9 +186,7 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
                     return Err(Error::Query("list index out of range".into()));
                 };
                 if (word == "]") != (&s[enc.spans[begin].clone()] == "[") {
-                    return Err(Error::Query(
-                        "wrong level: missing :) (missing closing parenthesis)".into(),
-                    ));
+                    return Err(Error::Query("wrong level: missing :)".into()));
                 }
                 enc.ends[begin] = enc.spans.len();
                 after_selector = matches!(closed, "@" | "@min" | "@max");
@@ -437,9 +431,7 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
         ));
     }
     if !enc.stack.is_empty() {
-        return Err(Error::Query(
-            "wrong level: missing :) (missing closing parenthesis)".into(),
-        ));
+        return Err(Error::Query("wrong level: missing :)".into()));
     }
     Ok((enc.output, enc.spans, enc.ends))
 }

@@ -72,7 +72,6 @@ impl WriteDriver for SqliteDriver {
         let mut stmt = crate::sqlite_session::prepare(self.connection(), query)?;
         let columns = stmt
             .columns()
-            .into_iter()
             .map(|c| {
                 let boolean = c.decl_type().is_some_and(|t| {
                     t.eq_ignore_ascii_case("bool") || t.eq_ignore_ascii_case("boolean")

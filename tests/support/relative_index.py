@@ -1,7 +1,11 @@
 """Read the detail index and the counter projected on the master extension."""
 
 import itertools
-from dataclasses import asdict
+
+if __package__:
+    from .result_metadata import plan_column
+else:
+    from result_metadata import plan_column
 
 from asqueel import AsqueelDb, SqlDatabaseConfig
 from asqueel.compiler import _TreeContext
@@ -52,7 +56,7 @@ def fixtures(dialect, schema):
                 plan = db.compiler.plan_select(**case)
                 case["python"] = {
                     "sql": plan.get_sqltext(db.adapter),
-                    "metadata": [asdict(c) for c in plan.result_columns],
+                    "metadata": [plan_column(c) for c in plan.result_columns],
                     "params": dict(plan.params),
                     "inputs": list(plan.input_parameters),
                 }

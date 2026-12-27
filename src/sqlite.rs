@@ -1,10 +1,7 @@
 //! Scalar bindings shared by SQLite reads and writes.
 use crate::{fetch::result_columns, CompiledQuery, Error, FetchConnection, FetchError};
 use indexmap::IndexMap;
-use rusqlite::{
-    types::{Value as SqlValue, ValueRef},
-    Connection, Row, Statement,
-};
+use rusqlite::{types::Value as SqlValue, Connection, Row, Statement};
 use serde_json::Value;
 
 pub(crate) fn scalar(name: &str, value: &Value) -> Result<SqlValue, Error> {
@@ -103,14 +100,31 @@ pub(crate) fn fetch_statement(statement: &mut Statement<'_>) -> Result<Vec<Fetch
     while let Some(row) = cursor.next()? {
         let mut fields = FetchRow::with_capacity(columns.len());
         for (i, name) in columns.iter().enumerate() {
-            let value = match row.get_ref(i)? {
-                // Decode through FromSql so invalid TEXT is a conversion error.
-                ValueRef::Text(_) => SqlValue::Text(row.get(i)?),
-                other => other.into(),
-            };
+            // FromSql reports invalid UTF-8 in TEXT as a conversion error.
+            let value = row.get::<_, SqlValue>(i)?;
             fields.insert(name.clone(), value);
         }
         rows.push(fields);
     }
     Ok(rows)
+}
+
+#[test]
+fn sqlite_storage_classes_and_invalid_text() -> Result<(), FetchError> {
+    let db = Connection::open_in_memory()?;
+    let mut statement =
+        db.prepare("SELECT NULL AS n, -2 AS i, 0.5 AS r, 'città' AS t, x'00FF' AS b")?;
+    let rows = fetch_statement(&mut statement)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["n"], SqlValue::Null);
+    assert_eq!(rows[0]["i"], SqlValue::Integer(-2));
+    assert_eq!(rows[0]["r"], SqlValue::Real(0.5));
+    assert_eq!(rows[0]["t"], SqlValue::Text("città".into()));
+    assert_eq!(rows[0]["b"], SqlValue::Blob(vec![0, 255]));
+    let mut invalid = db.prepare("SELECT CAST(x'FF' AS TEXT) AS t")?;
+    assert!(matches!(
+        fetch_statement(&mut invalid),
+        Err(FetchError::Sqlite(rusqlite::Error::Utf8Error(0, _)))
+    ));
+    Ok(())
 }

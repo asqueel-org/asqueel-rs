@@ -42,7 +42,9 @@ def validate(contracts):
     }
     for dataset in ("empty", "populated", "ties"):
         rows = [r for r in contracts if r["dataset"] == dataset]
-        assert len(rows) == len({r["case"] for r in rows}) == 92
+        assert len(rows) == len({r["case"] for r in rows}) == 93, [
+            r["case"] for r in rows
+        ]
         assert {r["case"] for r in rows if r["python"] is None} == set(reference_errors)
         for row in rows:
             expected = reference_errors.get(row["case"], row["python"])

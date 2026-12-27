@@ -133,7 +133,7 @@ fn python_period_plans() {
                 for (id, date) in case["dates"].as_array().unwrap().iter().enumerate() {
                     db.execute(
                         "INSERT INTO invoice VALUES (?,?)",
-                        rusqlite::params![id, date.as_str()],
+                        rusqlite::params![i64::try_from(id).unwrap(), date.as_str()],
                     )
                     .unwrap();
                 }
@@ -250,12 +250,12 @@ fn live_period_changes_bounds_and_cardinality() -> Result<(), Box<dyn std::error
         assert_eq!(compiled.query_sqlite(&conn, |r| r.get::<_, i32>(0))?, ids);
         assert_eq!(derived.query_sqlite(&conn, |r| r.get::<_, i32>(0))?, ids);
         assert_eq!(
-            derived_count.query_sqlite(&conn, |r| r.get::<_, usize>(0))?,
-            [ids.len()]
+            derived_count.query_sqlite(&conn, |r| r.get::<_, i64>(0))?,
+            [i64::try_from(ids.len()).unwrap()]
         );
         assert_eq!(
-            count.query_sqlite(&conn, |r| r.get::<_, usize>(0))?,
-            [ids.len()]
+            count.query_sqlite(&conn, |r| r.get::<_, i64>(0))?,
+            [i64::try_from(ids.len()).unwrap()]
         );
     }
     Ok(())
