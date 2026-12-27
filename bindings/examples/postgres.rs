@@ -8,7 +8,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = PostgresSession::connect(&std::env::var("PARITY_DSN")?)?;
     let mut results = Vec::new();
     for case in input["cases"].as_array().ok_or("missing cases")? {
-        let q = compiler.query(case.clone())?;
+        let mut q = compiler.query(case.clone())?;
+        if input["optimize"] == true {
+            let keys = asqueel_optimizer::Keys::from_model(&compiler)?;
+            let plan = asqueel_optimizer::inspect_with_keys(&q.sql, &keys).ok_or("invalid SQL")?;
+            q.sql = plan["after"]["sql"]
+                .as_str()
+                .ok_or("missing SQL")?
+                .to_owned();
+        }
         let rows = (&mut db).fetch_query(&q)?;
         let first = rows.first().ok_or("empty parity fixture")?;
         let names: Vec<_> = first.columns().iter().map(|c| c.name()).collect();
