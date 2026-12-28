@@ -105,12 +105,13 @@ def main():
             ["node", "--input-type=module"],
             cwd=ROOT / "asqueel-js",
             input=(HERE / "threshold.mjs").read_bytes(),
-            env={**os.environ, "THRESHOLD": json.dumps([COND, REQUEST, sql])},
+            env={**os.environ, "THRESHOLD": json.dumps([COND, REQUEST])},
         )
         js = json.loads(output)
-        assert js["names"] == names and js["rows"] == js["optimized"] == expected, js
+        assert js["sql"] == sql, (js["optimization"], js["sql"], sql)
+        assert js["names"] == names and js["rows"] == expected, js
         print(
-            "C11 PostgreSQL: 6 owners, raw and optimized results agree in Python, JS and Rust"
+            "C11 PostgreSQL: 6 owners, optimized SQL and results agree in Python, JS and Rust"
         )
 
 

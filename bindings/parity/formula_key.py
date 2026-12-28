@@ -109,12 +109,13 @@ def main():
         ["node", "--input-type=module"],
         cwd=ROOT / "asqueel-js",
         input=Path(__file__).with_suffix(".mjs").read_bytes(),
-        env={**os.environ, "FORMULA_KEY": json.dumps([PICK, REQUEST, sql])},
+        env={**os.environ, "FORMULA_KEY": json.dumps([PICK, REQUEST])},
     )
     js = json.loads(output)
-    assert js["names"] == names and js["rows"] == js["optimized"] == expected, js
+    assert js["sql"] == sql, (js["optimization"], js["sql"], sql)
+    assert js["names"] == names and js["rows"] == expected, js
     print(
-        "C04 PostgreSQL: 6 owners, raw and optimized results agree in Python, JS and Rust"
+        "C04 PostgreSQL: 6 owners, optimized SQL and results agree in Python, JS and Rust"
     )
 
 

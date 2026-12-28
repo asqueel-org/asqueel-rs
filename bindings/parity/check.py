@@ -161,6 +161,7 @@ def main():
     cfg = recipe()
     data = {"source": cfg.source.to_tytx(), "cases": requests}
     rust = call([BIN / ("examples/postgres" if PG else "examples/sqlite")], data)
+    optimized = call([BIN / "examples/postgres"], {**data, "optimize": True}) if PG else rust
     plans = call([BIN / "asqueel-raw"], data)
     python_calls, python = python_plans(cfg, requests, fixture, read_compiler="rust_raw")
     default_calls, default = python_plans(recipe(), requests, fixture)
@@ -173,8 +174,8 @@ def main():
     node = call([os.getenv("JS_RUNTIME", "node"), ROOT / "asqueel-js/test/rust-raw.mjs"], requests)
     assert python_calls == node["calls"] == len(cases)
     report = []
-    for case, py, js, rs, plan, expected in zip(
-        cases, python, node["results"], rust, plans, reference, strict=True
+    for case, py, js, rs, plan, expected, auto, opt in zip(
+        cases, python, node["results"], rust, plans, reference, default, optimized, strict=True
     ):
         cursor = cx.execute(case["reference"])
         names = [c[0] for c in cursor.description]
@@ -190,10 +191,17 @@ def main():
                             row[i] = int(row[i])
         assert expected == (rows, py["columns"]), (case["name"], expected, py)
         assert plan["compiler"] == "asqueel-rust-raw/1"
-        for lang, r in [("python", py), ("js", js), ("rust", rs)]:
+        # Keep the original raw compiler checks. Compare each automatic path
+        # against a separate native Rust execution with optimization enabled.
+        assert opt["names"] == names and json.dumps(opt["rows"]) == json.dumps(rows)
+        assert opt["params"] == plan["params"]
+        for lang, r, target in [
+            ("python", py, plan), ("rust", rs, plan),
+            ("python", auto, opt), ("js", js, opt),
+        ]:
             assert r["names"] == names, (case["name"], lang, names, r["names"])
             assert json.dumps(r["rows"]) == json.dumps(rows), (case["name"], lang, rows, r["rows"])
-            sql, params = (postgres_statement(plan, lang) if PG
+            sql, params = (postgres_statement(target, lang) if PG
                            else (plan["sql"], plan["params"]))
             assert r["sql"] == sql, (case["name"], lang, r["sql"], sql)
             assert r["params"] == params, (
@@ -214,9 +222,9 @@ def main():
             {
                 "case": case,
                 "reference": {"names": names, "rows": rows},
-                "python": py,
+                "python": auto,
                 "js": js,
-                "rust": rs,
+                "rust": opt,
             }
         )
     cx.close()

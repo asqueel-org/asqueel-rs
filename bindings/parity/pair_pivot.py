@@ -107,12 +107,13 @@ def main():
         ["node", "--input-type=module"],
         cwd=ROOT / "asqueel-js",
         input=Path(__file__).with_suffix(".mjs").read_bytes(),
-        env={**os.environ, "PAIR_PIVOT": json.dumps([LAYERS, sql])},
+        env={**os.environ, "PAIR_PIVOT": json.dumps([LAYERS])},
     )
     js = json.loads(output)
-    assert js["names"] == names and js["rows"] == js["optimized"] == expected, js
+    assert js["sql"] == sql, (js["optimization"], js["sql"], sql)
+    assert js["names"] == names and js["rows"] == expected, js
     print(
-        "C14 PostgreSQL: 3 product/customer pairs, raw and optimized results agree in Python, JS and Rust"
+        "C14 PostgreSQL: 3 product/customer pairs, optimized SQL and results agree in Python, JS and Rust"
     )
 
 

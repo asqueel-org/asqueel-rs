@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {defineModel} from '@asqueel/asqueel-js';
 import {openNodePostgres} from '@asqueel/asqueel-js/adapters/postgres';
 
-const [layers, optimized] = JSON.parse(process.env.NESTED_PIVOT);
+const [layers] = JSON.parse(process.env.NESTED_PIVOT);
 const model = defineModel(root => {
     const pkg = root.db({name:'sales', implementation:'postgres'}).packages()
         .package({name:'mix', sqlschema:'mix', sqlprefix:false});
@@ -25,14 +25,15 @@ try {
     const q = layers.reduce((parent, options) => parent.query(options), db.table('mix.customer'));
     const rows = await q.fetch();
     assert.ok(db.readCompiler.nativeCalls > 0);
-    assert.equal(q.compiled.sql.split('FROM "mix"."invoice"').length, 6);
+    assert.equal(q.compiled.sql.split('FROM "mix"."invoice"').length, 2);
     const names = Object.keys(rows[0]);
     const arrays = records => records.map(row => {
         assert.deepEqual(Object.keys(row), names);
         return names.map((key, i) => i >= 3 && row[key] !== null ? Number(row[key]) : row[key]);
     });
-    // The automatic JS path uses the raw entry point. Check optimized SQL separately.
-    console.log(JSON.stringify({names, rows:arrays(rows), optimized:arrays(await adapter.query(optimized))}));
+    const {sql, optimization} = q.compiled;
+    assert.ok(optimization && !['unchanged', 'unparsed'].includes(optimization));
+    console.log(JSON.stringify({names, rows:arrays(rows), sql, optimization}));
 } finally {
     await adapter.close();
 }
