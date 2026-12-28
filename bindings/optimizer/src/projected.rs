@@ -1,67 +1,10 @@
 //! Resolve names against the two SELECT scopes before lifting correlations.
+use super::source::{column, scope, Scope};
 use super::{pair, parse, peel};
 use sqlparser::ast::{
-    BinaryOperator as Op, Expr, Ident, JoinConstraint::On, JoinOperator, ObjectName, Query,
-    SelectItem, SetExpr, TableFactor, TableWithJoins,
+    BinaryOperator as Op, Expr, Ident, JoinConstraint::On, JoinOperator, Query, SelectItem,
+    SetExpr, TableFactor,
 };
-use std::collections::BTreeMap;
-
-type Scope = BTreeMap<String, ObjectName>;
-
-pub(super) fn name(id: &Ident) -> Option<String> {
-    if id.value.len() > 63 {
-        return None;
-    }
-    Some(if id.quote_style.is_none() {
-        id.value.to_ascii_lowercase()
-    } else {
-        id.value.clone()
-    })
-}
-
-pub(super) fn column(e: &Expr) -> Option<(String, String)> {
-    let Expr::CompoundIdentifier(ids) = peel(e) else {
-        return None;
-    };
-    let [alias, col] = ids.as_slice() else {
-        return None;
-    };
-    Some((name(alias)?, name(col)?))
-}
-
-fn register(scope: &mut Scope, t: &TableFactor) -> Option<()> {
-    let TableFactor::Table {
-        name: table,
-        alias: Some(alias),
-        args: None,
-        sample: None,
-        ..
-    } = t
-    else {
-        return None;
-    };
-    if !alias.columns.is_empty() || scope.insert(name(&alias.name)?, table.clone()).is_some() {
-        return None;
-    }
-    Some(())
-}
-pub(super) fn scope(t: &TableWithJoins) -> Option<Scope> {
-    let mut tables = Scope::new();
-    register(&mut tables, &t.relation)?;
-    for j in &t.joins {
-        register(&mut tables, &j.relation)?;
-        let (JoinOperator::Left(On(e)) | JoinOperator::Inner(On(e)) | JoinOperator::Join(On(e))) =
-            &j.join_operator
-        else {
-            return None;
-        };
-        let (a, b) = pair(e, Op::Eq)?;
-        tables.get(&column(a)?.0)?;
-        tables.get(&column(b)?.0)?;
-    }
-    Some(tables)
-}
-
 #[derive(Default)]
 struct Correlations {
     keys: Vec<(Expr, Expr)>,
@@ -163,18 +106,7 @@ pub(super) fn rewrite_exists(q: &mut Query) -> Option<()> {
     if one.to_string() != "1" || inner.from.len() != 1 {
         return None;
     }
-    // Equality with a reconstructed simple SELECT rejects every extra inner
-    // clause, including OFFSET, LIMIT 0, aggregation, CTEs and row locks.
-    let mut simple = parse("SELECT 1")?;
-    let SetExpr::Select(h) = simple.body.as_mut() else {
-        return None;
-    };
-    h.projection = inner.projection.clone();
-    h.from = inner.from.clone();
-    h.selection = inner.selection.clone();
-    if simple.as_ref() != subquery.as_ref() {
-        return None;
-    }
+    super::aggregates::simple(subquery, false)?;
     let children = scope(&inner.from[0])?;
     if children.keys().any(|a| parents.contains_key(a)) {
         return None;
