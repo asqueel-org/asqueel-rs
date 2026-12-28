@@ -4,7 +4,11 @@ import json
 import tempfile
 import uuid
 from contextlib import closing
-from dataclasses import asdict
+
+if __package__:
+    from .result_metadata import plan_column
+else:
+    from result_metadata import plan_column
 from pathlib import Path
 
 from option_parity import compile_plans, database, read
@@ -19,7 +23,7 @@ def query(db, table, columns, **opts):
     plan = db.compiler.plan_select(**spec)
     spec["python"] = {
         "sql": plan.get_sqltext(db.adapter),
-        "metadata": [asdict(c) for c in plan.result_columns],
+        "metadata": [plan_column(c) for c in plan.result_columns],
         "params": dict(plan.params),
         "inputs": list(plan.input_parameters),
     }

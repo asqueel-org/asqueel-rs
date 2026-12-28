@@ -152,7 +152,7 @@ Ogni riga corrisponde a una produzione EBNF. Le due colonne di prova indicano la
 |---|---|---|---|---|
 | `columns` | clause_query, quattro proiezioni | malformed_clauses, seconda colonna sconosciuta | [raw_collections.rs](../tests/raw_collections.rs) | PG, SQLite, DuckDB, MySQL e SQL Server |
 | `projection` | clause_query, campo e MAX | malformed_clauses, campo sconosciuto con alias | [raw_collections.rs](../tests/raw_collections.rs) | PG, SQLite, DuckDB, MySQL e SQL Server |
-| `alias` | clause_query, alias semplice, virgolette e delimitatore raddoppiato in choice_variants.py. In identifier_parity.py 70 letture con nomi letterali sui cinque motori, di cui 20 concordi con Python, 20 rifiutate da Python e 30 con SQL Python non valido. In support/word_aliases.py 75 letture Rust sui cinque motori con 2nd, 123 e città. Python concorda sui 30 aggregati, omette 18 descrizioni delle colonne e genera 27 SQL non validi | malformed_clauses, virgolette aperte. In macros.rs otto rifiuti lessicali di alias dopo AS in proiezione e in #TEMPLATE | [raw_collections.rs](../tests/raw_collections.rs) | PG, SQLite, DuckDB, MySQL e SQL Server |
+| `alias` | clause_query, alias semplice, virgolette e delimitatore raddoppiato in choice_variants.py. In identifier_parity.py 70 letture con nomi letterali sui cinque motori, con confronto di nomi, tipi e valori. Rifiuti Python e delimitatori letterali della misura sono registrati separatamente. In support/word_aliases.py 75 letture Rust sui cinque motori con 2nd, 123 e città. Python concorda sui 30 aggregati, omette 18 descrizioni delle colonne e genera 27 SQL non validi | malformed_clauses, virgolette aperte. In macros.rs otto rifiuti lessicali di alias dopo AS in proiezione e in #TEMPLATE | [raw_collections.rs](../tests/raw_collections.rs) | PG, SQLite, DuckDB, MySQL e SQL Server |
 | `where` | clause_query, esclusione per id | malformed_clauses, campo assente nel filtro | [raw_collections.rs](../tests/raw_collections.rs) | PG, SQLite, DuckDB, MySQL e SQL Server |
 | `having` | clause_query, COUNT con OR e NULL | malformed_clauses, campo assente in MAX | [raw_collections.rs](../tests/raw_collections.rs) | PG, SQLite, DuckDB, MySQL e SQL Server |
 | `group_by` | clause_query, fino a tre chiavi con duplicati e somma NULL in list_variants.py. Due coppie in support/parol_effects.py con cardinalità diverse su cinque motori | malformed_clauses, seconda chiave assente | [raw_collections.rs](../tests/raw_collections.rs) | PG, SQLite, DuckDB, MySQL e SQL Server |
@@ -265,7 +265,7 @@ Ogni riga corrisponde a una produzione EBNF. Le due colonne di prova indicano la
 
 | Elemento | Parametri controllati | N. |
 |---|---|---|
-| `db` | `name`, `implementation`, `conninfo`, `connect_kwargs`, `name_long`, `name_short`, `comment` | 7 |
+| `db` | `name`, `implementation`, `conninfo`, `connect_kwargs`, `name_long`, `name_short`, `comment`, `migration_engine` | 8 |
 | `extension` | `name`, `name_long`, `name_short`, `comment` | 4 |
 | `table` | `name`, `pkey`, `comment`, `caption_field`, `name_long`, `name_plural`, `name_short`, `name_full`, `rowcaption`, `newrecord_caption`, `order_by`, `lookup`, `tabletype`, `sqlname`, `sqlschema`, `pkey_columns`, `pkey_columns_joiner`, `deletable`, `lastTS`, `logicalDeletionField`, `draftField`, `protectionColumn` | 22 |
 | `column` | `name`, `dtype`, `size`, `encrypted`, `notnull`, `unique`, `indexed`, `sql_default`, `sql_extra`, `sql_generatedExpression`, `sql_pg_default`, `sql_pg_extra`, `sql_pg_generatedExpression`, `sql_sqlite_default`, `sql_sqlite_extra`, `sql_sqlite_generatedExpression`, `comment`, `name_long`, `name_short`, `name_full`, `format`, `print_width`, `group`, `sqlname`, `default`, `default_from`, `sql_value`, `readOnly`, `unmodifiable`, `onInserting`, `onUpdating`, `onDeleting`, `onInserted`, `onUpdated`, `onDeleted`, `trigger_table` | 36 |
@@ -306,4 +306,4 @@ Ogni riga corrisponde a una produzione EBNF. Le due colonne di prova indicano la
 | `attachments` | `types`, `download`, `enabled` | 3 |
 | `connection` | `name`, `implementation`, `host`, `port`, `user`, `password`, `database`, `dsn`, `name_long`, `name_short`, `comment` | 11 |
 
-Totale di 294 parametri. Il controllo dei tipi non dimostra l’effetto sul risultato SQL.
+Totale di 295 parametri. Il controllo dei tipi non dimostra l’effetto sul risultato SQL.

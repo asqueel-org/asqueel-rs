@@ -15,4 +15,4 @@ serde_json = { version = "1", features = ["preserve_order"] }
 asqueel-optimizer = { path = "optimizer", features = ["model"] }
 
 [dev-dependencies]
-rusqlite = { version = "0.32.1", features = ["column_decltype"] }
+rusqlite = { version = "0.44.0", features = ["column_decltype"] }

@@ -2,7 +2,11 @@
 
 import json
 import sys
-from dataclasses import asdict
+
+if __package__:
+    from .result_metadata import plan_column
+else:
+    from result_metadata import plan_column
 from datetime import date
 from functools import lru_cache
 from pathlib import Path
@@ -42,7 +46,7 @@ for line in (root / "corpus.jsonl").read_text().splitlines():
         reference = {
             "sql": p.get_sqltext(db.adapter),
             "inputs": list(p.input_parameters),
-            "metadata": [asdict(column) for column in p.result_columns],
+            "metadata": [plan_column(column) for column in p.result_columns],
             "params": {**dict.fromkeys(p.input_parameters), **p.params},
         }
     except (ValueError, NotImplementedError, KeyError, IndexError) as err:

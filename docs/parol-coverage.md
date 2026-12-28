@@ -238,13 +238,13 @@ Raccolte indica le prove aggiuntive con azione diretta, risultati attesi indipen
 |33|columns|invalid|Selection requires a result field · anche Python rifiuta|
 |34|columns|invalid|aggregate: only count() without arguments is supported · anche Python rifiuta|
 |35|columns|semantic|Invalid or oversized pivot range · anche Python rifiuta|
-|36|columns|invalid|.aggr() is not a relation operation · anche Python rifiuta|
+|36|columns|invalid|.aggr() is not a relation operation: many_aggr is not available in this release · anche Python rifiuta|
 |37|columns|invalid|order_by must be followed by aggregate() · anche Python rifiuta|
 |38|formula|broken|syntax error at or near "*"|
 |39|where|broken|syntax error at or near ")"|
 |42|columns|shadow|@invoices: a path through the many relation @invoices is not available in this release · anche Python rifiuta|
 |43|columns|shadow|Relation @a not found · anche Python rifiuta|
-|46|columns|probe|.aggr() is not a relation operation · anche Python rifiuta|
+|46|columns|probe|.aggr() is not a relation operation: many_aggr is not available in this release · anche Python rifiuta|
 |47|columns|probe|query: Parol columns: Syntax error(s) · anche Python rifiuta|
 |48|columns|probe|query: A relation aggregate with a computed argument requires an explicit AS alias · anche Python rifiuta|
 |49|columns|probe|query: A relation aggregate with a computed argument requires an explicit AS alias · anche Python rifiuta|
@@ -252,7 +252,7 @@ Raccolte indica le prove aggiuntive con azione diretta, risultati attesi indipen
 |58|columns|extended|Invalid pivot dimension, domain or measures · anche Python rifiuta|
 |72|columns|extended|MinWords must be less than MaxWords|
 |94|columns|reject|query: Parol columns: Syntax error(s) · anche Python rifiuta|
-|95|columns|reject|.aggr() is not a relation operation · anche Python rifiuta|
+|95|columns|reject|.aggr() is not a relation operation: many_aggr is not available in this release · anche Python rifiuta|
 |96|columns|reject|Selection requires one or more field expressions · anche Python rifiuta|
 |97|columns|reject|query: Parol columns: Syntax error(s) · anche Python rifiuta|
 |98|columns|reject|query: wrong level: missing :) · anche Python rifiuta|
@@ -262,7 +262,7 @@ Raccolte indica le prove aggiuntive con azione diretta, risultati attesi indipen
 |102|columns|reject|query: Parol columns: Syntax error(s) · anche Python rifiuta|
 |138|where|invalid|query: Parol where: Syntax error(s) · anche Python rifiuta|
 |139|where|invalid|query: Parol where: Syntax error(s) · anche Python rifiuta|
-|140|where|invalid|query: Parol where: Syntax error(s) · anche Python rifiuta|
+|140|where|invalid|macro #TSQUERY is not available in this release with a single argument · anche Python rifiuta|
 |141|where|invalid|query: Parol where: Syntax error(s) · anche Python rifiuta|
 |142|columns|invalid|query: Expected four full-text weights · anche Python rifiuta|
 |143|columns|invalid|query: Parol columns: Syntax error(s) · anche Python rifiuta|
@@ -502,17 +502,17 @@ Ogni cella indica i casi compilati / eseguiti da Rust / concordi con Python / co
 
 |Produzione|Alternativa|sqlite|duckdb|mysql|mssql|
 |---|---|---:|---:|---:|---:|
-|columns|`Columns: Projection ColumnsList;`|79/77/77/77|79/79/79/79|74/73/72/72|74/71/68/68|
+|columns|`Columns: Projection ColumnsList;`|79/77/77/77|79/79/79/79|74/73/72/72|74/72/69/69|
 |columns|`ColumnsList: ColumnsList ',' Projection;`|9/9/9/0|9/9/9/0|8/8/7/0|8/8/7/0|
-|columns|`ColumnsList: ;`|79/77/77/0|79/79/79/0|74/73/72/0|74/71/68/0|
+|columns|`ColumnsList: ;`|79/77/77/0|79/79/79/0|74/73/72/0|74/72/69/0|
 |projection|`Projection: '*';`|1/1/1/1|1/1/1/1|1/1/1/1|1/1/1/1|
 |projection|`Projection: Bundle;`|23/23/23/23|23/23/23/23|18/18/18/18|18/18/18/18|
 |projection|`Projection: Bag;`|2/2/2/2|2/2/2/2|2/2/2/2|2/2/2/2|
-|projection|`Projection: Expression ProjectionOpt;`|55/53/53/52|55/55/55/54|54/53/52/52|54/51/48/48|
-|projection|`ProjectionOpt: Alias;`|35/33/33/0|35/35/35/0|34/33/32/0|34/31/28/0|
+|projection|`Projection: Expression ProjectionOpt;`|55/53/53/52|55/55/55/54|54/53/52/52|54/52/49/49|
+|projection|`ProjectionOpt: Alias;`|35/33/33/0|35/35/35/0|34/33/32/0|34/32/29/0|
 |projection|`ProjectionOpt: ;`|24/24/24/0|24/24/24/0|23/23/22/0|23/23/22/0|
-|alias|`Alias: 'AS' AliasGroup;`|50/48/48/32|50/50/50/34|46/45/44/32|46/43/40/28|
-|alias|`AliasGroup: 'WORD';`|49/47/47/0|49/49/49/0|45/44/43/0|45/42/39/0|
+|alias|`Alias: 'AS' AliasGroup;`|50/48/48/32|50/50/50/34|46/45/44/32|46/44/41/29|
+|alias|`AliasGroup: 'WORD';`|49/47/47/0|49/49/49/0|45/44/43/0|45/43/40/0|
 |alias|`AliasGroup: 'QUOTED_NAME';`|2/2/2/0|2/2/2/0|2/2/2/0|2/2/2/0|
 |where|`Where: Expression;`|11/10/10/10|11/10/10/10|11/10/10/10|11/10/10/10|
 |having|`Having: Expression;`|1/1/1/1|1/1/1/1|1/1/1/1|1/1/1/1|
@@ -533,10 +533,10 @@ Ogni cella indica i casi compilati / eseguiti da Rust / concordi con Python / co
 |term|`TermOptGroup: 'DESC';`|8/8/8/0|8/8/8/0|8/8/6/0|8/8/6/0|
 |term|`TermOpt: ;`|12/12/12/0|12/12/12/0|12/12/11/0|12/12/11/0|
 |formula|`Formula: Expression;`|7/6/6/6|7/6/6/6|7/6/6/6|7/6/4/4|
-|expression|`Expression: Atom ExpressionList;`|84/80/80/0|84/82/82/0|80/77/74/0|80/75/68/0|
-|expression|`ExpressionList: ExpressionList Atom;`|32/28/28/0|32/30/30/0|32/29/29/0|32/27/27/0|
-|expression|`ExpressionList: ;`|84/80/80/0|84/82/82/0|80/77/74/0|80/75/68/0|
-|atom|`Atom: Reference;`|69/66/66/0|69/67/67/0|65/62/59/0|65/61/54/0|
+|expression|`Expression: Atom ExpressionList;`|84/80/80/0|84/82/82/0|80/77/74/0|80/76/69/0|
+|expression|`ExpressionList: ExpressionList Atom;`|32/28/28/0|32/30/30/0|32/29/29/0|32/28/28/0|
+|expression|`ExpressionList: ;`|84/80/80/0|84/82/82/0|80/77/74/0|80/76/69/0|
+|atom|`Atom: Reference;`|69/66/66/0|69/67/67/0|65/62/59/0|65/62/55/0|
 |atom|`Atom: Parameter;`|10/9/9/0|10/9/9/0|10/9/9/0|10/9/9/0|
 |atom|`Atom: Owner;`|2/2/2/0|2/2/2/0|2/2/2/0|2/2/2/0|
 |atom|`Atom: Exists;`|6/6/6/0|6/6/6/0|6/6/6/0|6/6/6/0|
@@ -555,9 +555,9 @@ Ogni cella indica i casi compilati / eseguiti da Rust / concordi con Python / co
 |arguments|`Arguments: Expression ArgumentsList;`|10/9/9/0|10/10/10/0|10/9/9/0|10/9/9/0|
 |arguments|`ArgumentsList: ArgumentsList ',' Expression;`|6/6/6/0|6/6/6/0|6/6/6/0|6/6/6/0|
 |arguments|`ArgumentsList: ;`|10/9/9/0|10/10/10/0|10/9/9/0|10/9/9/0|
-|reference|`Reference: Field;`|86/83/83/39|86/84/84/40|82/79/76/36|82/78/71/34|
+|reference|`Reference: Field;`|86/83/83/39|86/84/84/40|82/79/76/36|82/79/72/35|
 |reference|`Reference: Related;`|3/3/3/3|3/3/3/3|3/3/3/3|3/3/3/3|
-|field|`Field: '$' 'WORD';`|86/83/83/39|86/84/84/40|82/79/76/36|82/78/71/34|
+|field|`Field: '$' 'WORD';`|86/83/83/39|86/84/84/40|82/79/76/36|82/79/72/35|
 |related|`Related: Path '.' 'FIELD_NAME';`|5/5/5/3|5/5/5/3|5/5/5/3|5/5/5/3|
 |path|`Path: Edge;`|71/71/71/70|71/71/71/70|66/66/65/64|66/66/62/61|
 |path|`Path: Path '.' Edge;`|1/1/1/1|1/1/1/1|1/1/1/1|1/1/1/1|
@@ -810,7 +810,7 @@ Ogni cella indica i casi compilati / eseguiti da Rust / concordi con Python / co
 |87|equal|equal|equal|equal|
 |88|equal|equal|equal|equal|
 |89|equal|equal|equal|equal|
-|90|equal|equal|equal|both_errors|
+|90|equal|equal|equal|equal|
 |91|equal|equal|equal|equal|
 |92|equal|equal|equal|equal|
 |93|equal|equal|equal|equal|

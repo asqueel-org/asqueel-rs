@@ -8,7 +8,6 @@ import sys
 import tempfile
 import uuid
 from contextlib import closing
-from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +15,7 @@ from asqueel import AsqueelDb, SqlDatabaseConfig
 from asqueel.compiler import _TreeContext
 from asqueel.contracts import UnsupportedFeatureError
 from option_parity import compile_plans, database, read
+from support.result_metadata import plan_column
 
 ROWS = [
     (4, 2, 8, None),
@@ -119,7 +119,7 @@ def named_plan(db, query):
     sql, params = observe.call_args.args[:2]
     return {
         "sql": sql,
-        "metadata": [asdict(c) for c in plan.columns],
+        "metadata": [plan_column(c) for c in plan.columns],
         "inputs": list(plan.input_parameters),
         "params": params,
     }
@@ -293,7 +293,7 @@ def fixture(dialect, schema):
                 plan = compile_plan(table="app.node", **args)
                 reference = {
                     "sql": plan.get_sqltext(db.adapter),
-                    "metadata": [asdict(c) for c in plan.result_columns],
+                    "metadata": [plan_column(c) for c in plan.result_columns],
                     "inputs": list(plan.input_parameters),
                     "params": dict(plan.params),
                 }

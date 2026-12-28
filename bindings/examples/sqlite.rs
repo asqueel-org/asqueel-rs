@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
         let stmt = db.prepare(&q.sql)?;
         results
-            .push(json!({"sql":q.sql,"params":q.params,"names":stmt.column_names(),"rows":rows}));
+            .push(json!({"sql":q.sql,"params":q.params,"names":stmt.column_names().collect::<Vec<_>>(),"rows":rows}));
     }
     serde_json::to_writer(std::io::stdout().lock(), &results)?;
     Ok(())

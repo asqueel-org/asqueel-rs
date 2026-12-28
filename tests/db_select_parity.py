@@ -1,4 +1,4 @@
-"""Compare the actual Gramlot Python AsqueelSelect with the Rust selector on PostgreSQL."""
+"""Compare Gramlot DbPage.dbSelect over Kajenn and the Rust selector on PostgreSQL."""
 import json
 import os
 from pathlib import Path
@@ -11,9 +11,9 @@ import psycopg
 from psycopg.conninfo import make_conninfo
 
 PROJECT = Path(__file__).resolve().parents[1]
-GRAMLOT = Path(os.environ.get("GRAMLOT_PY_SERVER", PROJECT.parents[1] / "gramlot/gramlot-py-server"))
-sys.path[:0] = [str(GRAMLOT / "src"), str(PROJECT.parent / "asqueel")]
-from gramlot_py_server.db.asqueel import AsqueelSelect
+sys.path.insert(0, str(PROJECT.parent / "asqueel"))
+from gramlot.db import DbPage
+from kajenn_db.page import AsqueelPageDatabase
 from tests.option_tables_support import migrated_db
 
 
@@ -41,16 +41,13 @@ def check(db):
         table.insert(dict(id=key, account_name=name, suburb="Roma" if key else None,
                           state="IT" if key % 2 else None))
     db.commit()
-    # Gramlot still names its session factory session(). Asqueel exposes open().
-    provider = AsqueelSelect(SimpleNamespace(session=db.shared.open))
-    provider.register("customers", "app.customer", identifier="id", caption="account_name",
-                      columns=("suburb",))
+    provider = SimpleNamespace(db=AsqueelPageDatabase(db))
     with psycopg.connect(db.conninfo) as connection:
         info = connection.info
         env = {**os.environ, "ASQUEEL_PG_DSN": make_conninfo(
             db.conninfo, host=info.host, port=info.port, user=info.user)}
     def compare(command, ids, **request):
-        expected = provider.select(dbtable="customers", columns="suburb", auxColumns="@state.name", **request)["rows"]
+        expected = DbPage.dbSelect(provider, table="app.customer", caption_field="account_name", columns="suburb", auxColumns="@state.name", **request)["rows"]
         assert [row["id"] for row in expected] == ids, (request, expected)
         result = subprocess.check_output(["cargo", "run", "--offline", "--quiet", "--example",
             "db_select", "--", schema, *command], cwd=PROJECT, env=env, text=True)
@@ -58,7 +55,7 @@ def check(db):
         return expected
 
     for key in (0, 1, 999):
-        rows = compare(["lookup", str(key)], [] if key == 999 else [key], _id=key)
+        rows = compare(["lookup", str(key)], [] if key == 999 else [key], select_id=key)
         if rows:
             assert rows[0]["_at_state_name"] == ("Italia" if key else None)
 
@@ -71,7 +68,7 @@ def check(db):
     ]
     for text, ignore, limit, ids in cases:
         compare(["search", text, str(ignore).lower(), str(limit)], ids,
-                _querystring=text, ignoreCase=ignore, limit=limit)
+                select_qs=text, ignoreCase=ignore, limit=limit)
     print(f"PostgreSQL dbSelect parity: 3 lookups and {len(cases)} searches, complete ordered rows.")
 
 

@@ -287,7 +287,9 @@ for engine, (root, outcomes) in reports.items():
             runs = [r for r in outcomes if r["dataset"] == dataset and "python" in r]
             failures = {r["case"] for r in runs if "error" in r}
             assert {38, 39} <= failures, failures
-            assert failures - {38, 39} == {40, 90, 116}, failures
+            # SQL Server 17 supports the native || concatenation operator.
+            assert failures - {38, 39} == {40, 116}, failures
+            assert next(r for r in runs if r["case"] == 90)["status"] == "equal"
             assert all(r["bindings"] and r["status"] != "different" for r in runs)
 
 for row, engine, _ in differences:

@@ -28,7 +28,6 @@ impl Operation {
 struct Consumer {
     token: String,
     original: String,
-    integer: bool,
     op: Operation,
     fields: Vec<(String, String)>,
     predicate: String,
@@ -145,6 +144,17 @@ impl SelectContext<'_> {
         {
             return original;
         }
+        // A bounded integer maximum has BIGINT cursor metadata in MySQL.
+        // Preserve that width in the independent scalar read as well.
+        let original = if self.table.dialect == Dialect::Mysql
+            && op == Operation::Aggregate
+            && matches!(dtype, Some("I" | "L"))
+            && expr.starts_with("MAX(")
+        {
+            format!("CAST({original} AS SIGNED)")
+        } else {
+            original
+        };
         let key = (source.to_owned(), format!("\"{}0\"", child.alias_prefix));
         let id = self.next_measure_id();
         let token = format!(
@@ -158,7 +168,6 @@ impl SelectContext<'_> {
         self.sources.groups.entry(key).or_default().push(Consumer {
             token: token.clone(),
             original,
-            integer: matches!(dtype, Some("I" | "L")),
             op,
             fields,
             predicate: plan.filter.clone(),
@@ -515,10 +524,7 @@ fn summary(
         if v.op == Operation::Exists {
             col = format!("({col} = 1)")
         }
-        if d == Dialect::Mysql
-            && (v.original.trim_start().starts_with("CAST(")
-                || (v.integer && v.op == Operation::Aggregate && expr.starts_with("MAX(")))
-        {
+        if d == Dialect::Mysql && v.original.trim_start().starts_with("CAST(") {
             col = format!("CAST({col} AS SIGNED)");
         }
         values.push(col);

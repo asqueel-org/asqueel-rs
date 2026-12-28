@@ -76,3 +76,51 @@ fn physical_names_and_key_guards() {
         assert!(model.scalar_primary_keys().unwrap().is_empty());
     }
 }
+
+fn bounded(condition: &str) -> String {
+    THRESHOLD.replace(r#""t0_t0"."date" >= '2025-01-01'"#, condition)
+}
+
+#[test]
+fn historical_threshold_keeps_both_period_bounds() {
+    for condition in [
+        r#""t0_t0"."date" >= '2025-01-01' AND "t0_t0"."date" < '2026-01-01'"#,
+        r#""t0_t0"."date" >= :start AND "t0_t0"."date" < :end"#,
+        r#""t0_t0"."date" < :end AND "t0_t0"."date" >= :start"#,
+    ] {
+        let q = bounded(condition);
+        assert_ne!(q, THRESHOLD);
+        for tail in ["", " LIMIT 1", " LIMIT 20"] {
+            let sql = optimized(&format!("{q}{tail}"));
+            assert_eq!(sql.matches("AVG(").count(), 1);
+            assert_eq!(
+                sql.matches(&format!("FILTER (WHERE {condition})")).count(),
+                2
+            );
+            assert_eq!(sql.matches("\"date\"").count(), 4);
+            assert_eq!(sql.matches("COALESCE(").count(), 2);
+            assert_eq!(sql.contains("LATERAL"), !tail.is_empty());
+        }
+    }
+}
+
+#[test]
+fn threshold_keeps_distinct_windows_and_rejects_unsafe_filters() {
+    let q = bounded(r#""t0_t0"."date" >= :start AND "t0_t0"."date" < :end"#);
+    let query = q
+        .replacen(":end", ":other", 1)
+        .replace("SUM(\"t0_t0\".\"total\")", "COUNT(*)");
+    let sql = optimized(&query);
+    assert_eq!(sql.matches(":other").count(), 1);
+    assert_eq!(sql.matches(":end").count(), 1);
+    for other in [
+        r#""t0_t0"."different" < :end"#,
+        r#""t0"."date" < :end"#,
+        r#""t0_t0"."date" < now()"#,
+        r#""t0_t0"."date" < :end AND random()>0"#,
+        r#""t0_t0"."date" <= :end"#,
+    ] {
+        let query = q.replace(r#""t0_t0"."date" < :end"#, other);
+        assert_eq!(inspect_candidate(&query).unwrap()["after"]["sql"], query);
+    }
+}

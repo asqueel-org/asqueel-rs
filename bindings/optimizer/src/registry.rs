@@ -3,7 +3,7 @@
 use super::{
     aggregates::{measure, simple},
     pair, parse, peel,
-    projected::{column, name, scope},
+    source::{column, name, scope, single},
 };
 use sqlparser::ast::*;
 use std::collections::{HashMap, HashSet};
@@ -63,7 +63,7 @@ fn select(q: &mut Query) -> Option<&mut Select> {
 fn field(alias: &Ident, id: &Ident) -> Expr {
     Expr::CompoundIdentifier(vec![alias.clone(), id.clone()])
 }
-fn ordered(q: &Query, alias: &str) -> Option<Vec<String>> {
+pub(super) fn ordered(q: &Query, alias: &str) -> Option<Vec<String>> {
     let order = q.order_by.as_ref()?;
     let OrderByKind::Expressions(items) = &order.kind else {
         return None;
@@ -82,11 +82,6 @@ fn ordered(q: &Query, alias: &str) -> Option<Vec<String>> {
         })
         .collect()
 }
-fn correlation(s: &Select, local: &str, parent: &str) -> Option<Expr> {
-    let (a, b) = pair(s.selection.as_ref()?, BinaryOperator::Eq)?;
-    (local != parent && column(a)?.0 == local && column(b)?.0 == parent).then(|| b.clone())
-}
-
 // The group key must break ties. Only simple, deterministic aggregate
 // projections and a single equality path to the owner are admitted.
 fn grouped(q: &Query, parent: &str, terms: &[String]) -> Option<()> {
@@ -111,7 +106,7 @@ fn grouped(q: &Query, parent: &str, terms: &[String]) -> Option<()> {
     } else {
         root.clone()
     };
-    correlation(s, &owner, parent)?;
+    super::source::correlation(s.selection.as_ref()?, &owner, parent)?;
     let GroupByExpr::Expressions(groups, mods) = &s.group_by else {
         return None;
     };
@@ -192,24 +187,21 @@ impl Registry {
         let mut lookup = None;
         let local = match &src.relation {
             TableFactor::Table {
-                alias: Some(a),
+                alias: Some(_),
                 name: table,
                 ..
             } => {
-                let local = name(&a.name)?;
-                if !src.joins.is_empty() {
-                    return None;
-                }
-                scope(src)?;
+                let local = single(src)?;
                 let table = table.clone();
                 if !ordered(&q, &local)?.iter().any(|k| keys.proves(&table, k)) {
                     return None;
                 }
                 let s = select(&mut q)?;
-                let owner = correlation(s, &local, parent)?;
+                let (left, owner) =
+                    super::source::correlation(s.selection.as_ref()?, &local, parent)?;
                 if let Some(i) = dependency {
-                    let bound = self.entries[i].expose(owner)?;
-                    let (left, _) = pair(s.selection.as_ref()?, BinaryOperator::Eq)?;
+                    let bound = self.entries[i].expose(owner.clone())?;
+
                     s.selection = Some(Expr::BinaryOp {
                         left: Box::new(left.clone()),
                         op: BinaryOperator::Eq,
@@ -324,17 +316,145 @@ impl Registry {
     }
 }
 
+// A formula projected as a scalar and used as a lookup key represents one
+// choice per owner. Keep its original correlation, grouping and null ordering.
+fn formula_key(mut q: Query, keys: &Keys) -> Option<String> {
+    let s = select(&mut q)?;
+    let source = s.from.first_mut()?;
+    if s.selection.is_some() || source.joins.len() != 1 {
+        return None;
+    }
+    let mut lookup = source.joins.pop()?;
+    let parent = single(source)?;
+    let TableFactor::Table {
+        name: target,
+        alias: Some(a),
+        args: None,
+        sample: None,
+        ..
+    } = &lookup.relation
+    else {
+        return None;
+    };
+    let other = name(&a.name)?;
+    if !a.columns.is_empty()
+        || parent == other
+        || [&parent, &other].iter().any(|n| n.starts_with("__asql_"))
+    {
+        return None;
+    }
+    let JoinOperator::Left(JoinConstraint::On(on)) = &mut lookup.join_operator else {
+        return None;
+    };
+    let (left, right) = pair(on, BinaryOperator::Eq)?;
+    let Expr::Subquery(choice) = left else {
+        return None;
+    };
+    let (alias, key) = column(right)?;
+    if alias != other || !keys.proves(target, &key) {
+        return None;
+    }
+    simple(choice, true)?;
+    let inner = choice.body.as_select()?;
+    let [SelectItem::ExprWithAlias {
+        expr: value,
+        alias: result,
+    }] = inner.projection.as_slice()
+    else {
+        return None;
+    };
+    let (root, _) = column(value)?;
+    let order = choice.order_by.as_ref()?;
+    let OrderByKind::Expressions(items) = &order.kind else {
+        return None;
+    };
+    if order.interpolate.is_some() || items.last()?.expr != *value {
+        return None;
+    }
+    for term in items {
+        if term.with_fill.is_some() || matches!(term.options.sort, Some(OrderBySort::Using(_))) {
+            return None;
+        }
+        if term.expr != *value {
+            measure(&term.expr, &root)?;
+        }
+    }
+    let mut base = choice.clone();
+    base.order_by = None;
+    base.limit_clause = None;
+    grouped(&base, &parent, &[name(result)?])?;
+    let mut template =
+        parse("SELECT 1 FROM owner LEFT JOIN LATERAL (SELECT 1) AS __asql_key ON TRUE")?;
+    let mut join = select(&mut template)?.from[0].joins.pop()?;
+    let TableFactor::Derived {
+        subquery,
+        alias: Some(exposed),
+        ..
+    } = &mut join.relation
+    else {
+        return None;
+    };
+    *subquery = choice.clone();
+    let reference = field(&exposed.name, result);
+    let mut found = false;
+    for item in &mut s.projection {
+        let SelectItem::ExprWithAlias { expr, .. } = item else {
+            return None;
+        };
+        if peel(expr) == left {
+            *expr = reference.clone();
+            found = true;
+        } else {
+            let table = column(expr)?.0;
+            if table != parent && table != other {
+                return None;
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    *on = Expr::BinaryOp {
+        left: Box::new(reference),
+        op: BinaryOperator::Eq,
+        right: Box::new(right.clone()),
+    };
+    source.joins.extend([join, lookup]);
+    Some(q.to_string())
+}
+
 pub(super) fn candidate(query: &Query, keys: &Keys) -> Option<String> {
     let mut q = query.clone();
     let order = q.order_by.take();
+    let lookup = !q.body.as_select()?.from.first()?.joins.is_empty();
+    let limit = if lookup { q.limit_clause.take() } else { None };
+    if let Some(clause) = &limit {
+        if !matches!(clause, LimitClause::LimitOffset { limit:Some(n), offset:None, limit_by }
+            if limit_by.is_empty() && super::shared::number(n))
+        {
+            return None;
+        }
+    }
     simple(&q, false)?;
     q.order_by = order;
+    q.limit_clause = limit;
+    if lookup {
+        if q.order_by.is_some() {
+            let TableFactor::Table { alias: Some(a), .. } =
+                &q.body.as_select()?.from.first()?.relation
+            else {
+                return None;
+            };
+            ordered(&q, &name(&a.name)?)?;
+        }
+        return formula_key(q, keys);
+    }
     let s = q.body.as_select()?;
     let source = s.from.first()?;
-    if !source.joins.is_empty() || s.selection.is_some() {
+    if s.selection.is_some() {
         return None;
     }
-    let parent = scope(source)?.into_keys().next()?;
+    let parent = single(source)?;
     if parent.starts_with("__asql_") {
         return None;
     }

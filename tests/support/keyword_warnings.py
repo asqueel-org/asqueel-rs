@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import warnings
+from functools import wraps
 from pathlib import Path
 from unittest.mock import patch
 
@@ -88,6 +89,7 @@ def compile_and_check(db, query, options, operation, native):
         packets = []
         compile_request = db.compiler._compile
 
+        @wraps(compile_request)
         def capture(handle, payload):
             pointer = compile_request(handle, payload)
             packets.append(json.loads(ctypes.string_at(pointer)))

@@ -2020,6 +2020,14 @@ impl<'a> SelectContext<'a> {
                     .retain(row, raw, token, matches!(self.kind, Kind::Child)));
             }
         }
+        // A joined field retains its physical width. Only columns taken
+        // directly from the ranked source receive MySQL's integer promotion.
+        let ranked_field = definition.source_sql.is_some()
+            && scalar.is_some_and(many::Scalar::selects_row)
+            && definition
+                .columns
+                .strip_prefix('$')
+                .is_some_and(|field| target.columns.contains_key(field));
         if let Some(source) = &definition.source_sql {
             if definition.cast.is_none() && !definition.distinct && !compiled.has_group {
                 let pick = scalar.is_some_and(many::Scalar::selects_row);
@@ -2035,7 +2043,7 @@ impl<'a> SelectContext<'a> {
                         )?
                     } else if definition.exists {
                         format!("EXISTS  ( {} ) ", compiled.plan.sql)
-                    } else if pick {
+                    } else if ranked_field {
                         format!(
                             " {} ",
                             many::member_sql(
@@ -2071,13 +2079,7 @@ impl<'a> SelectContext<'a> {
         if let Some(cast) = &definition.cast {
             return Ok(format!(" CAST( ( {} ) AS {cast}) ", compiled.plan.sql));
         }
-        if definition.source_sql.is_some()
-            && scalar.is_some_and(many::Scalar::selects_row)
-            && definition
-                .columns
-                .strip_prefix('$')
-                .is_some_and(|field| target.columns.contains_key(field))
-        {
+        if ranked_field {
             return Ok(format!(
                 " {} ",
                 many::member_sql(

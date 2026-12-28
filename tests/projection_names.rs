@@ -49,7 +49,7 @@ fn invoice_relation_projection() -> Result<(), Box<dyn std::error::Error>> {
         Transport::Json,
         true,
     )?;
-    let table = Table::from_source(&source, "invc.customer")?;
+    let table = Table::from_source(&source, "invc.customer")?.into_raw_sql();
     let mut client =
         postgres::Client::connect(&std::env::var("ASQUEEL_TEST_DSN")?, postgres::NoTls)?;
     client.batch_execute(
@@ -84,13 +84,13 @@ LIMIT 10"#
                 .map(|c| (c.name.as_str(), c.dtype.as_deref(), c.source.as_deref()))
                 .collect::<Vec<_>>(),
             [
-                ("id", Some("C"), Some("invc.customer.id")),
+                ("id", Some("A"), Some("invc.customer.id")),
                 (
                     "account_name",
                     Some("T"),
                     Some("invc.customer.account_name")
                 ),
-                (name, Some("A"), Some("invc.state.name"))
+                (name, Some("T"), Some("invc.state.name"))
             ]
         );
         let rows = table.query(opts())?.fetch(&mut client)?;

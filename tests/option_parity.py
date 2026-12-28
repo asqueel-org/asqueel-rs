@@ -10,7 +10,6 @@ import sys
 import tempfile
 import uuid
 from contextlib import closing
-from dataclasses import asdict
 from pathlib import Path
 
 import psycopg
@@ -21,6 +20,7 @@ from asqueel.contracts import UnsupportedFeatureError
 from asqueel.model_source import prepare_source
 from support import option_types, relative_index, system_fields
 from support.isolated_backend import connection
+from support.result_metadata import plan_column
 from virtual_parity import execute
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +50,7 @@ def compile_case(db, dialect, **args):
     plan = db.compiler.plan_select(**q)
     q["python"] = {
         "sql": plan.get_sqltext(db.adapter),
-        "metadata": [asdict(c) for c in plan.result_columns],
+        "metadata": [plan_column(c) for c in plan.result_columns],
         "params": dict(plan.params),
         "inputs": list(plan.input_parameters),
     }

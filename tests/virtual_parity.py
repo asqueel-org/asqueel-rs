@@ -5,11 +5,11 @@ import os
 import sqlite3
 import subprocess
 import tempfile
-from dataclasses import asdict
 from pathlib import Path
 
 from asqueel import AsqueelDb, SqlDatabaseConfig
 from asqueel.model_source import prepare_source
+from support.result_metadata import plan_column
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = [
@@ -374,8 +374,9 @@ def fixture(dialect, prepared=False):
         prepare_source(cfg) if prepared else cfg
     ).source.to_tytx()
     db = AsqueelDb(cfg)
-    from asqueel.compiler import _TreeContext
     from copy import copy
+
+    from asqueel.compiler import _TreeContext
 
     reference = copy(db.compiler)
     reference.context_class = _TreeContext
@@ -413,7 +414,7 @@ def fixture(dialect, prepared=False):
                     sql, metadata = plan.get_sqltext(db.adapter), plan.result_columns
                 case["python"] = {
                     "sql": sql,
-                    "metadata": [asdict(field) for field in metadata],
+                    "metadata": [plan_column(field) for field in metadata],
                     "params": dict(plan.params),
                     "inputs": list(plan.input_parameters),
                 }

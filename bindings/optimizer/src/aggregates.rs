@@ -1,21 +1,16 @@
 //! Conservative PostgreSQL candidates for reviewed, unfiltered scans.
 //! Requires matching key types/collations and safe exact aggregate inputs.
 use super::{
-    pair, parse, peel,
-    projected::{column, name, scope},
+    pair, parse,
+    source::{
+        bind, column, correlation, field, local, name, one, predicate as render_filter, scalar,
+        scope, single,
+    },
 };
 use sqlparser::ast::{
     BinaryOperator as Op, Expr, GroupByExpr, JoinConstraint, JoinOperator, Query, SelectItem,
     TableFactor,
 };
-
-fn scalar(e: &Expr) -> Option<&Query> {
-    if let Expr::Subquery(s) = peel(e) {
-        Some(s)
-    } else {
-        None
-    }
-}
 
 pub(super) fn expression(text: &str) -> Option<Expr> {
     let q = parse(&format!("SELECT {text}"))?;
@@ -43,49 +38,6 @@ pub(super) fn simple(q: &Query, ranked: bool) -> Option<()> {
         skeleton.limit_clause = parse("SELECT 1 LIMIT 1")?.limit_clause;
     }
     (skeleton.as_ref() == q).then_some(())
-}
-
-fn keys<'a>(q: &'a Query, parent: &str) -> Option<(&'a Expr, &'a Expr, Option<&'a Expr>)> {
-    let inner = q.body.as_select()?;
-    let tables = scope(inner.from.first()?)?;
-    if tables.contains_key(parent) {
-        return None;
-    }
-    let pred = inner.selection.as_ref()?;
-    let (eq, filter) = match pair(pred, Op::And) {
-        Some((a, b)) => (a, Some(b)),
-        None => (pred, None),
-    };
-    let (a, b) = pair(eq, Op::Eq)?;
-    let (inside, outside) = if column(a)?.0 == parent {
-        (b, a)
-    } else {
-        (a, b)
-    };
-    tables.get(&column(inside)?.0)?;
-    if column(outside)?.0 != parent {
-        return None;
-    }
-    if let Some(local) = filter {
-        let (year, literal) = pair(local, Op::Eq)?;
-        let Expr::Extract { expr, .. } = year else {
-            return None;
-        };
-        tables.get(&column(expr)?.0)?;
-        if expression(&format!("EXTRACT(YEAR FROM {expr})"))?.ne(year)
-            || !literal.to_string().bytes().all(|c| c.is_ascii_digit())
-        {
-            return None;
-        }
-    }
-    Some((inside, outside, filter))
-}
-
-fn one(q: &Query) -> Option<&Expr> {
-    let [SelectItem::ExprWithAlias { expr, .. }] = q.body.as_select()?.projection.as_slice() else {
-        return None;
-    };
-    Some(expr)
 }
 
 pub(super) fn measure(e: &Expr, alias: &str) -> Option<bool> {
@@ -137,41 +89,18 @@ pub(super) fn candidate(
         return None;
     }
     let from = outer.from.first()?;
-    let TableFactor::Table {
-        alias: Some(alias), ..
-    } = &from.relation
-    else {
-        return None;
-    };
-    let parent = name(&alias.name)?;
+    let (physical, id) = super::source::table(&from.relation)?;
+    let parent = name(id)?;
     let mut selection = super::strategy::Selection::default();
     let mut predicate = String::new();
     let mut limit = String::new();
-    let TableFactor::Table { name: physical, .. } = &from.relation else {
-        return None;
-    };
     if outer.selection.is_some() || q.limit_clause.is_some() {
         if !from.joins.is_empty() {
             return None;
         }
-        let order = q.order_by.as_ref()?;
-        let sqlparser::ast::OrderByKind::Expressions(items) = &order.kind else {
-            return None;
-        };
-        let mut unique_order = false;
-        for term in items {
-            let (owner, col) = column(&term.expr)?;
-            if owner != parent
-                || term.with_fill.is_some()
-                || matches!(
-                    term.options.sort,
-                    Some(sqlparser::ast::OrderBySort::Using(_))
-                )
-            {
-                return None;
-            }
-            unique_order |= catalog.proves(physical, &col);
-        }
+        let unique_order = super::registry::ordered(q, &parent)?
+            .iter()
+            .any(|key| catalog.proves(physical, key));
         if let Some(e) = &outer.selection {
             let upper = pair(e, Op::LtEq);
             let (l, r) = pair(e, Op::Eq).or_else(|| pair(e, Op::GtEq)).or(upper)?;
@@ -226,28 +155,33 @@ pub(super) fn candidate(
     let kind = if from.joins.is_empty() {
         let mut measures = vec![];
         let (_, first, _) = queries[0];
-        let (ik, ok, _) = keys(first, &parent)?;
         let child = first.body.as_select()?.from.first()?;
-        if !child.joins.is_empty() {
-            return None;
-        }
+
+        let mut keys = None;
         for (i, sub, alias) in queries {
             simple(sub, false)?;
-            let (a, b, filter) = keys(sub, &parent)?;
-            if a != ik || b != ok || sub.body.as_select()?.from.first()? != child {
+            let inner = sub.body.as_select()?;
+            let src = inner.from.first()?;
+            let map = bind(src, child)?;
+            let pred = inner.selection.as_ref()?;
+            let (eq, filter) = pair(pred, Op::And).map_or((pred, None), |(a, b)| (a, Some(b)));
+            let alias_id = single(src)?;
+            let (ik, ok) = correlation(eq, &alias_id, &parent)?;
+            let key = (field(ik, &map)?, ok);
+            if keys.get_or_insert_with(|| key.clone()) != &key {
                 return None;
             }
-            let e = one(sub)?;
-            let count = measure(e, &column(ik)?.0)?;
-            let suffix = filter
-                .map(|f| {
-                    format!(
-                        " FILTER (WHERE {})",
-                        super::strategy::year_filter(f, &child.relation, catalog)
-                            .unwrap_or_else(|| f.to_string())
-                    )
-                })
-                .unwrap_or_default();
+            let (e, count) = super::measures::plain(one(sub)?, &map)?;
+            let suffix = if let Some(f) = filter {
+                let f = local(f, &map)?;
+                let (year, n) = pair(&f, Op::Eq)?;
+                if !matches!(year, Expr::Extract { .. }) || !super::shared::number(n) {
+                    return None;
+                }
+                format!(" FILTER (WHERE {})", render_filter(&f, child, catalog))
+            } else {
+                String::new()
+            };
             measures.push(format!("{e}{suffix} AS m{i}"));
             let field = format!("__asql_group.m{i}");
             let value = if count {
@@ -257,6 +191,7 @@ pub(super) fn candidate(
             };
             projections[i] = format!("{value} AS {alias}");
         }
+        let (ref ik, ok) = keys?;
         // An ascending owner key may stream grouped children through a
         // merge join. In reverse order a full child sort can dominate.
         if selection.page {
@@ -281,7 +216,7 @@ pub(super) fn candidate(
         if selection.lateral(plan) || catalog.unverified_text(child, ik)? {
             if selection.page && !limit.is_empty() {
                 let order = q.order_by.as_ref()?;
-                source=format!("(SELECT {alias_name}.* FROM {source}{predicate} {order}{limit}) AS {alias_name}",alias_name=alias.name);
+                source=format!("(SELECT {alias_name}.* FROM {source}{predicate} {order}{limit}) AS {alias_name}",alias_name=id);
                 predicate.clear();
                 limit.clear();
             }
@@ -305,11 +240,14 @@ pub(super) fn candidate(
         let mut lookups = String::new();
         for ((i, sub, alias), join) in queries.into_iter().zip(&from.joins) {
             simple(sub, true)?;
-            let (ik, ok, filter) = keys(sub, &parent)?;
-            if filter.is_some() {
+            let inner = sub.body.as_select()?;
+            let tables = scope(&inner.from[0])?;
+            let (ik, ok) = tables
+                .keys()
+                .find_map(|k| correlation(inner.selection.as_ref()?, k, &parent))?;
+            if tables.contains_key(&parent) {
                 return None;
             }
-            let inner = sub.body.as_select()?;
             let group = one(sub)?;
             let GroupByExpr::Expressions(cols, mods) = &inner.group_by else {
                 return None;
@@ -317,7 +255,7 @@ pub(super) fn candidate(
             if !mods.is_empty() || cols.as_slice() != [group.clone()] {
                 return None;
             }
-            let tables = scope(&inner.from[0])?;
+
             tables.get(&column(group)?.0)?;
             let order = sub.order_by.as_ref()?;
             let sqlparser::ast::OrderByKind::Expressions(items) = &order.kind else {

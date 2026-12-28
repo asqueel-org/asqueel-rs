@@ -4,10 +4,10 @@ import json
 import os
 import sys
 from contextlib import closing
-from dataclasses import asdict
 from pathlib import Path
 
 from page_bridge import servers, session
+from result_metadata import application_column
 
 
 def execute(db, statement):
@@ -15,7 +15,7 @@ def execute(db, statement):
         return {
             "names": [c[0] for c in cursor.description],
             "types": [str(c[1]) for c in cursor.description],
-            "columns": [asdict(c) for c in statement.columns],
+            "columns": [application_column(c) for c in statement.columns],
             "rows": [list(r) for r in cursor.fetchall()],
         }
 
