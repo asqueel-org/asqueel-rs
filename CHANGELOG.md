@@ -6,6 +6,15 @@ All notable changes to asqueel (Rust) are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.12.1] — 2026-12-28
+
+- Share equivalent PostgreSQL sources across filtered aggregates and nested
+  pivots. Preserve join roles, owner keys and local filter scopes.
+- Reuse deterministic grouped lookups as relation keys and preserve the
+  full history when comparing amounts with an average.
+- Keep shared collection planning enabled in the native API and preserve
+  joined field widths in ranked MySQL projections.
+
 ## [0.12.0] — 2026-12-23
 
 ### Cached selections
