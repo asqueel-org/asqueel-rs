@@ -9,7 +9,7 @@ fn nested_pivot_preserves_consumers_and_date_scope() {
             keys.insert_date("invc", "invc_invoice", "date");
         }
         let p = inspect_with_keys(MIX, &keys).unwrap();
-        assert_eq!(p["rule"], "nested_pivot");
+        assert_eq!(p["rule"], "filtered_measures");
         let s = p["after"]["sql"].as_str().unwrap();
         assert_eq!(s.matches("FROM \"invc\".\"invc_invoice\"").count(), 1);
         assert_eq!(s.matches("FILTER (WHERE").count(), 4);

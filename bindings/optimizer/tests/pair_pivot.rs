@@ -8,7 +8,7 @@ fn keys() -> Keys {
 #[test]
 fn one_group_for_both_years() {
     let r = inspect_with_keys(Q, &keys()).unwrap();
-    assert_eq!(r["rule"], "pair_pivot");
+    assert_eq!(r["rule"], "filtered_measures");
     let sql = r["after"]["sql"].as_str().unwrap();
     assert_eq!(sql.matches("invc_invoice_row").count(), 1);
     assert_eq!(sql.matches("SUM(COALESCE").count(), 2);
@@ -50,7 +50,7 @@ fn non_adjacent_years_do_not_include_the_gap() {
     let q = Q.replace("2024", "2021");
     let r = inspect_with_keys(&q, &keys()).unwrap();
     let sql = r["after"]["sql"].as_str().unwrap();
-    assert_eq!(r["rule"], "pair_pivot");
+    assert_eq!(r["rule"], "filtered_measures");
     assert!(sql.contains("DATE '2022-01-01'") && sql.contains(" OR "));
     assert_eq!(sql.matches("FILTER (WHERE").count(), 4);
 }

@@ -97,6 +97,7 @@ fn pair(e: &Expr, op: BinaryOperator) -> Option<(&Expr, &Expr)> {
 }
 
 mod projected;
+mod source;
 use projected::rewrite_exists;
 
 /// For reviewed, deterministic Asqueel projections over ordinary tables with
@@ -115,7 +116,7 @@ pub fn projected_exists_candidate(sql: &str) -> Option<String> {
 
 mod aggregates;
 mod locals;
-mod pair_pivot;
+mod measures;
 mod registry;
 mod repeated;
 mod shared;
@@ -162,10 +163,8 @@ fn inspect_inner(
         ("shared_measures", s)
     } else if let Some((kind, s)) = aggregates::candidate(&before, keys, plan) {
         (kind, s)
-    } else if let Some(s) = aggregates::nested_pivot(&before, keys, plan) {
-        ("nested_pivot", s)
-    } else if let Some(s) = pair_pivot::candidate(&before, keys) {
-        ("pair_pivot", s)
+    } else if let Some(s) = measures::candidate(&before, keys, plan) {
+        ("filtered_measures", s)
     } else if let Some(s) = repeated::candidate(&before) {
         ("repeated_measures", s)
     } else if let Some(s) = repeated::group_candidate(&before) {

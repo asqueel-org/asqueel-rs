@@ -3,8 +3,8 @@
 use super::{
     aggregates::{measure, simple},
     pair, peel,
-    projected::{column, scope},
     shared::param,
+    source::{column, correlation, one, single},
 };
 use serde_json::{Map, Value};
 use sqlparser::ast::*;
@@ -38,22 +38,13 @@ impl<'a> Registry<'a> {
         let ranked = q.limit_clause.is_some();
         simple(q, ranked)?;
         let s = q.body.as_select()?;
-        let [SelectItem::ExprWithAlias { expr: value, .. }] = s.projection.as_slice() else {
-            return None;
-        };
+        let value = one(q)?;
         let table = s.from.first()?;
-        if !table.joins.is_empty() {
-            return None;
-        }
-        let local = scope(table)?.into_keys().next()?;
+        let local = single(table)?;
         let (corr, pred) = pair(s.selection.as_ref()?, Op::And)?;
-        let (fk, pk) = pair(corr, Op::Eq)?;
+        correlation(corr, &local, &self.parent)?;
         let (field, bound) = pair(pred, Op::GtEq)?;
-        if local == self.parent
-            || column(fk)?.0 != local
-            || column(pk)?.0 != self.parent
-            || column(field)?.0 != local
-        {
+        if column(field)?.0 != local {
             return None;
         }
         let Expr::Value(v) = bound else { return None };
@@ -192,7 +183,7 @@ pub(super) fn candidate(q: &Query, constants: &Map<String, Value>) -> Option<Str
     }
     let mut base = s.from.first()?.clone();
     let joins = std::mem::take(&mut base.joins);
-    let parent = scope(&base)?.into_keys().next()?;
+    let parent = single(&base)?;
     let mut labels = vec![parent.clone()];
     for j in &joins {
         let TableFactor::Table {
@@ -203,7 +194,7 @@ pub(super) fn candidate(q: &Query, constants: &Map<String, Value>) -> Option<Str
         else {
             return None;
         };
-        labels.push(super::projected::name(&a.name)?);
+        labels.push(super::source::name(&a.name)?);
     }
     let mut registry = Registry {
         parent: parent.clone(),

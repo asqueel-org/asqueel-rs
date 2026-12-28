@@ -5,18 +5,12 @@
 use super::{
     aggregates::{expression, measure, simple},
     pair, peel,
-    projected::{column, scope},
     shared::{number, param},
+    source::{column, one, scalar, scope, single},
 };
 use sqlparser::ast::*;
 use BinaryOperator as Op;
 
-fn scalar(e: &Expr) -> Option<&Query> {
-    match peel(e) {
-        Expr::Subquery(s) => Some(s),
-        _ => None,
-    }
-}
 fn local(v: &Expr, alias: &str) -> bool {
     column(v).is_some_and(|(a, _)| a == alias)
 }
@@ -39,13 +33,8 @@ fn input<'a>(q: &'a Query, parent: &str) -> Option<(&'a TableWithJoins, &'a Expr
     simple(q, false)?;
     let s = q.body.as_select()?;
     let t = s.from.first()?;
-    let [SelectItem::ExprWithAlias { expr, .. }] = s.projection.as_slice() else {
-        return None;
-    };
-    if !t.joins.is_empty() {
-        return None;
-    }
-    let inner = scope(t)?.into_keys().next()?;
+    let expr = one(q)?;
+    let inner = single(t)?;
     if parent == inner {
         return None;
     }
@@ -96,10 +85,10 @@ pub(super) fn candidate(q: &Query) -> Option<String> {
     base.order_by = None;
     simple(&base, false)?;
     let from = s.from.first()?;
-    if !from.joins.is_empty() || q.to_string().to_lowercase().contains("__asql_") {
+    if q.to_string().to_lowercase().contains("__asql_") {
         return None;
     }
-    let owner = scope(from)?.into_keys().next()?;
+    let owner = single(from)?;
     let mut source = None;
     let mut measures = vec![];
     let mut cols = vec![];
@@ -192,10 +181,7 @@ fn ranked(q: &Query) -> Option<String> {
     skeleton.order_by = None;
     simple(&skeleton, false)?;
     let owner = s.from.first()?;
-    if !owner.joins.is_empty() {
-        return None;
-    }
-    let parent = scope(owner)?.into_keys().next()?;
+    let parent = single(owner)?;
     let mut picks = s.projection.iter().filter_map(|i| match i {
         SelectItem::ExprWithAlias { expr, .. } => scalar(expr).filter(|v| v.limit_clause.is_some()),
         _ => None,
@@ -208,9 +194,7 @@ fn ranked(q: &Query) -> Option<String> {
     if aliases.contains_key(&parent) {
         return None;
     }
-    let [SelectItem::ExprWithAlias { expr: key, .. }] = w.projection.as_slice() else {
-        return None;
-    };
+    let key = one(win)?;
     let (inner, _) = column(key)?;
     aliases.get(&inner)?;
     let GroupByExpr::Expressions(keys, mods) = &w.group_by else {
@@ -268,9 +252,7 @@ fn ranked(q: &Query) -> Option<String> {
         if m.from != w.from {
             return None;
         }
-        let [SelectItem::ExprWithAlias { expr: value, .. }] = m.projection.as_slice() else {
-            return None;
-        };
+        let value = one(sub)?;
         measure(value, &inner)?;
         let (base, equality) = pair(m.selection.as_ref()?, Op::And)?;
         let (k, right) = pair(equality, Op::Eq)?;
@@ -316,7 +298,7 @@ fn ranked(q: &Query) -> Option<String> {
         let TableFactor::Table { alias: Some(a), .. } = &table.relation else {
             return None;
         };
-        if super::projected::name(&a.name)? != inner {
+        if super::source::name(&a.name)? != inner {
             return None;
         }
         let fields = measures

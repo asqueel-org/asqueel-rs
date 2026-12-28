@@ -1,4 +1,4 @@
-use super::{pair, peel, projected::column, Keys};
+use super::{pair, peel, source::column, Keys};
 use sqlparser::ast::*;
 
 /// Forced alternatives are for measuring otherwise eligible plans.

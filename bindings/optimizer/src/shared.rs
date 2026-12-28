@@ -3,31 +3,14 @@
 use super::{
     aggregates::{measure, selected_keys, simple},
     pair, parse, peel,
-    projected::{column, scope},
+    source::{column, correlation, one, parts, scalar, single},
 };
 use sqlparser::ast::*;
 use BinaryOperator as Op;
 
-fn scalar(e: &Expr) -> Option<&Query> {
-    let Expr::Subquery(q) = peel(e) else {
-        return None;
-    };
-    Some(q)
-}
 fn value(q: &Query) -> Option<&Expr> {
     simple(q, false)?;
-    let [SelectItem::ExprWithAlias { expr, .. }] = q.body.as_select()?.projection.as_slice() else {
-        return None;
-    };
-    Some(expr)
-}
-fn terms<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
-    if let Some((a, b)) = pair(e, Op::And) {
-        terms(a, out);
-        terms(b, out)
-    } else {
-        out.push(peel(e))
-    }
+    one(q)
 }
 pub(super) fn param(e: &Expr) -> bool {
     matches!(peel(e),Expr::Value(v) if matches!(&v.value,Value::Placeholder(p) if p.starts_with(':')))
@@ -120,10 +103,7 @@ pub(super) fn candidate(q: &Query, catalog: &super::Keys, plan: super::Plan) -> 
     base.limit_clause = None;
     simple(&base, false)?;
     let source = outer.from.first()?;
-    if !source.joins.is_empty() {
-        return None;
-    }
-    let parent = scope(source)?.into_keys().next()?;
+    let parent = single(source)?;
     if parent.starts_with("__asql_") {
         return None;
     }
@@ -139,20 +119,13 @@ pub(super) fn candidate(q: &Query, catalog: &super::Keys, plan: super::Plan) -> 
             let ag = value(sub)?;
             let sel = sub.body.as_select()?;
             let child = sel.from.first()?;
-            if !child.joins.is_empty() {
-                return None;
-            }
-            let local = scope(child)?.into_keys().next()?;
+            let local = single(child)?;
             if local == parent || local.starts_with("__asql_") {
                 return None;
             }
             let is_count = measure(ag, &local)?;
-            let mut pred = vec![];
-            terms(sel.selection.as_ref()?, &mut pred);
-            let (ik, ok) = pair(pred[0], Op::Eq)?;
-            if column(ik)?.0 != local || column(ok)?.0 != parent {
-                return None;
-            }
+            let pred = parts(sel.selection.as_ref()?, Op::And);
+            let (ik, ok) = correlation(pred[0], &local, &parent)?;
             if catalog.unverified_text(child, ik)? {
                 return None;
             }
@@ -198,8 +171,7 @@ pub(super) fn candidate(q: &Query, catalog: &super::Keys, plan: super::Plan) -> 
     };
     let mut ranked = false;
     if let Some(w) = &outer.selection {
-        let mut atoms = vec![];
-        terms(w, &mut atoms);
+        let atoms = parts(w, Op::And);
         for e in atoms {
             let (l, r) = pair(e, Op::GtEq)
                 .or_else(|| pair(e, Op::Eq))

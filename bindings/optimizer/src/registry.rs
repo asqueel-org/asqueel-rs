@@ -3,7 +3,7 @@
 use super::{
     aggregates::{measure, simple},
     pair, parse, peel,
-    projected::{column, name, scope},
+    source::{column, name, scope, single},
 };
 use sqlparser::ast::*;
 use std::collections::{HashMap, HashSet};
@@ -63,7 +63,7 @@ fn select(q: &mut Query) -> Option<&mut Select> {
 fn field(alias: &Ident, id: &Ident) -> Expr {
     Expr::CompoundIdentifier(vec![alias.clone(), id.clone()])
 }
-fn ordered(q: &Query, alias: &str) -> Option<Vec<String>> {
+pub(super) fn ordered(q: &Query, alias: &str) -> Option<Vec<String>> {
     let order = q.order_by.as_ref()?;
     let OrderByKind::Expressions(items) = &order.kind else {
         return None;
@@ -82,11 +82,6 @@ fn ordered(q: &Query, alias: &str) -> Option<Vec<String>> {
         })
         .collect()
 }
-fn correlation(s: &Select, local: &str, parent: &str) -> Option<Expr> {
-    let (a, b) = pair(s.selection.as_ref()?, BinaryOperator::Eq)?;
-    (local != parent && column(a)?.0 == local && column(b)?.0 == parent).then(|| b.clone())
-}
-
 // The group key must break ties. Only simple, deterministic aggregate
 // projections and a single equality path to the owner are admitted.
 fn grouped(q: &Query, parent: &str, terms: &[String]) -> Option<()> {
@@ -111,7 +106,7 @@ fn grouped(q: &Query, parent: &str, terms: &[String]) -> Option<()> {
     } else {
         root.clone()
     };
-    correlation(s, &owner, parent)?;
+    super::source::correlation(s.selection.as_ref()?, &owner, parent)?;
     let GroupByExpr::Expressions(groups, mods) = &s.group_by else {
         return None;
     };
@@ -192,24 +187,21 @@ impl Registry {
         let mut lookup = None;
         let local = match &src.relation {
             TableFactor::Table {
-                alias: Some(a),
+                alias: Some(_),
                 name: table,
                 ..
             } => {
-                let local = name(&a.name)?;
-                if !src.joins.is_empty() {
-                    return None;
-                }
-                scope(src)?;
+                let local = single(src)?;
                 let table = table.clone();
                 if !ordered(&q, &local)?.iter().any(|k| keys.proves(&table, k)) {
                     return None;
                 }
                 let s = select(&mut q)?;
-                let owner = correlation(s, &local, parent)?;
+                let (left, owner) =
+                    super::source::correlation(s.selection.as_ref()?, &local, parent)?;
                 if let Some(i) = dependency {
-                    let bound = self.entries[i].expose(owner)?;
-                    let (left, _) = pair(s.selection.as_ref()?, BinaryOperator::Eq)?;
+                    let bound = self.entries[i].expose(owner.clone())?;
+
                     s.selection = Some(Expr::BinaryOp {
                         left: Box::new(left.clone()),
                         op: BinaryOperator::Eq,
@@ -333,7 +325,7 @@ fn formula_key(mut q: Query, keys: &Keys) -> Option<String> {
         return None;
     }
     let mut lookup = source.joins.pop()?;
-    let parent = scope(source)?.into_keys().next()?;
+    let parent = single(source)?;
     let TableFactor::Table {
         name: target,
         alias: Some(a),
@@ -459,10 +451,10 @@ pub(super) fn candidate(query: &Query, keys: &Keys) -> Option<String> {
     }
     let s = q.body.as_select()?;
     let source = s.from.first()?;
-    if !source.joins.is_empty() || s.selection.is_some() {
+    if s.selection.is_some() {
         return None;
     }
-    let parent = scope(source)?.into_keys().next()?;
+    let parent = single(source)?;
     if parent.starts_with("__asql_") {
         return None;
     }
