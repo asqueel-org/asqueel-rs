@@ -11,7 +11,7 @@ from contextlib import closing
 
 from asqueel import SqlDatabaseConfig
 from asqueel.rust_raw import _library
-from check import HERE, BIN, call
+from check import BIN, HERE, call
 
 
 def model(dialect):
