@@ -6,6 +6,12 @@ All notable changes to asqueel (Rust) are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.13.2] — 2027-01-01
+
+- Fix [symbolic parameter handling](https://github.com/asqueel-org/asqueel-rs/issues/28).
+  A previous text binding could make a later column or relation comparison return the wrong rows.
+  Ordinary scalar parameters still reuse compiled plans.
+
 ## [0.13.1] — 2027-01-01
 
 - Reuse eligible compiled read plans on the same model with fresh scalar bindings.

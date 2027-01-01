@@ -110,6 +110,9 @@ impl Shape {
                     serde_json::to_writer(&mut key, name).ok()?;
                     key.push(match value {
                         Value::Bool(_) => b'B',
+                        // Resolve possible field and relation references before they
+                        // can hit a literal plan. An unknown name may still bind as text.
+                        Value::String(s) if s.starts_with(['$', '@']) => return None,
                         Value::String(_) => b'T',
                         Value::Number(n) if n.is_f64() => b'F',
                         Value::Number(n) if i32::try_from(n.as_i64()?).is_ok() => b'I',
