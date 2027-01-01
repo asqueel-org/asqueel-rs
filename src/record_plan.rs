@@ -72,13 +72,43 @@ fn predicate(w: &mut Write, selected: Option<String>) -> Result<String, Error> {
     Ok(format!("({key_clause}) AND ({filter})"))
 }
 
-pub(crate) fn compile(value: Value) -> Result<Value, Error> {
-    compile_selected(value, None)
+/// Bind record values separately inside SQL expressions, so PostgreSQL can
+/// infer their types independently from the destination column. A selection
+/// writes into the query's parameter map without overwriting its predicates.
+pub(crate) fn sql_value(
+    expr: &str,
+    dialect: crate::Dialect,
+    params: &mut Map<String, Value>,
+    record: Option<&Map<String, Value>>,
+) -> String {
+    let rewritten = crate::sql_parameters::substitute_parameters(
+        expr,
+        |token| {
+            let Some(value) = record.unwrap_or(params).get(&token[1..]).cloned() else {
+                return token.to_string();
+            };
+            let mut key = format!("__sql_value_{}", params.len());
+            while params.contains_key(&key) || record.is_some_and(|r| r.contains_key(&key)) {
+                key.push('_');
+            }
+            params.insert(key.clone(), value);
+            format!(":{key}")
+        },
+        dialect,
+    );
+    format!("{rewritten}\n")
+}
+
+pub(crate) fn compile(value: Value, dialect: crate::Dialect) -> Result<Value, Error> {
+    compile_selected(value, None, dialect)
 }
 pub(crate) fn compile_selected(
     value: Value,
     selection: Option<(crate::SelectPlan, String)>,
+    dialect: crate::Dialect,
 ) -> Result<Value, Error> {
+    let mut selection = selection
+        .map(|(plan, predicate)| (plan.params.into_iter().collect::<Map<_, _>>(), predicate));
     let mut w: Write = serde_json::from_value(value).map_err(|e| Error::Query(e.to_string()))?;
     let table = format!("{}.{}", ident(&w.schema)?, ident(&w.table)?);
     let insert = w.operation == "insert";
@@ -103,7 +133,10 @@ pub(crate) fn compile_selected(
         }
         columns.push(ident(&field.physical)?);
         if let Some(expr) = field.expression.as_ref().filter(|e| !e.is_empty()) {
-            values.push(format!("{expr}\n"));
+            values.push(match &mut selection {
+                Some((params, _)) => sql_value(expr, dialect, params, Some(&w.data)),
+                None => sql_value(expr, dialect, &mut w.data, None),
+            });
         } else if crate::symbol(&name) {
             values.push(format!(":{name}"));
         } else {
@@ -115,11 +148,10 @@ pub(crate) fn compile_selected(
             values.push(format!(":{key}"));
         }
     }
-    let selected = if let Some((plan, predicate)) = selection {
+    let selected = if let Some((mut params, predicate)) = selection {
         if insert || !w.keys.is_empty() {
             return Err(Error::Query("Expected a selection update or delete".into()));
         }
-        let mut params: Map<String, Value> = plan.params.into_iter().collect();
         for v in &mut values {
             if let Some(key) = v.strip_prefix(':').filter(|x| crate::symbol(x)) {
                 let Some(value) = w.data.get(key) else {
@@ -178,7 +210,7 @@ mod tests {
     #[test]
     fn protected_update_and_delete() {
         let mut r = json!({"operation":"update","schema":"main","table":"order","fields":[{"name":"price","physical":"amount","returning":true}],"data":{"price":null},"keys":[["id",1],["year",2026]],"partition":{"column":"tenant","current":9}});
-        let out = compile(r.clone()).unwrap();
+        let out = compile(r.clone(), crate::Dialect::Sqlite).unwrap();
         assert_eq!(
             out["sql"],
             r#"UPDATE "main"."order" SET "amount"=:price WHERE ("id"=:__pkey__0 AND "year"=:__pkey__1) AND ("tenant" = :__partition_0) RETURNING "amount" AS "price""#
@@ -189,15 +221,42 @@ mod tests {
         );
         r["operation"] = json!("delete");
         r["keys"] = json!([]);
-        assert!(compile(r).is_err());
+        assert!(compile(r, crate::Dialect::Sqlite).is_err());
     }
     #[test]
     fn insert_uses_bound_values_and_quotes_identifiers() {
-        let out=compile(json!({"operation":"insert","schema":"main","table":"t","fields":[{"name":"label","physical":"a\"b","returning":false}],"data":{"label":"O'Reilly"},"keys":[]})).unwrap();
+        let out=compile(json!({"operation":"insert","schema":"main","table":"t","fields":[{"name":"label","physical":"a\"b","returning":false}],"data":{"label":"O'Reilly"},"keys":[]}), crate::Dialect::Sqlite).unwrap();
         assert_eq!(
             out["sql"],
             r#"INSERT INTO "main"."t"("a""b") VALUES (:label)"#
         );
         assert_eq!(out["params"]["label"], "O'Reilly");
+    }
+
+    #[test]
+    fn expression_values_do_not_share_column_or_predicate_slots() {
+        let mut data = json!({"code":"Ada","__sql_value_2":0})
+            .as_object()
+            .unwrap()
+            .clone();
+        let sql = sql_value(
+            "concat(:code::text, ':code', :code, :env_id) -- :code",
+            crate::Dialect::Postgres,
+            &mut data,
+            None,
+        );
+        assert_eq!(
+            sql,
+            "concat(:__sql_value_2_::text, ':code', :__sql_value_3, :env_id) -- :code\n"
+        );
+        assert_eq!(data["__sql_value_2_"], "Ada");
+        assert_eq!(data["__sql_value_3"], "Ada");
+        let mut params = json!({"code":"selector"}).as_object().unwrap().clone();
+        assert_eq!(
+            sql_value(":code", crate::Dialect::Sqlite, &mut params, Some(&data)),
+            ":__sql_value_1\n"
+        );
+        assert_eq!(params["code"], "selector");
+        assert_eq!(params["__sql_value_1"], "Ada");
     }
 }

@@ -102,7 +102,7 @@ mod native {
             if q.fetch(session)?.is_empty() {
                 return Ok(false);
             }
-            let raw = crate::record_plan::compile(task["write"].clone())?;
+            let raw = crate::record_plan::compile(task["write"].clone(), D::DIALECT)?;
             let update = prepare_write::<D>(
                 raw["sql"].as_str().unwrap().into(),
                 raw["params"].as_object().unwrap().clone(),

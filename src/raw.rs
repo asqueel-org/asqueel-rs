@@ -408,14 +408,19 @@ impl RawCompiler {
             }
             let mut payload = record.clone();
             let selection = payload.as_object_mut().and_then(|o| o.remove("selection"));
+            let dialect = crate::source_dialect(&self.source)?.0;
             let mut out = if let Some(request) = selection {
                 let (query, count) = self.resolve(request)?;
                 if count {
                     return Err(Error::Query("Expected selected keys".into()));
                 }
-                crate::record_plan::compile_selected(payload, Some(query.selection_keys()?))?
+                crate::record_plan::compile_selected(
+                    payload,
+                    Some(query.selection_keys()?),
+                    dialect,
+                )?
             } else {
-                crate::record_plan::compile(payload)?
+                crate::record_plan::compile(payload, dialect)?
             };
             if self.dialect == "postgres"
                 && record["operation"] == "delete"

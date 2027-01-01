@@ -798,7 +798,7 @@ impl<D: WriteDriver> WriteHooks<'_, Session<D>> {
             }
             names.push(physical_column(table, &key)?);
             values.push(match expression.filter(|s| !s.is_empty()) {
-                Some(expr) => format!("{expr}\n"),
+                Some(expr) => crate::record_plan::sql_value(expr, D::DIALECT, &mut data, None),
                 None => binding(&key, &mut data),
             });
         }
@@ -846,7 +846,7 @@ impl<D: WriteDriver> WriteHooks<'_, Session<D>> {
                 continue;
             };
             let value = match attr(col, "sql_value").filter(|s| !s.is_empty()) {
-                Some(expr) => format!("{expr}\n"),
+                Some(expr) => crate::record_plan::sql_value(expr, D::DIALECT, &mut data, None),
                 None => binding(&name, &mut data),
             };
             assignments.push(format!("{}={value}", physical_column(table, &name)?));
@@ -1227,23 +1227,24 @@ impl<D: WriteDriver> WriteHooks<'_, Session<D>> {
                     p.guard(name, &mut data, false)?;
                 }
                 let mut set = Vec::new();
-                for (field, v) in data {
+                for (field, v) in &data {
                     let col = members(table, "columns")
                         .iter()
-                        .find(|c| c.label == field)
+                        .find(|c| &c.label == field)
                         .ok_or_else(|| Error::UnknownColumn(field.clone()))?;
-                    let expression =
-                        if let Some(expr) = attr(col, "sql_value").filter(|s| !s.is_empty()) {
-                            format!("{expr}\n")
-                        } else {
-                            let mut key = format!("__set_{}", set.len());
-                            while params.contains_key(&key) {
-                                key.push('_');
-                            }
-                            params.insert(key.clone(), v);
-                            format!(":{key}")
-                        };
-                    set.push(format!("{}={expression}", physical_column(table, &field)?));
+                    let expression = if let Some(expr) =
+                        attr(col, "sql_value").filter(|s| !s.is_empty())
+                    {
+                        crate::record_plan::sql_value(expr, D::DIALECT, &mut params, Some(&data))
+                    } else {
+                        let mut key = format!("__set_{}", set.len());
+                        while params.contains_key(&key) {
+                            key.push('_');
+                        }
+                        params.insert(key.clone(), v.clone());
+                        format!(":{key}")
+                    };
+                    set.push(format!("{}={expression}", physical_column(table, field)?));
                 }
                 if set.is_empty() {
                     return Err(WriteError::Model(
