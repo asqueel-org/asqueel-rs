@@ -13,7 +13,7 @@ XML = "<GenRoBag><value>hello</value></GenRoBag>"
 CASES = {
     "field": ("$id AS {}", IDS),
     "outer": ("@children.aggregate(count() AS {})", [2, 0, 0, 0]),
-    "inner": ("@children.aggregate(sum($id AS {}))", [4, None, None, None]),
+    "total": ("@children.aggregate(sum($id) AS {})", [4, None, None, None]),
     "bag": ("#BAG($payload) AS {}", [XML, None, XML, None]),
     "leaves": ("#BAGCOLS($payload) AS {}", [XML, None, XML, None]),
 }

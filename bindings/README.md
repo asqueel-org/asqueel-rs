@@ -7,7 +7,7 @@ Python environment (defaults to ../asqueel/venv/bin/python, override PYTHON).
 Set ASQUEEL_PARITY_REPORT to an absolute JSON output path to retain results.
 
 The script builds one shared library and a Node-API bridge in
-asqueel-js/native/build. Each language executes the same 20 reads against
+asqueel-js/native/build. Each language executes the same 20 reads and 4 repeated requests against
 its own in-memory SQLite fixture. Handwritten SQL supplies expected column
 names and ordered rows. The raw Rust CLI supplies SQL and parameters.
 Python's default compiler independently checks rows and column metadata.
@@ -96,3 +96,19 @@ belongs to both candidate queries. Bindings on subsequent derived reads
 are independent. Search steps work with the existing CTE, set, derived,
 and count request formats. This is the native JSON interface. Python
 and JavaScript clients can continue to send ordinary table steps.
+
+## Automatic read plan reuse
+
+Keep the same compiler handle for repeated reads on an immutable model.
+The compiler checks the resolved select tree before admitting a template.
+The key includes the query structure and binding names and scalar types.
+Each call supplies fresh parameters and still executes against the database.
+The handle keeps up to 128 templates, evicting the least recently used.
+PostgreSQL can also reuse an optimizer rewrite for identical SQL without
+constant slots. Neither cache stores result rows.
+
+Direct Rust queries on the same Table have their own bounded cache.
+A clone starts empty. Inspect Table::plan_hits() or RawCompiler::plan_hits()
+for diagnostics. Counts and reads use distinct keys. Reads with live context
+dependencies, locks, computed projections or collection bindings bypass
+plan reuse. Recreate the handle when changing the model.

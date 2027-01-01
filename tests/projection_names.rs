@@ -84,13 +84,13 @@ LIMIT 10"#
                 .map(|c| (c.name.as_str(), c.dtype.as_deref(), c.source.as_deref()))
                 .collect::<Vec<_>>(),
             [
-                ("id", Some("A"), Some("invc.customer.id")),
+                ("id", Some("C"), Some("invc.customer.id")),
                 (
                     "account_name",
                     Some("T"),
                     Some("invc.customer.account_name")
                 ),
-                (name, Some("T"), Some("invc.state.name"))
+                (name, Some("A"), Some("invc.state.name"))
             ]
         );
         let rows = table.query(opts())?.fetch(&mut client)?;

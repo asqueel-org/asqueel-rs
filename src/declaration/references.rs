@@ -85,6 +85,36 @@ fn table_keys(table: &BagNode, path: &str, errors: &mut Vec<String>) {
         );
     }
     for col in members(table, "columns") {
+        if let Some(mode) = attr(col, "encrypted") {
+            let at = format!("{path}.columns.{}", col.label);
+            if !matches!(mode, "R" | "Q" | "X") {
+                errors.push(format!("{at}: encrypted must be R, Q or X"));
+            }
+            if !matches!(super::column_dtype(col), "A" | "C" | "T" | "X") {
+                errors.push(format!(
+                    "{at}: encrypted columns require text or Bag storage"
+                ));
+            }
+            if primary.contains(&col.label) {
+                errors.push(format!("{at}: encrypted primary keys are unsupported"));
+            }
+            if table
+                .attrs
+                .contains_key(&format!("partition_{}", col.label))
+            {
+                errors.push(format!("{at}: encrypted partition columns are unsupported"));
+            }
+            if col.attrs.iter().any(|(key, value)| {
+                !value.is_null()
+                    && (key == "sql_value"
+                        || key.starts_with("sql_")
+                            && (key.ends_with("_default") || key.ends_with("_generatedExpression")))
+            }) {
+                errors.push(format!(
+                    "{at}: encrypted columns cannot have database-generated values"
+                ));
+            }
+        }
         if let Some(Json::Object(attrs)) = col.attrs.get("indexed").and_then(json_data) {
             let mut unknown: Vec<_> = attrs
                 .keys()
@@ -163,26 +193,6 @@ fn table_keys(table: &BagNode, path: &str, errors: &mut Vec<String>) {
     }
 }
 
-pub(crate) fn validate_keys(source: &Bag) -> Result<(), String> {
-    let db = source.get_node("db").ok_or("missing db root")?;
-    let db_name = attr(db, "name").unwrap_or("db");
-    let mut errors = vec![];
-    for pkg in members(db, "packages") {
-        for table in members(pkg, "tables") {
-            table_keys(
-                table,
-                &format!("{db_name}.packages.{}.tables.{}", pkg.label, table.label),
-                &mut errors,
-            );
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("\n"))
-    }
-}
-
 fn has_column(table: &BagNode, name: &str) -> bool {
     members(table, "columns").iter().any(|n| n.label == name)
 }
@@ -220,101 +230,186 @@ pub(crate) fn resolve_target<'a>(
 /// Check keys, constraints, physical relation targets and index members in a completed declaration.
 /// Forward references are valid. Checking leaves the authored SqlSourceBag intact.
 pub fn validate_references(source: &Bag) -> Result<(), String> {
+    validated_recipe(source).map(|_| ())
+}
+
+pub(super) fn validated_recipe(source: &Bag) -> Result<std::borrow::Cow<'_, Bag>, String> {
+    super::validate_source(source)?;
     // Generated primary keys also participate in forward reference validation.
-    let (dialect, _) = crate::source_dialect(source).map_err(|e| e.to_string())?;
+    let (dialect, schema) = crate::source_dialect(source).map_err(|e| e.to_string())?;
     let prepared = super::prepare(source, dialect).map_err(|e| e.to_string())?;
     let source = prepared.as_ref();
-    let db = source.get_node("db").ok_or("missing db root")?;
-    let db_name = attr(db, "name").unwrap_or("db");
-    let packages = members(db, "packages");
-    let mut errors = Vec::new();
+    validate_prepared(source)?;
+    let packages = super::packages(source);
+    // A recursive path needs both directions of all the relations.
     for pkg in packages {
         for table in members(pkg, "tables") {
-            let path = format!("{db_name}.packages.{}.tables.{}", pkg.label, table.label);
-            table_keys(table, &path, &mut errors);
-            for column in ["columns", "virtual_columns", "composites"]
-                .into_iter()
-                .flat_map(|key| members(table, key))
-            {
-                for relation in children(column)
-                    .iter()
-                    .filter(|n| n.node_tag.as_deref() == Some("relation"))
-                {
-                    let target = attr(relation, "related_column").unwrap_or("");
-                    if let Err(reason) = resolve_target(packages, pkg, target) {
-                        errors.push(format!(
-                            "{path}.columns.{}.{}: {reason}",
-                            column.label, relation.label
-                        ));
-                    }
-                }
+            let recursive = |n: &BagNode| n.node_tag.as_deref() == Some("recursiveRelation");
+            if children(table).iter().any(recursive) {
+                crate::Table::from_prepared(
+                    source,
+                    &format!("{}.{}", pkg.label, table.label),
+                    dialect,
+                    schema,
+                )
+                .and_then(|model| model.check_recursive_relations())
+                .map_err(|e| e.to_string())?;
             }
         }
     }
-    if errors.is_empty() {
-        validate_relation_names(source)
+    Ok(prepared)
+}
+
+/// Compare the underlying fields, even when two composites have different names.
+fn relation_fields(node: &BagNode) -> Vec<String> {
+    if node.node_tag.as_deref() == Some("compositeColumn") {
+        declared_members(node, "columns")
     } else {
-        Err(errors.join("\n"))
+        vec![node.label.clone()]
     }
 }
 
-/// Python validates repeated local keys before reporting duplicate explicit inverse names.
-/// Generated inverse names are checked later, when the model registers both directions.
-pub(crate) fn validate_relation_names(source: &Bag) -> Result<(), String> {
-    use std::collections::{btree_map::Entry, BTreeMap};
+pub(super) fn inferred_deferral(rel: &BagNode) -> bool {
+    // SET NULL implies deferred unless the declaration explicitly overrides it.
+    let derived = attr(rel, "onDelete")
+        .is_some_and(|v| v.to_ascii_lowercase().starts_with("setnull"))
+        || attr(rel, "onDelete_sql").is_some_and(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "sn" | "setnull" | "set null"
+            )
+        });
+    !rel.attrs.contains_key("deferred") && derived
+}
 
+fn check_actions(owner: &BagNode, rel: &BagNode, path: &str, errors: &mut Vec<String>) {
+    let flag = |name: &str| rel.attrs.get(name) == Some(&true.into());
+    let physical = matches!(
+        owner.node_tag.as_deref(),
+        Some("column" | "compositeColumn")
+    );
+    let filtered = attr(rel, "cnd").is_some_and(|s| !s.is_empty());
+    let fk = if rel.attrs.contains_key("foreign_key") {
+        flag("foreign_key")
+    } else {
+        physical && !filtered
+    };
+    if fk && (!physical || filtered) {
+        errors.push(format!(
+            "{path}: foreign_key is not allowed on virtual or conditional relations"
+        ));
+    }
+    for action in ["onDelete", "onUpdate"] {
+        if let Some(v) = attr(rel, action) {
+            if !matches!(
+                v.split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "raise" | "cascade" | "setnull" | "ignore"
+            ) {
+                errors.push(format!("{path}: invalid {action} '{v}'"));
+            }
+        }
+        if let Some(v) = attr(rel, &format!("{action}_sql")) {
+            if !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "c" | "cascade"
+                    | "r"
+                    | "restrict"
+                    | "n"
+                    | "no action"
+                    | "sn"
+                    | "setnull"
+                    | "set null"
+                    | "sd"
+                    | "setdefault"
+                    | "set default"
+            ) {
+                errors.push(format!("{path}: invalid {action}_sql '{v}'"));
+            }
+        }
+    }
+    if !fk {
+        let options: Vec<_> = [
+            "onDelete_sql",
+            "onUpdate_sql",
+            "deferrable",
+            "initially_deferred",
+        ]
+        .into_iter()
+        .filter(|k| flag(k) || attr(rel, k).is_some_and(|v| !v.is_empty()))
+        .collect();
+        if !options.is_empty() {
+            errors.push(format!(
+                "{path}: foreign_key=False cannot declare physical option(s): {}",
+                options.join(", ")
+            ));
+        }
+    }
+    let deferred = flag("deferred") || inferred_deferral(rel);
+    if flag("initially_deferred") && !(flag("deferrable") || deferred) {
+        errors.push(format!(
+            "{path}: initially_deferred requires deferrable=True or deferred=True"
+        ));
+    }
+}
+
+/// Validate the completed model once, including declarations imported via TYTX.
+pub(crate) fn validate_prepared(source: &Bag) -> Result<(), String> {
+    use std::collections::btree_map::Entry;
     let db = source.get_node("db").ok_or("missing db root")?;
     let db_name = attr(db, "name").unwrap_or("db");
     let packages = members(db, "packages");
     let mut errors = Vec::new();
-    let mut name_errors = Vec::new();
     let mut names = BTreeMap::new();
     for pkg in packages {
         for table in members(pkg, "tables") {
-            for column in ["columns", "virtual_columns", "composites"]
-                .into_iter()
-                .flat_map(|key| members(table, key))
-            {
-                let mut first_local = None;
-                for relation in children(column)
-                    .iter()
-                    .filter(|n| n.node_tag.as_deref() == Some("relation"))
-                {
-                    let path = format!(
-                        "{db_name}.packages.{}.tables.{}.columns.{}.{}",
-                        pkg.label, table.label, column.label, relation.label
-                    );
-                    if let Some(previous) = &first_local {
-                        errors.push(format!("{path}: at most one relation may use local columns {}; already declared at {previous}", column.label));
-                    } else {
-                        first_local = Some(path.clone());
-                    }
-                    let Some(name) = attr(relation, "relation_name").filter(|s| !s.is_empty())
-                    else {
-                        continue;
-                    };
-                    let Ok((remote_pkg, remote, _)) = resolve_target(
-                        packages,
-                        pkg,
-                        attr(relation, "related_column").unwrap_or(""),
-                    ) else {
-                        continue;
-                    };
-                    let target = format!("{}.{}", remote_pkg.label, remote.label);
-                    match names.entry((target.clone(), name)) {
-                        Entry::Vacant(entry) => {
-                            entry.insert(path);
+            let base = format!("{db_name}.packages.{}.tables.{}", pkg.label, table.label);
+            table_keys(table, &base, &mut errors);
+            let mut locals = BTreeMap::new();
+            for section in ["columns", "virtual_columns", "composites"] {
+                for col in members(table, section) {
+                    for rel in children(col)
+                        .iter()
+                        .filter(|n| n.node_tag.as_deref() == Some("relation"))
+                    {
+                        let path = format!("{base}.{section}.{}.{}", col.label, rel.label);
+                        check_actions(col, rel, &path, &mut errors);
+                        let fields = relation_fields(col);
+                        let count = fields.len();
+                        match locals.entry(fields){
+                            Entry::Vacant(e)=>{e.insert(path.clone());},
+                            Entry::Occupied(e)=>errors.push(format!("{path}: at most one relation may use local columns {}; already declared at {}",e.key().join(", "),e.get())),
                         }
-                        Entry::Occupied(entry) => name_errors.push(format!(
-                            "{path}: relation_name '{name}' on '{target}' is already used by {}",
-                            entry.get()
-                        )),
+                        let (rp, remote, target) = match resolve_target(
+                            packages,
+                            pkg,
+                            attr(rel, "related_column").unwrap_or(""),
+                        ) {
+                            Ok(resolved) => resolved,
+                            Err(reason) => {
+                                errors.push(format!("{path}: {reason}"));
+                                continue;
+                            }
+                        };
+                        let n = relation_fields(target).len();
+                        if count != n {
+                            errors.push(format!("{path}: composite relation column counts differ: {count} local vs {n} target"));
+                        }
+                        if let Some(name) = attr(rel, "relation_name").filter(|s| !s.is_empty()) {
+                            let dest = format!("{}.{}", rp.label, remote.label);
+                            match names.entry((dest.clone(),name)){
+                                Entry::Vacant(e)=>{e.insert(path);},
+                                Entry::Occupied(e)=>errors.push(format!("{path}: relation_name '{name}' on '{dest}' is already used by {}",e.get())),
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    errors.extend(name_errors);
     if errors.is_empty() {
         Ok(())
     } else {

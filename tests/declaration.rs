@@ -164,3 +164,84 @@ fn explicit_citext_keys_have_a_domain_error() {
     let err = asqueel::declaration::validate_references(&source).unwrap_err();
     assert!(err.contains("app.item.code: citext is forbidden"), "{err}");
 }
+
+#[test]
+fn invalid_models_fail_before_queries() {
+    use asqueel::{declaration::validate_references, Table};
+    macro_rules! rejects {
+        ($column:ident $fields:tt $children:tt,$error:literal) => {{
+            let source=asqueel!(db [packages [package {name:"app"} [
+                table {name:"item",pkey:"id"} [column {name:"id",dtype:"L"}],
+                table {name:"child",pkey:"id"} [
+                    column {name:"id",dtype:"L"},column {name:"owner",dtype:"L"},
+                    $column $fields $children
+                ]
+            ]]]).unwrap();
+            let reason=validate_references(&source).unwrap_err();
+            assert!(reason.contains($error),"{reason}");
+            for table in ["app.item","app.child"] {
+                let reason=Table::from_source(&source,table).err().unwrap().to_string();
+                assert!(reason.contains($error),"{reason}");
+            }
+        }};
+    }
+    rejects!(
+        column { name: "a" }[relation {
+            related_column: "item.id",
+            foreign_key: false,
+            onDelete_sql: "cascade"
+        }],
+        "foreign_key=False"
+    );
+    rejects!(
+        column { name: "a" }[relation {
+            related_column: "item.id",
+            onDelete: "remove"
+        }],
+        "invalid onDelete"
+    );
+    rejects!(
+        column { name: "a" }[relation {
+            related_column: "item.id",
+            onUpdate_sql: "ignore"
+        }],
+        "invalid onUpdate_sql"
+    );
+    rejects!(
+        column { name: "a" }[relation {
+            related_column: "item.id",
+            initially_deferred: true
+        }],
+        "initially_deferred requires"
+    );
+    rejects!(
+        column { name: "a" }[relation {
+            related_column: "item.absent"
+        }],
+        "relation target column"
+    );
+    rejects!(
+        compositeColumn {
+            name: "pair",
+            columns: "id,owner"
+        }[relation {
+            related_column: "item.id"
+        }],
+        "column counts differ"
+    );
+    rejects!(column {name:"a",dtype:"N",encrypted:"R"} [],"encrypted columns require");
+    rejects!(column {name:"a",dtype:"T",encrypted:"Q",sql_default:"'x'"} [],"database-generated");
+}
+
+#[test]
+fn accepts_legacy_actions_and_implicit_deferral() {
+    let source=asqueel!(db [packages [package {name:"app"} [
+        table {name:"item",pkey:"id"} [
+            column {name:"id",dtype:"L"},
+            column {name:"parent"} [relation {related_column:"item.id",onDelete_sql:"SN",onUpdate:"raise:protected",initially_deferred:true}],
+            column {name:"other"} [relation {related_column:"item.id",deferrable:true,initially_deferred:true,onUpdate_sql:"set default"}]
+        ]
+    ]]]).unwrap();
+    asqueel::declaration::validate_references(&source).unwrap();
+    asqueel::Table::from_source(&source, "app.item").unwrap();
+}

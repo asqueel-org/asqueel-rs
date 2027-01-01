@@ -8,6 +8,8 @@
 
 The CI badge tracks `develop`. This checkout can include changes beyond the published crate. CI runs the Rust suite and the PostgreSQL cache test. Cross-language parity checks require separate fixtures.
 
+[Types and #FORMAT](docs/expression-types.md) · [Grouping](docs/grouping.md) · [Windows](docs/window-functions.md) · [Text slices](docs/text-slices.md) · [Regular expressions](docs/regexp.md) · [Query descriptions](docs/query-descriptions.md)
+
 [Syntax review on invoices and customers](docs/syntax-review.md) · [Comparison with Diesel and SeaORM](docs/orm-comparison.md)
 
 Rust implementation of a first Asqueel read query, derived from the Python SQLite products example. The crate exposes a model-aware compiler. The query refers to logical columns such as `$name`. The compiler resolves physical names from a declaration or an explicit mapping. The compiler returns SQL and named parameters separately.
@@ -137,6 +139,22 @@ the prefix returns no rows. The [PostgreSQL parity test](tests/db_select_parity.
 invokes Gramlot's Python `AsqueelSelect` on the same fixture. Point
 `GRAMLOT_PY_SERVER` at the Python server checkout if it is outside the usual
 sibling project layout.
+
+## Application values after fetch (0.13 candidate)
+
+Add `computedColumn {name:"display",dtype:"T",depends_on:"$number"}` to the invoice declaration. With a text column named `number`, register the callback on the reading session.
+
+```rust
+session.register_computed("sales.invoice", "computedColumn_display", |_, row, field| {
+    assert_eq!(field, "display");
+    Ok(serde_json::json!(format!("Invoice {}", row["number"].as_str().unwrap_or_default())))
+});
+let rows = invoice.sql_query(kw! {columns:"$display AS label"}).fetch(&mut session)?;
+```
+
+Use `session.on_fetch` for batch work and `fetch_records` to read named snapshots with session callbacks.
+
+The result exposes only `label`. The current session computes `display` before the batch hook runs. Select computed fields explicitly. Filters, sorting and grouping require SQL expressions. Use `formulaColumn` for calculations the database must perform. To migrate, replace `pyColumn` with `computedColumn`, `required_columns` with `depends_on`, and `py_method` with `method`.
 
 ## Fetch into a named PostgreSQL snapshot
 
@@ -292,6 +310,29 @@ Run `cargo test --test in_range` for SQLite checks and
 `PYTHONPATH=../asqueel/src ../asqueel/venv/bin/python tests/in_range_parity.py`
 to compare compiled SQL, bindings and environment keys with Python.
 
+## Regular expressions
+
+```rust
+let query = customer.query(kw! {
+    columns: "$id,#REGEXP_REPLACE($telephone,'[-() ]','') AS phone,\
+              #REGEXP_EXTRACT(@customer_id.code,'[0-9]+') AS number",
+    r#where: "#REGEXP_MATCH($code,:pattern,'i')",
+    sqlparams: kw! {pattern: "^inv"}
+})?;
+```
+
+- `#REGEXP_MATCH(text, pattern)` searches at any position and returns a Boolean.
+- `#REGEXP_REPLACE(text, pattern, replacement)` replaces all the matches.
+- `#REGEXP_EXTRACT(text, pattern)` returns the first whole match, or NULL.
+
+The macros are case-sensitive. The optional last argument `'i'` ignores case.
+A NULL argument gives NULL. The replacement is literal text, not a template.
+On SQLite, `SqliteSession::open` registers the necessary functions. Call
+`asqueel::register_sqlite_regexp(&connection)` for a connection that you own.
+SQL Server 2025 is necessary for the SQL Server dialect. The operators `REGEXP`
+and `~*` do not change. Read [docs/regexp.md](docs/regexp.md) for the portable
+patterns, the engine limits and the test commands.
+
 ## Symbolic dates in WHERE
 
 The Rust compiler expands `#PERIOD` with the Genro Toolbox period parser.
@@ -343,7 +384,30 @@ PYTHONPATH=../asqueel/src ../asqueel/venv/bin/python tests/python_parity.py
 
 The test compiles the same query in both languages, compares its SQL and parameter map, then executes both plans against an in-memory SQLite database. It covers ordered results, a quoted parameter and an empty result.
 
-This initial crate does not yet implement the full portable model loader, migrations or other SQL dialects. It does not require Gramlot or a Bag implementation to run the example.
+## Export a physical migration schema
+
+Enable the native Cargo feature `migration` to export the prepared model.
+The feature links Asqueel Migration and its database dependencies. It is
+optional for applications that only compile queries.
+
+```rust
+use asqueel::{kw, declaration::ModelBuilder};
+fn schema() -> Result<serde_json::Value, String> {
+    let mut model = ModelBuilder::new();
+    let mut db = model.db("shop", kw!{implementation:"postgres"})?;
+    let mut pkg = db.package("sales", kw!{sqlprefix:false})?;
+    let mut item = pkg.table("items", kw!{pkey:"id"})?;
+    item.column("id::I", kw!{})?;
+    item.column("name::T", kw!{indexed:true})?;
+    model.finish_catalog()?.migration_structure(true)
+}
+```
+
+The returned JSON is a validated Migration structure. Physical names and
+column order come from the prepared model. Virtual fields stay out of storage.
+Pass `false` to omit foreign key constraints while retaining automatic indexes.
+Attachments require foreign keys. Export is repeatable and offline. It neither
+inspects a live database nor plans or applies DDL.
 
 ## Declarative customer model
 
@@ -354,11 +418,37 @@ constructs the customer recipe as a native Genro Bag with the TYTX class
 `SqlDatabaseConfig` grammar when constructing the source. Running the example
 prints the model without opening a database.
 
-This first slice covers `db`, `connection`, `packages`, `package`, `tables`,
-`table`, `columns`, and `column`, with the scalar fields used by the customer
-and products examples. The builder inserts the `tables` and `columns`
-collections for the usual shorthand declarations. The table builder also
+Columns accept either `name: "amount::N"` or `name: "amount", dtype: "N"`.
+Supplying both types is an error. Reopening a package, table or column in one
+recipe adds compatible attributes and keeps the original declaration order.
+Use separate contributions to override conflicting assignments.
+
+```rust
+use asqueel::prelude::*;
+# fn main() -> Result<(), String> {
+let mut model = ModelBuilder::new();
+let mut db = model.db("shop", kw! {implementation:"postgres"})?;
+let mut sales = db.package("sales", kw! {})?;
+let mut invoice = sales.table("invoice", kw! {pkey:"id"})?;
+invoice.column("id::I", kw! {})?;
+invoice.column("amount::N", kw! {indexed:"no"})?;
+let mut sales = db.package("sales", kw! {name_long:"Sales"})?;
+let mut invoice = sales.table("invoice", kw! {})?;
+invoice.column("amount", kw! {name_long:"Net amount"})?;
+invoice.constraint("positive", "CHECK", kw! {check_clause:"amount >= 0"})?;
+let source = model.finish()?;
+# Ok(())
+# }
+```
+
+Use `db.connection(...).driver(...)` after unwrapping the connection result,
+`db.extension(...)` for extension metadata and `table.virtual_column(...)`
+to attach a logical relation to a virtual field. A `py_column` declaration
+describes application metadata only. Executing Python callbacks requires Python.
+
+The table builder also
 supports `alias_column`, `formula_column`, `composite_column`, `virtual_relation`,
+[`recursive_relation`](docs/recursive-relations.md),
 `sub_query_column` and `bag_item_column`. See the [executable example](tests/virtual_parity.rs).
 The package builder accepts `pkg.column_type("money", "N", kw!{size:"14,2"})`.
 Use `plan.columns` after a successful `table.plan_query(...)` to inspect the output
@@ -366,12 +456,82 @@ names, types, sources, labels and encryption modes. These modes participate
 in projection and set operation checks. Fetching raw SQL results does not
 decrypt them. XPath extraction requires PostgreSQL.
 
-Recipe overlays and full semantic model
-validation are future work.
+### Inspect a prepared model
+
+Call `model.finish_catalog()?` to consume a builder or use
+`SqlModelCatalog::new(&source)?` for a Bag. Both validate the complete model
+and expand options before exposing an immutable snapshot. No connection is needed.
+
+```rust
+use asqueel::prelude::*;
+
+let catalog = SqlModelCatalog::new(&source)?;
+let invoice = catalog.table("sales.invoice").unwrap();
+for field in invoice.fields() {
+    println!("{} {:?}", field.path(), field.dtype());
+}
+let customer = invoice.follow("@customer")?.target;
+let query = customer.query_table()?.plan_query(kw! {columns:"$id"})?;
+```
+
+Lookups use logical names. Iterators preserve declaration order.
+`columns()`, `virtual_columns()` and `composites()` partition the fields.
+`relations_for(field)` lists declarations, while `follow(name)` resolves
+forward and reverse edges with the compiler's rules. Inspect virtual collections
+with `virtual_relations()`. A snapshot is independent of later recipe edits.
+
+### Read and export model metadata
+
+A recipe stores instance-specific properties in `_meta`. Rust looks up shared
+defaults using each node's `node_tag`. Use `field.meta("projects_column")`
+on a catalog field or `declaration::metadata(node, "projects_column")`
+on a raw node. An explicit value such as `false` takes precedence.
+
+Existing TYTX recipes with inline defaults still load. To send a complete recipe
+to readers that inspect `_meta` directly, call
+`declaration::expanded_recipe(&source)?` before serializing. To export a
+prepared snapshot including option-generated fields, use
+`catalog.expanded_source()`. Both produce a separate Bag. The compact form
+relies on the reader's grammar, so use the expanded form to carry the current
+defaults across grammar versions.
+
+### Validate an imported model
+
+Call `declaration::validate_source(&source)?` to check a static Bag before
+resolving references. The validator checks the root, node tags and placement,
+labels, declaration attributes, option owners and composition metadata.
+It does not open a database or run a provider. Run
+`declaration::validate_references(&source)?` on the complete recipe to check
+the expanded model and cross-package references. Table lookup and the TYTX
+compiler boundary check the source automatically. Treat model SQL as trusted
+application code even after validation.
+
+### Compose a model from packages
+
+Apply authored source Bags in order. Later contributions override only explicit
+attributes. Existing columns keep their positions and new columns are appended.
+Disabling and re-enabling a
+system field preserves its custom settings.
+
+```rust,ignore
+let mut model = ModelBuilder::new();
+model.contribute("sales", &sales.into_recipe())?;
+model.contribute("crm", &crm.into_recipe())?;
+let source = model.finish()?;
+```
+
+Use a distinct contribution name for each owner. Contradictory assignments by
+the same owner fail atomically. Use `into_recipe()` on partial builders so a
+foreign key can refer to a later package. Call `finish()` on the combined
+builder to check references against the expanded model. For independent Bags
+use `declaration::compose_recipe(&[&base, &overlay])` followed by
+`declaration::validate_references(&source)`. Composition does not load Python
+package files or modify input Bags.
 
 The build reads [the Python grammar export](grammar/configuration-grammar.json).
 Run `PYTHONPATH=../asqueel/src ../asqueel/venv/bin/python tests/python_grammar.py`
 to check it against the Python checkout. Use `--update` to regenerate it.
+[Rust extensions](grammar/rust-extensions.json) contains the elements that Python does not declare.
 Set `ASQUEEL_CONFIG_GRAMMAR` to select another copy.
 The [algorithm parity audit](docs/parity-audit.md) covers the ORM modules and their current limits.
 This checkout uses `genro-bag` 0.2 and `genro-toolbox` from crates.io.
@@ -632,27 +792,32 @@ relation path. A customer without invoices gets one row with count zero and
 NULL for the four amount aggregates. A scalar measure also accepts the direct
 `@invoices.sum($amount)` spelling in projections, filters and ordering.
 
-Use `join` to return invoice codes as a string. The inner ordering sorts
-invoices within each customer. The outer ordering sorts the customers.
+Each measure gives one column. Write `AS` after the call. For two totals, use
+two calls, as in `sum($net) AS net, sum($tax) AS tax`.
+
+Use `sum` with a separator to return invoice codes as a string. `order_by=`
+in `aggregate` sorts the invoices of each customer. The query `order_by` sorts
+the customers.
 
 ```rust
 let codes = customer.query(kw! {
-    columns: "$id, @invoices.order_by('$id ASC').aggregate(join($code, :sep, :missing) AS codes)",
+    columns: "$id, @invoices.aggregate(sum(COALESCE(NULLIF($code, ''), :missing), :sep) AS codes, order_by=$id)",
     sqlparams: kw! { sep: " | ", missing: "(empty)" },
     order_by: "$id DESC"
 })?;
 ```
 
-Without an explicit inner ordering, `join` uses the invoice table's
-`order_by` when present. NULL and empty codes contribute the placeholder
-at their position. The placeholder defaults to an empty string. A customer
-without invoices gets an empty string regardless of the placeholder.
+Without `order_by=`, the text uses the `order_by` of the invoice table when
+present. A NULL or empty code gives an empty text at its position. Use
+`COALESCE` and `NULLIF` for another text. A customer without invoices gets an
+empty string. See [inline filters and order](docs/inline-filters.md) for the
+sequence of the two orders and the limits.
 
 Use `to_json` to return one object per invoice in an ordered array:
 
 ```rust
 let query = customer.query(kw! {
-    columns: "$id, @invoices.order_by('$id ASC').aggregate(to_json($id, $code, $amount AS net) AS invoices)",
+    columns: "$id, @invoices.aggregate(to_json($id, $code, $amount AS net) AS invoices, order_by=$id)",
     order_by: "$id DESC"
 })?;
 for row in query.fetch(&mut client)? {
@@ -675,6 +840,36 @@ a self-relation, alias expansion, inverse cardinality and compiler errors.
 ```sh
 ASQUEEL_TEST_DSN="host=/tmp dbname=postgres" PYTHONPATH=../asqueel/src ../asqueel/venv/bin/python tests/multihop_parity.py
 ```
+
+## Recursive relations
+
+Declare a hierarchy or a bill of materials with two relation paths:
+
+```rust
+product.recursive_relation("components", kw! {relation:"@bom_rows", through:"@component_id"})?;
+let found = product_table.query(kw! {
+    where: "@components.exists(@component_id.code=:code AND $qty>:minimum)",
+    code: "XYZ",
+    minimum: 3,
+})?;
+```
+
+See [Recursive relations](docs/recursive-relations.md) for the rules, the
+dialects and the limits.
+
+## Subtotals and grand totals
+
+Use `rollup`, `cube` or `grouping_sets` in place of `group_by`:
+
+```rust
+let report = sale.query(kw! {
+    columns: "$region, $product, SUM($amount) AS total, GROUPING($region) AS all_regions",
+    rollup: "$region, $product"
+})?;
+```
+
+See [ROLLUP, CUBE and GROUPING SETS](docs/grouping.md) for the rules, the
+dialects and the limits.
 
 ## Query invoices by customer name
 
@@ -714,6 +909,7 @@ aggregates remain independent. Apply the same mode to every set operand.
 The normal compiler remains the default. Expression parsing runs through
 [Parol generated from the canonical EBNF](docs/parol.md) in both modes.
 See the [production and branch matrix](docs/parol-coverage.md). Use `@invoices.aggregate(count() AS n)` for collection projections.
+An [inline filter](docs/inline-filters.md) such as `@invoices.@($balance>0).sum($balance)` restricts the rows of an aggregate.
 
 With raw SQL, a valid unused keyword such as `limt=2` is a binding, so
 the query runs without a limit. Check `SelectPlan::warnings` or

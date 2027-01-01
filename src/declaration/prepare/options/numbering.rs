@@ -62,16 +62,31 @@ pub(super) fn declare(source: &mut Bag) -> Result<(), Error> {
             }
         }
     }
-    catalog(source, "counter", "codekey", &header_fields)?;
+    let header = catalog(source, "counter", "codekey", &header_fields)?;
+    for (name, _) in header_fields {
+        require(
+            branch(branch(header, "columns", "columns"), name, "column"),
+            json!({"notnull":true}),
+        )?;
+    }
     let block = catalog(source, "counter_block", "id", &block_fields)?;
-    relation(
-        branch(
-            branch(block, "columns", "columns"),
-            "counter_codekey",
-            "column",
-        ),
-        "_asql_.counter.codekey",
-        "blocks",
+    let columns = branch(block, "columns", "columns");
+    for field in [
+        "counter_codekey",
+        "period",
+        "occupied",
+        "block_start",
+        "block_end",
+    ] {
+        require(branch(columns, field, "column"), json!({"notnull":true}))?;
+    }
+    let fk = branch(columns, "counter_codekey", "column");
+    relation(fk, "_asql_.counter.codekey", "blocks")?;
+    rel_attrs(fk, json!({"onDelete_sql":"cascade"}))?;
+    index(
+        block,
+        "counter_codekey,period,block_start",
+        json!({"unique":true}),
     )
 }
 

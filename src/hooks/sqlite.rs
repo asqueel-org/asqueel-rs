@@ -69,26 +69,9 @@ impl WriteDriver for SqliteDriver {
         Ok(crate::sqlite_session::prepare(self.connection(), query)?.raw_execute()? as u64)
     }
     fn first_record(&mut self, query: &CompiledQuery) -> Result<Option<Record>, WriteError> {
-        let mut stmt = crate::sqlite_session::prepare(self.connection(), query)?;
-        let columns = stmt
-            .columns()
-            .map(|c| {
-                let boolean = c.decl_type().is_some_and(|t| {
-                    t.eq_ignore_ascii_case("bool") || t.eq_ignore_ascii_case("boolean")
-                });
-                (c.name().to_owned(), boolean)
-            })
-            .collect::<Vec<_>>();
-        let mut rows = stmt.raw_query();
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        let mut record = Record::new();
-        for (i, (name, boolean)) in columns.into_iter().enumerate() {
-            record.insert(name, read_scalar(row, i, boolean)?);
-        }
-        while rows.next()?.is_some() {}
-        Ok(Some(record))
+        Ok(super::SelectionDriver::selection_records(self, query)?
+            .into_iter()
+            .next())
     }
     fn locked_record(
         &mut self,
@@ -146,4 +129,29 @@ fn read_scalar(row: &rusqlite::Row, i: usize, boolean: bool) -> rusqlite::Result
             ))
         }
     })
+}
+
+impl super::SelectionDriver for SqliteDriver {
+    fn selection_records(&mut self, query: &CompiledQuery) -> Result<Vec<Record>, WriteError> {
+        let mut stmt = crate::sqlite_session::prepare(self.connection(), query)?;
+        let columns = stmt
+            .columns()
+            .map(|c| {
+                let boolean = c.decl_type().is_some_and(|t| {
+                    t.eq_ignore_ascii_case("bool") || t.eq_ignore_ascii_case("boolean")
+                });
+                (c.name().to_owned(), boolean)
+            })
+            .collect::<Vec<_>>();
+        let mut rows = stmt.raw_query();
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut record = Record::new();
+            for (i, (name, boolean)) in columns.iter().enumerate() {
+                record.insert(name.clone(), read_scalar(row, i, *boolean)?);
+            }
+            records.push(record);
+        }
+        Ok(records)
+    }
 }

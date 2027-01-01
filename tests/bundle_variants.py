@@ -58,7 +58,7 @@ def fixtures(dialect, schema, variants=expressions):
 
 
 def reductions(trace):
-    rule = r"((?:Bundle(?:List|Opt)|Measure(?:List|Group|Opt\d*)|ValueOpt|DomainGroup|IntegersList|IntegerOpt|LabelsList): .*)$"
+    rule = r"((?:Bundle(?:List|Opt)|Measure(?:List|Group|Opt\d*)|SortsList|DomainGroup|IntegersList|IntegerOpt|LabelsList): .*)$"
     visits = Counter(re.findall("^branch " + rule, trace, re.MULTILINE))
     inside = Counter(re.findall("^semantic inside Bundle " + rule, trace, re.MULTILINE))
     assert re.search("^semantic direct Bundle Bundle:", trace, re.MULTILINE)

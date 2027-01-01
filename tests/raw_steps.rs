@@ -420,3 +420,134 @@ fn cache_numbering_is_separate_from_a_rowidx_parameter() -> Result<(), Box<dyn s
     assert_eq!(cached_fetch::cleanup(&mut db, &owner)?, 1);
     Ok(())
 }
+
+#[test]
+fn reuse_scalar_plans_across_new_reads() {
+    let mut c = compiler();
+    let mut r = json!({"table":"app.invoice","columns":"$id","where":"$total > :cut","sqlparams":{"cut":2}});
+    for value in [2, 17, 0, -1] {
+        r["sqlparams"]["cut"] = json!(value);
+        let mut got = c.compile(r.clone()).unwrap();
+        assert_eq!(got, compiler().compile(r.clone()).unwrap());
+        got["sql"] = json!("poison");
+        let native = c.query(r.clone()).unwrap();
+        let fresh = compiler().query(r.clone()).unwrap();
+        assert_eq!(native.sql, fresh.sql);
+        assert_eq!(native.params, fresh.params);
+    }
+    assert_eq!(c.plan_hits(), 6);
+    r["sqlparams"]["cut"] = json!(4294967296_i64);
+    c.compile(r.clone()).unwrap();
+    r["order_by"] = json!("$id DESC");
+    c.compile(r.clone()).unwrap();
+    assert_eq!(c.plan_hits(), 6);
+    r["environment"] = json!({"tenant":1});
+    for _ in 0..2 {
+        c.compile(r.clone()).unwrap();
+    }
+    assert_eq!(c.plan_hits(), 6);
+}
+#[test]
+fn cache_is_bounded_and_isolated() {
+    let mut c = compiler();
+    let make = |i| json!({"table":"app.invoice","columns":"$id","limit":i});
+    for i in 1..131 {
+        c.compile(make(i)).unwrap();
+    }
+    c.compile(make(1)).unwrap();
+    assert_eq!(c.plan_hits(), 0);
+    c.compile(make(130)).unwrap();
+    assert_eq!(c.plan_hits(), 1);
+    let mut other = compiler();
+    other.compile(make(130)).unwrap();
+    assert_eq!(other.plan_hits(), 0);
+    for _ in 0..2 {
+        assert!(c
+            .compile(json!({"table":"app.invoice","columns":"$missing"}))
+            .is_err());
+    }
+    assert_eq!(c.plan_hits(), 1);
+}
+
+#[test]
+fn direct_table_reuses_structure_and_rebinds_without_crossing_contexts() {
+    use asqueel::{kw, Table};
+    let t = Table::new("main", "items", &[("id", "id")]).unwrap();
+    let select = |value: i32| {
+        t.query(kw! {columns:"$id",where:"$id=:v", v:value})
+            .unwrap()
+    };
+    assert_eq!(select(1).params["v"], 1);
+    assert_eq!(select(2).params["v"], 2);
+    assert_eq!(t.plan_hits(), 1);
+    let q = t.sql_query(kw! {columns:"$id",where:"$id=:v",sqlparams:kw!{v:5}});
+    assert_eq!(q.compiled().unwrap().params["v"], 5);
+    assert_eq!(q.compiled().unwrap().params["v"], 5);
+    assert_eq!(t.plan_hits(), 2);
+    let count = q.count().unwrap();
+    assert_ne!(count.sql, select(3).sql);
+    assert_eq!(q.count().unwrap().sql, count.sql);
+    assert_eq!(t.plan_hits(), 4);
+    // kw! checks duplicates at compile time. Exercise dynamic assembly too.
+    let mut invalid = kw! {columns:"$id",where:"$id=:v",v:1};
+    invalid.push(("v", 2.into()));
+    assert!(t.query(invalid).is_err());
+    let clone = t.clone();
+    assert_eq!(clone.plan_hits(), 0);
+    t.update_env(kw! {tenant:1});
+    assert_eq!(select(7).params["v"], 7);
+    assert_eq!(select(8).params["v"], 8);
+    assert_eq!(t.plan_hits(), 4);
+}
+
+#[test]
+fn concurrent_reads_keep_bindings_private() {
+    use asqueel::{kw, Table};
+    let t = Table::new("main", "items", &[("id", "id")]).unwrap();
+    std::thread::scope(|s| {
+        for worker in 0..4 {
+            let t = &t;
+            s.spawn(move || {
+                for j in 0..16 {
+                    let id: i32 = worker * 100 + j;
+                    let p = t
+                        .query(kw! {columns:"$id",where:"$id=:v",sqlparams:kw!{v:id}})
+                        .unwrap();
+                    assert_eq!(p.params["v"], id);
+                }
+            });
+        }
+    });
+    assert!(t.plan_hits() >= 60);
+}
+
+#[test]
+fn reuse_never_skips_type_validation_or_collection_expansion() {
+    let mut c = compiler();
+    let mut req =
+        json!({"table":"app.invoice","columns":"$id","where":"$id=:x","sqlparams":{"x":1}});
+    for value in [
+        json!(false),
+        json!(1),
+        json!(1.5),
+        json!("abc"),
+        json!(null),
+        json!(null),
+        json!(2147483648_i64),
+    ] {
+        req["sqlparams"]["x"] = value;
+        assert_eq!(
+            c.compile(req.clone()).unwrap(),
+            compiler().compile(req.clone()).unwrap()
+        );
+    }
+    req["where"] = json!("$id IN :x");
+    for values in [json!([1]), json!([2, 3]), json!([4, 5])] {
+        req["sqlparams"]["x"] = values;
+        assert_eq!(
+            c.query(req.clone()).unwrap(),
+            compiler().query(req.clone()).unwrap()
+        );
+    }
+    assert_eq!(c.plan_hits(), 0);
+}

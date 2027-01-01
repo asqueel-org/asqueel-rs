@@ -25,17 +25,21 @@ def expressions():
         ("named_count", "count() AS units"),
         ("numeric", "sum($amount)"),
         ("named_numeric", "sum($amount) AS subtotal"),
-        ("values", "sum($amount AS subtotal,$qty AS pieces)"),
+        ("values", "sum($amount) AS subtotal,sum($qty) AS pieces"),
         ("multiple", "count() AS units,sum($amount) AS subtotal,sum($qty) AS pieces"),
+        (
+            "statistics",
+            "avg($qty) AS mean,min($qty) AS low,max($qty) AS high",
+        ),
         ("quoted", 'count() AS "Order Count"'),
-        ("inner_quoted", 'sum($amount AS "Order Total")'),
+        ("inner_quoted", 'sum($amount) AS "Order Total"'),
         ("escaped", 'count() AS "Order ""Count"""'),
         ("interval", "count() AS units,pivot=($qty,[-1:3])"),
         ("signed", "count() AS units,pivot=($qty,[-1,0,1,2])"),
         ("singleton", "count() AS units,pivot=($qty,[2])"),
         ("labels", "count() AS units,pivot=($tag,['B','A'])"),
         ("invalid_name", 'count() AS "Order Count",pivot=($qty,[1])'),
-        ("invalid_inner", 'sum($amount AS "Order Total"),pivot=($qty,[1])'),
+        ("invalid_inner", 'sum($amount) AS "Order Total",pivot=($qty,[1])'),
         ("invalid_range", "count(),pivot=($qty,[2:2])"),
         ("invalid_size", "count(),pivot=($qty,[1:1026])"),
         ("invalid_columns", "count() AS n,sum($amount) AS s,pivot=($qty,[0:513])"),
@@ -47,17 +51,20 @@ def expressions():
         ("label", "count() AS units,pivot=($tag,['A'])"),
     ):
         yield name, f"@items.aggregate({body})"
+    yield "filtered", "@items.@($qty>0).aggregate(count() AS units)"
     for name, body in (
-        ("join", "join($code,'|')"),
-        ("replace", "join($code,'|','-') AS codes"),
-        ("reverse", "join($code,'|','-') AS codes"),
+        ("text", "sum($code,'|')"),
+        ("replace", "sum(COALESCE(NULLIF($code,''),'-'),'|') AS codes"),
+        ("reverse", "sum(COALESCE(NULLIF($code,''),'-'),'|') AS codes"),
         ("json", "to_json($id AS num,$code) AS entries"),
         ("json_all", "to_json()"),
         ("xml", "to_xml($id AS num,$code) AS entries"),
         ("xml_all", "to_xml()"),
     ):
-        order = '"$id DESC"' if name == "reverse" else "'$id'"
-        yield name, f"@items.order_by({order}).aggregate({body})"
+        order = {"reverse": '"$id DESC"', "text": "$id", "replace": "$client_id,$id"}.get(
+            name, "'$id'"
+        )
+        yield name, f"@items.aggregate({body},order_by={order})"
 
 
 QUOTED = {
@@ -73,7 +80,7 @@ def rejected(dialect, label):
     if label.startswith("xml"):
         return dialect != "postgres"
     return dialect in ("mysql", "mssql") and label in (
-        "join",
+        "text",
         "replace",
         "reverse",
         "json",
@@ -127,12 +134,14 @@ def check_rows(label, rows):
         "inner_quoted": amounts,
         "values": [(17, 3), (None, 0), (None, None)],
         "multiple": [(4, 17, 3), (1, None, 0), (0, None, None)],
+        "statistics": [(1, -1, 2), (0, 0, 0), (None, None, None)],
+        "filtered": [(2,), (0,), (0,)],
         "interval": domain,
         "signed": domain,
         "singleton": [(2,), (0,), (0,)],
         "labels": [(1, 2), (1, 0), (0, 0)],
         "label": [(2,), (0,), (0,)],
-        "join": [("A&B|||<Z>",), ("",), ("",)],
+        "text": [("A&B|||<Z>",), ("",), ("",)],
         "replace": [("A&B|-|-|<Z>",), ("-",), ("",)],
         "reverse": [("<Z>|-|-|A&B",), ("-",), ("",)],
     }

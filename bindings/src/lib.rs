@@ -9,7 +9,12 @@ type Keys = ();
 #[cfg(not(target_arch = "wasm32"))]
 use asqueel_optimizer::{inspect_bound, Keys};
 
-pub struct Handle(Result<RawCompiler, String>, Option<Keys>);
+// Inspecting an already emitted statement depends only on model keys, SQL
+// and constant slots. Keep slot-bearing statements out of this fast path.
+#[derive(Default)]
+struct Rewrites(std::collections::VecDeque<(String, Value, Value)>);
+
+pub struct Handle(Result<RawCompiler, String>, Option<Keys>, Rewrites);
 
 /// # Safety
 /// source must be a NUL-terminated UTF-8 TYTX string.
@@ -20,7 +25,7 @@ pub unsafe extern "C" fn asql_v1_open(source: *const c_char) -> *mut Handle {
         RawCompiler::new(text).map_err(|e| e.to_string())
     })
     .unwrap_or_else(|_| Err("Rust model initialization failed".into()));
-    Box::into_raw(Box::new(Handle(model, None)))
+    Box::into_raw(Box::new(Handle(model, None, Rewrites::default())))
 }
 
 /// # Safety
@@ -48,12 +53,18 @@ pub unsafe extern "C" fn asql_v1_compile_optimized(
 
 unsafe fn compile(handle: *mut Handle, request: *const c_char, optimize: bool) -> *mut c_char {
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<Value, String> {
-        let Handle(model, keys) = &mut *handle;
+        let Handle(model, keys, rewrites) = &mut *handle;
         let compiler = model.as_mut().map_err(|e| e.clone())?;
         let input = serde_json::from_slice(CStr::from_ptr(request).to_bytes())
             .map_err(|e| e.to_string())?;
         let mut output = match compiler.compile(input) {
-            Ok(value) if value.get("error").is_some() => return Ok(value),
+            Ok(value)
+                if value.get("error").is_some()
+                    || value.get("description").is_some()
+                    || value.get("embedding_task").is_some() =>
+            {
+                return Ok(value)
+            }
             Ok(value) => value,
             Err(asqueel::Error::UnsupportedFeature(message)) => {
                 return Ok(json!({"error":message, "kind":"unsupported_feature"}));
@@ -76,20 +87,33 @@ unsafe fn compile(handle: *mut Handle, request: *const c_char, optimize: bool) -
                 *keys = Some(Keys::from_model(compiler).map_err(|e| e.to_string())?);
             }
             let sql = output["sql"].as_str().ok_or("Missing SQL")?;
-            if let Some(plan) = inspect_bound(
-                sql,
-                keys.as_ref().unwrap(),
-                output["clauses"]["constant_slots"].as_object(),
-            ) {
-                output["sql"] = plan["after"]["sql"].clone();
-                output["optimization"] = plan["rule"].clone();
-            } else if sql.contains(';') {
-                return Err("Optimizer rejected SQL".into());
-            } else {
-                // SQL dialect extensions can exceed the optimizer parser's grammar.
-                // Keep the original Rust SELECT, including every bound parameter.
-                output["optimization"] = json!("unparsed");
+            let slots = output["clauses"]["constant_slots"].as_object();
+            let reuse = slots.is_none() && sql.len() <= 65536;
+            if reuse {
+                if let Some(pos) = rewrites.0.iter().position(|(text, _, _)| text == sql) {
+                    let entry = rewrites.0.remove(pos).unwrap();
+                    output["sql"] = entry.1.clone();
+                    output["optimization"] = entry.2.clone();
+                    rewrites.0.push_front(entry);
+                    return Ok(output);
+                }
             }
+            let (after, rule) =
+                if let Some(plan) = inspect_bound(sql, keys.as_ref().unwrap(), slots) {
+                    (plan["after"]["sql"].clone(), plan["rule"].clone())
+                } else if sql.contains(';') {
+                    return Err("Optimizer rejected SQL".into());
+                } else {
+                    (json!(sql), json!("unparsed"))
+                };
+            if reuse && after.as_str().is_some_and(|s| s.len() <= 65536) {
+                rewrites
+                    .0
+                    .push_front((sql.to_owned(), after.clone(), rule.clone()));
+                rewrites.0.truncate(128);
+            }
+            output["sql"] = after;
+            output["optimization"] = rule;
         }
         Ok(output)
     }))

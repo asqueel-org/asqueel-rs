@@ -44,6 +44,8 @@ pub(super) struct OwnerScope {
 pub(super) struct SubqueryDefinition {
     pub pivot: bool,
     pub selected_order: Option<super::many::SelectedOrder>,
+    /// An order that does not sort the result. Its fields must still resolve.
+    pub inactive_order: Option<String>,
     pub projection: Option<super::many::RetainedProjection>,
     pub source_sql: Option<String>,
     pub legacy: Option<(String, String)>,
@@ -331,6 +333,7 @@ impl SubqueryDefinition {
             pivot: false,
             source_sql: None,
             selected_order: None,
+            inactive_order: None,
             projection: None,
             legacy: None,
             mode: None,
@@ -367,7 +370,7 @@ impl<'a> SelectContext<'a> {
         alias: usize,
         active: &Active<'a>,
         bindings: &super::SqlBindings,
-    ) -> Result<String, Error> {
+    ) -> Result<(String, Vec<Option<String>>), Error> {
         let mut rendered = std::collections::HashMap::new();
         for child in children {
             let from_method = child.source.is_string();
@@ -412,11 +415,12 @@ impl<'a> SelectContext<'a> {
             // assembled from already checked virtual relations and bound formulas.
             bindings.check_sql(&[Some(&definition.correlation)])?;
             let sub = self.subquery(owner, alias, &definition, bindings, active, None)?;
-            rendered.insert(child.name, sub);
+            rendered.insert(child.name, (sub, self.value_type.take()));
         }
         let mut text = sql.text;
+        let mut dtypes = Vec::new();
         for (index, (kind, name)) in sql.slots.into_iter().enumerate() {
-            let value = match kind {
+            let (value, dtype) = match kind {
                 Kind::NamedQuery => rendered
                     .get(&name)
                     .ok_or_else(|| {
@@ -425,19 +429,28 @@ impl<'a> SelectContext<'a> {
                         ))
                     })?
                     .clone(),
-                Kind::Owner => self.resolve_from(&name, owner, alias, active.clone())?,
+                Kind::Owner => {
+                    let sql = self.resolve_from(&name, owner, alias, active.clone())?;
+                    (sql, self.value_type.take())
+                }
                 _ => unreachable!("only names and owners are deferred"),
             };
+            dtypes.push(dtype);
             text = text.replace(&format!("\0formula{index}\0"), &value);
         }
         if text.contains("\0formula") {
             return Err(Error::Expression("NUL in formula".into()));
         }
-        Ok(text)
+        Ok((text, dtypes))
     }
 }
 
-pub(super) fn column(attrs: &Map<String, Value>, owner: &str, name: &str) -> Result<Child, Error> {
+pub(super) fn column(
+    dialect: crate::Dialect,
+    attrs: &Map<String, Value>,
+    owner: &str,
+    name: &str,
+) -> Result<Child, Error> {
     let label = format!("{owner}.{name}");
     let text = |key| match attrs.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -473,7 +486,7 @@ pub(super) fn column(attrs: &Map<String, Value>, owner: &str, name: &str) -> Res
     };
     validate_source(&source, &label)?;
     let (mode, projection) = if let Some(spec) = aggr {
-        let (columns, mode, projection) = super::many::column_aggregate(&label, spec)?;
+        let (columns, mode, projection) = super::many::column_aggregate(dialect, &label, spec)?;
         let query = source
             .as_object_mut()
             .ok_or_else(|| Error::Relation(format!("{label}: subquery must be a mapping")))?;
@@ -507,7 +520,7 @@ mod tests {
                 let mut attrs = Map::new();
                 attrs.insert(key.into(), value);
                 assert!(matches!(
-                    column(&attrs, "app.item", "bad"),
+                    column(crate::Dialect::Postgres, &attrs, "app.item", "bad"),
                     Err(Error::InvalidModel(_))
                 ));
             }

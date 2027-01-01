@@ -1,0 +1,128 @@
+{
+  "recursiveRelation": {
+    "doc": "Declare the collection that one or more steps of a relation path reach.\n\nEach collected row occurs once for an owner row, for any number of paths.\nThe owner row is not in the collection, unless a cycle leads back to it.\n\nArgs:\n    name: semantic; Relation name without the initial @.\n    relation: semantic; Path to the rows to collect at each level.\n    through: semantic; Path from a collected row to the next record of the\n        starting table. Omit it when relation leads to that table.\n    name_long: semantic; Long display label.\n    name_short: semantic; Short display label.\n    comment: semantic; Description of the relation.\n",
+    "sub_tags": "",
+    "parent_tags": "table",
+    "inherits_from": null,
+    "ns": null,
+    "attributes": {
+      "parameters": [
+        {
+          "name": "name",
+          "kind": "positional_or_keyword",
+          "role": "attribute",
+          "annotation": {
+            "kind": "type",
+            "module": "builtins",
+            "name": "str"
+          },
+          "has_default": false
+        },
+        {
+          "name": "relation",
+          "kind": "positional_or_keyword",
+          "role": "attribute",
+          "annotation": {
+            "kind": "type",
+            "module": "builtins",
+            "name": "str"
+          },
+          "has_default": false
+        },
+        {
+          "name": "through",
+          "kind": "positional_or_keyword",
+          "role": "attribute",
+          "annotation": {
+            "kind": "union",
+            "items": [
+              {
+                "kind": "type",
+                "module": "builtins",
+                "name": "str"
+              },
+              {
+                "kind": "type",
+                "module": "builtins",
+                "name": "NoneType"
+              }
+            ]
+          },
+          "has_default": true,
+          "default": null
+        },
+        {
+          "name": "name_long",
+          "kind": "positional_or_keyword",
+          "role": "attribute",
+          "annotation": {
+            "kind": "union",
+            "items": [
+              {
+                "kind": "type",
+                "module": "builtins",
+                "name": "str"
+              },
+              {
+                "kind": "type",
+                "module": "builtins",
+                "name": "NoneType"
+              }
+            ]
+          },
+          "has_default": true,
+          "default": null
+        },
+        {
+          "name": "name_short",
+          "kind": "positional_or_keyword",
+          "role": "attribute",
+          "annotation": {
+            "kind": "union",
+            "items": [
+              {
+                "kind": "type",
+                "module": "builtins",
+                "name": "str"
+              },
+              {
+                "kind": "type",
+                "module": "builtins",
+                "name": "NoneType"
+              }
+            ]
+          },
+          "has_default": true,
+          "default": null
+        },
+        {
+          "name": "comment",
+          "kind": "positional_or_keyword",
+          "role": "attribute",
+          "annotation": {
+            "kind": "union",
+            "items": [
+              {
+                "kind": "type",
+                "module": "builtins",
+                "name": "str"
+              },
+              {
+                "kind": "type",
+                "module": "builtins",
+                "name": "NoneType"
+              }
+            ]
+          },
+          "has_default": true,
+          "default": null
+        }
+      ],
+      "accepts_var_keyword": false,
+      "accepts_var_positional": false
+    },
+    "node_label": null,
+    "collection_key": null,
+    "_meta": null
+  }
+}

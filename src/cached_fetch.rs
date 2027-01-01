@@ -84,6 +84,21 @@ impl<'a> Destination<'a> {
     }
 }
 
+fn snapshot_plan(
+    metadata: Option<&str>,
+) -> Result<Option<crate::select::computed::Plan>, CacheError> {
+    let Some(metadata) = metadata else {
+        return Ok(None);
+    };
+    let data: Value =
+        serde_json::from_str(metadata).map_err(|e| CacheError::Invalid(e.to_string()))?;
+    data["columns"]
+        .as_array()
+        .and_then(|list| list.iter().find_map(|col| col.get("computed")))
+        .map(|p| serde_json::from_value(p.clone()).map_err(|e| CacheError::Invalid(e.to_string())))
+        .transpose()
+}
+
 fn qualified(name: &str) -> Result<String, CacheError> {
     Ok(format!("\"_asql_\".{}", ident(name)?))
 }
@@ -114,6 +129,8 @@ impl Table {
             }
             let mut item = serde_json::json!(field);
             item["origin"] = serde_json::json!(self.cache_origin(field));
+            item["inferred"] =
+                Value::from(field.typing == crate::select::inference::Typing::Inferred);
             item["kind"] = Value::from(if field.name == "_rowidx" {
                 "technical"
             } else if field.source.is_some() {
@@ -224,6 +241,32 @@ impl CachedSelection<'_> {
         self.run(client, options, false)
     }
 
+    /// Read a snapshot with application methods from the caller's live session.
+    pub fn fetch_records(
+        &self,
+        client: &mut Client,
+        session: &mut crate::PostgresSession,
+        options: Kwargs<QueryArg>,
+    ) -> Result<Vec<crate::hooks::Record>, CacheError> {
+        let (raw, plan) = self.read_snapshot(client, options, false)?;
+        let mut rows = Vec::new();
+        for row in raw {
+            let mut record = crate::hooks::Record::new();
+            for (i, column) in row.columns().iter().enumerate() {
+                record.insert(
+                    column.name().into(),
+                    crate::hooks::read_scalar(&row, i)
+                        .map_err(|e| CacheError::Invalid(e.to_string()))?,
+                );
+            }
+            rows.push(record);
+        }
+        session
+            .apply_columns(&self.table.model.fullname, plan.as_ref(), &mut rows)
+            .map_err(|e| CacheError::Invalid(e.to_string()))?;
+        Ok(rows)
+    }
+
     /// Count matching groups (or rows) before pagination.
     pub fn count(
         &self,
@@ -240,6 +283,21 @@ impl CachedSelection<'_> {
         options: Kwargs<QueryArg>,
         count: bool,
     ) -> Result<Vec<Row>, CacheError> {
+        let (rows, plan) = self.read_snapshot(client, options, count)?;
+        if plan.is_some() {
+            return Err(CacheError::Invalid(
+                "computedColumn requires fetch_records with a session".into(),
+            ));
+        }
+        Ok(rows)
+    }
+
+    fn read_snapshot(
+        &self,
+        client: &mut Client,
+        options: Kwargs<QueryArg>,
+        count: bool,
+    ) -> Result<(Vec<Row>, Option<crate::select::computed::Plan>), CacheError> {
         let mut tx = client.transaction()?;
         let row=tx.query_one("SELECT sqltable,sort_sqltable,projection FROM _asql_._asql_cached_fetch WHERE id=$1 AND tablename=$2 FOR SHARE",&[&self.dest.key,&self.table.model.fullname])?;
         let physical: &str = row.try_get(0)?;
@@ -259,10 +317,10 @@ impl CachedSelection<'_> {
             .table
             .cache_source(physical, sort, fields)?
             .query(options);
-        let plan = if count { q.count()? } else { q.compiled()? };
+        let (plan, computed) = q.compile_application(count)?;
         let result = (&mut tx).fetch_query(&plan)?;
         tx.commit()?;
-        Ok(result)
+        Ok((result, computed))
     }
 
     /// Read a zero-based window, in the persisted numbering order.
@@ -280,13 +338,18 @@ impl CachedSelection<'_> {
             }
         }
         let mut tx = client.transaction()?;
-        let row = tx.query_opt("SELECT tablename, sqltable, sort_sqltable FROM _asql_._asql_cached_fetch WHERE id=$1 FOR SHARE",
+        let row = tx.query_opt("SELECT tablename, sqltable, sort_sqltable, projection FROM _asql_._asql_cached_fetch WHERE id=$1 FOR SHARE",
             &[&self.dest.key])?.ok_or_else(|| CacheError::Invalid(format!("unknown cache {:?}", self.dest.key)))?;
         if row.get::<_, &str>(0) != self.table.model.fullname {
             return Err(CacheError::Invalid(format!(
                 "cache belongs to table {}",
                 row.get::<_, &str>(0)
             )));
+        }
+        if snapshot_plan(row.get(3))?.is_some() {
+            return Err(CacheError::Invalid(
+                "computedColumn requires fetch_records with a session".into(),
+            ));
         }
         let result = qualified(row.get(1))?;
         let (from, idx) = match row.get::<_, Option<&str>>(2) {
@@ -329,7 +392,7 @@ impl CachedSelection<'_> {
             "SELECT pg_advisory_xact_lock(hashtext($1))",
             &[&self.dest.key],
         )?;
-        let row=tx.query_opt("SELECT tablename,sqltable,rowcount,sort_order_by,search_seed FROM _asql_._asql_cached_fetch WHERE id=$1 FOR UPDATE",&[&self.dest.key])?.ok_or_else(||CacheError::Invalid("Unknown cache".into()))?;
+        let row=tx.query_opt("SELECT tablename,sqltable,rowcount,sort_order_by,search_seed,projection FROM _asql_._asql_cached_fetch WHERE id=$1 FOR UPDATE",&[&self.dest.key])?.ok_or_else(||CacheError::Invalid("Unknown cache".into()))?;
         if row.get::<_, &str>(0) != self.table.model.fullname {
             return Err(CacheError::Invalid("Cache belongs to another table".into()));
         }
@@ -344,6 +407,7 @@ impl CachedSelection<'_> {
             .iter()
             .map(|r| r.get::<_, String>(0))
             .collect::<Vec<_>>();
+        let computed = snapshot_plan(row.get(5))?;
         let mut ordering = Vec::new();
         if let Some(order) = order {
             for part in order.split(',') {
@@ -352,6 +416,15 @@ impl CachedSelection<'_> {
                     return Err(CacheError::Invalid("Invalid sort column".into()));
                 }
                 let field = words[0].trim_matches('"');
+                if computed.as_ref().is_some_and(|p| {
+                    p.steps
+                        .iter()
+                        .any(|step| step.outputs.iter().any(|name| name == field))
+                }) {
+                    return Err(CacheError::Invalid(
+                        "Cannot sort by a computedColumn".into(),
+                    ));
+                }
                 if !names.iter().any(|name| name == field) {
                     return Err(CacheError::Invalid("Unknown sort column".into()));
                 }

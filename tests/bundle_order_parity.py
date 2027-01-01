@@ -14,8 +14,8 @@ from option_parity import compile_plans, database, read
 from support.option_reads import query
 
 COLUMNS = (
-    "$id,@sales.order_by('COALESCE($amount,:fallback) DESC,$id DESC')"
-    ".aggregate(join($id,',') AS ids,to_json($id) AS entries,count() AS n)"
+    "$id,@sales.aggregate(sum($id,',') AS ids,to_json($id) AS entries,count() AS n,"
+    "order_by=COALESCE($amount,:fallback) DESC,$id DESC)"
 )
 
 

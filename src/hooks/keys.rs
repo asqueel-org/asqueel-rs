@@ -59,7 +59,7 @@ pub(super) fn check_pkey<D: WriteDriver>(
     Ok(())
 }
 
-fn pkey_value<D: WriteDriver>(
+pub(super) fn pkey_value<D: WriteDriver>(
     hooks: &WriteHooks<'_, Session<D>>,
     session: &mut Session<D>,
     fullname: &str,

@@ -1,6 +1,6 @@
 //! Translate Parol expression nodes into owner-relative scalar reads and
 //! aggregate projections. Only the child SELECT resolves the child's fields.
-use super::super::{path_name, subqueries::FormulaSql, TableModel};
+use super::super::{path_name, regexp, subqueries::FormulaSql, TableModel};
 use super::{
     aggregate_columns, choice, column_expression, measure_name, scalar::Scalar, MeasureName,
     Projections, SelectContext,
@@ -38,6 +38,13 @@ fn selection(s: &str, n: &Node) -> Result<choice::Choice, Error> {
     choice::Choice::from_selector(s, selector)
 }
 
+/// Two filters on one path need different default names.
+fn scalar_name(s: &str, n: &Node, filter: Option<&choice::Choice>) -> Result<MeasureName, Error> {
+    let (path, op) = n.head(s)?;
+    let suffix = filter.map_or("", |filter| filter.suffix.as_str());
+    Ok(measure_name(&format!("{path}{suffix}"), n.args(s), op))
+}
+
 /// Keep the entire result subtree for the child. Nested selectors only
 /// contribute to the default alias here, before the child resolves names.
 fn result<'n>(
@@ -59,8 +66,8 @@ fn result<'n>(
     let name = loop {
         match current.children.as_slice() {
             [n] if n.kind == Kind::Scalar => {
-                let (path, op) = n.head(s)?;
-                break match measure_name(path, n.args(s), op) {
+                let filter = super::filtered::options(s, n)?;
+                break match scalar_name(s, n, filter.as_ref())? {
                     MeasureName::Name(name) => MeasureName::Name(label + &name),
                     MeasureName::RequiresAlias => MeasureName::RequiresAlias,
                 };
@@ -149,7 +156,10 @@ fn scalar(
                     "Unsupported operation after a row choice: exists".into(),
                 ))
             }
-            Kind::Scalar => measure_name(path, args, n.head(s)?.1),
+            Kind::Scalar => {
+                let filter = super::filtered::options(s, n)?;
+                scalar_name(s, n, filter.as_ref())?
+            }
             _ => unreachable!("scalar production"),
         };
         return Ok((
@@ -161,12 +171,14 @@ fn scalar(
                 predicate: None,
                 exists_nodes,
                 choice: Some(Default::default()),
+                filter: None,
                 name,
                 origin: Default::default(),
             },
             end,
         ));
     }
+    let mut filter = None;
     let (columns, predicate, name) = match n.kind {
         Kind::Exists => {
             if n.children.iter().any(|a| a.kind == Kind::Comma) {
@@ -208,7 +220,8 @@ fn scalar(
             (columns, None, label)
         }
         Kind::Scalar => {
-            let [call] = n.children.as_slice() else {
+            filter = super::filtered::options(s, n)?;
+            let Some(call) = n.children.last() else {
                 return Err(Error::Expression(n.text(s).into()));
             };
             let [function, group] = call.children.as_slice() else {
@@ -259,7 +272,7 @@ fn scalar(
             (
                 format!("{}({expr})", op.to_uppercase()),
                 None,
-                measure_name(path, args, op),
+                scalar_name(s, n, filter.as_ref())?,
             )
         }
         _ => unreachable!("scalar production"),
@@ -273,6 +286,7 @@ fn scalar(
             predicate,
             exists_nodes,
             choice: spec,
+            filter,
             name,
             origin: Default::default(),
         },
@@ -289,6 +303,8 @@ struct Scope<'a> {
     steps: VecDeque<choice::Choice>,
     aggregate_operand: bool,
     slots: FormulaSql,
+    /// The clause that a slice diagnostic names.
+    clause: &'static str,
 }
 impl SelectContext<'_> {
     fn lower_nodes(
@@ -301,9 +317,34 @@ impl SelectContext<'_> {
         scope: &mut Scope,
     ) -> Result<(), Error> {
         let mut cursor = 0;
+        let slices = self.slice_operands(s, nodes, scope.clause)?;
         for (i, n) in nodes.iter().enumerate() {
             if n.span.start < cursor {
                 continue;
+            }
+            if let Some(operand) = slices.iter().find(|o| o.base.start == i) {
+                let base = &nodes[operand.base.clone()];
+                let suffix = &nodes[operand.base.end..operand.end];
+                let value_type = self.text_type(s, base, model, scope.formula.is_some());
+                let mut inner = Vec::new();
+                self.lower_nodes(s, base, model, calls, &mut inner, scope)?;
+                let offset = n.span.start;
+                for (r, _) in &mut inner {
+                    r.start -= offset;
+                    r.end -= offset;
+                }
+                let value = apply(fragment(s, base), inner);
+                let sql = self.slice_sql(s, &value, suffix, value_type, scope.clause)?;
+                cursor = suffix[suffix.len() - 1].span.end;
+                edits.push((offset..cursor, sql));
+                for slice in suffix {
+                    slice.interpreted();
+                }
+                continue;
+            }
+            if n.kind == Kind::List {
+                let formula = scope.formula.is_some();
+                self.check_brackets(s, nodes, i, model, formula, scope.clause)?;
             }
             let n = if n.kind == Kind::Reference {
                 let target = n.reference(s)?;
@@ -317,6 +358,54 @@ impl SelectContext<'_> {
                 }
                 n
             };
+            if n.kind == Kind::NamedQuery && n.text(s).eq_ignore_ascii_case("#FORMAT") {
+                if let Some(group) = nodes.get(i + 1).filter(|next| next.kind == Kind::Group) {
+                    let args: Vec<_> = parts(&group.children).collect();
+                    let [expr, mask] = args.as_slice() else {
+                        return Err(Error::Query(
+                            "#FORMAT expects an expression and a literal mask".into(),
+                        ));
+                    };
+                    let mask = regexp::literal(s, mask).ok_or_else(|| {
+                        Error::Query("#FORMAT expects a quoted literal mask".into())
+                    })?;
+                    let Some(first) = expr.first() else {
+                        return Err(Error::Query("#FORMAT needs an expression".into()));
+                    };
+                    let mut inner = Vec::new();
+                    self.lower_nodes(s, expr, model, calls, &mut inner, scope)?;
+                    for (r, _) in &mut inner {
+                        r.start -= first.span.start;
+                        r.end -= first.span.start;
+                    }
+                    let value = apply(fragment(s, expr), inner);
+                    let dtype = self.format_type(model, &value, calls, 24)?;
+                    let sql = super::super::format_mask::render(
+                        &value,
+                        dtype.as_deref(),
+                        &mask,
+                        self.table.dialect,
+                    )?;
+                    cursor = group.span.end;
+                    edits.push((n.span.start..cursor, sql));
+                    n.interpreted();
+                    continue;
+                }
+            }
+            // A name with an argument list is a macro. The same name without
+            // arguments stays a named subquery of the formula.
+            if let (Some(function), Some(group)) = (
+                Some(n)
+                    .filter(|n| n.kind == Kind::NamedQuery)
+                    .and_then(|n| regexp::Function::named(n.text(s))),
+                nodes.get(i + 1).filter(|next| next.kind == Kind::Group),
+            ) {
+                let sql = self.regexp_sql(s, function, group, model, calls, scope)?;
+                cursor = group.span.end;
+                edits.push((n.span.start..cursor, sql));
+                n.interpreted();
+                continue;
+            }
             let (mut call, end) = match n.kind {
                 Kind::Owner if n.owner_sql.is_some() => {
                     edits.push((n.span.clone(), n.owner_sql.clone().unwrap()));
@@ -470,6 +559,7 @@ impl SelectContext<'_> {
                             predicate: None,
                             exists_nodes: Vec::new(),
                             choice: Some(Default::default()),
+                            filter: None,
                             name: MeasureName::Name(label),
                             origin: Default::default(),
                         },
@@ -487,6 +577,15 @@ impl SelectContext<'_> {
                     return Err(Error::UnsupportedFeature(
                         "aggregate is supported only in projections".into(),
                     ))
+                }
+                // Keep the colon of a native interval out of the parameter scan.
+                Kind::Native
+                    if n.text(s) == ":"
+                        && !s[..n.span.start].ends_with('\\')
+                        && s[n.span.end..].starts_with(|c: char| c.is_ascii_digit()) =>
+                {
+                    edits.push((n.span.clone(), r"\:".into()));
+                    continue;
                 }
                 Kind::Native
                     if n.text(s) == "@"
@@ -530,6 +629,93 @@ impl SelectContext<'_> {
         Ok(())
     }
 
+    fn format_type(
+        &self,
+        model: &TableModel,
+        sql: &str,
+        calls: &BTreeMap<String, Scalar>,
+        depth: u8,
+    ) -> Result<Option<String>, Error> {
+        use super::super::{inference::Inference, FieldReferences, Kind as RowKind};
+        if depth == 0 {
+            return Ok(None);
+        }
+        let mut refs = FieldReferences::default().raw(true);
+        let expression = refs.discover(sql);
+        let mut types = BTreeMap::new();
+        for (token, path) in &refs.paths {
+            let code = if let Some(call) = calls.get(path) {
+                if let Some(child) = self.path_model(model, Some(&call.path), depth) {
+                    self.format_type(child, &call.columns, &BTreeMap::new(), depth - 1)?
+                } else {
+                    None
+                }
+            } else {
+                let (steps, name) = path
+                    .rsplit_once('.')
+                    .map_or((None, path.as_str()), |(p, n)| (Some(p), n));
+                if steps.is_none() && std::ptr::eq(model, self.root) {
+                    if let RowKind::Derived(d) = self.kind {
+                        if let Some(col) = d.exposed(name) {
+                            types.insert(token.clone(), col.dtype.clone());
+                            continue;
+                        }
+                    }
+                }
+                let Some(target) = self.path_model(model, steps, depth) else {
+                    continue;
+                };
+                if let Some(t) = target.declared_dtype(name) {
+                    Some(t.clone())
+                } else {
+                    match target.formulas.get(name) {
+                        Some(crate::Formula::Alias(expr) | crate::Formula::Sql(Some(expr), _)) => {
+                            self.format_type(target, expr, &BTreeMap::new(), depth - 1)?
+                        }
+                        _ => None,
+                    }
+                }
+            };
+            types.insert(token.clone(), code);
+        }
+        let params = self.bindings.params.borrow();
+        Inference {
+            dialect: self.table.dialect,
+            references: &|key| types.get(key).cloned().flatten(),
+            slots: &[],
+            parameters: &params,
+        }
+        .checked(&expression)
+    }
+
+    fn regexp_sql(
+        &self,
+        s: &str,
+        function: regexp::Function,
+        group: &Node,
+        model: &TableModel,
+        calls: &mut BTreeMap<String, Scalar>,
+        scope: &mut Scope,
+    ) -> Result<String, Error> {
+        let (operands, insensitive) = function.operands(s, group)?;
+        let mut values = Vec::new();
+        for nodes in operands {
+            let mut lowered = Vec::new();
+            self.lower_nodes(s, nodes, model, calls, &mut lowered, scope)?;
+            let mut edits = regexp::protect(s, nodes, lowered);
+            let offset = nodes[0].span.start;
+            for (r, _) in &mut edits {
+                r.start -= offset;
+                r.end -= offset;
+            }
+            values.push(regexp::Operand {
+                sql: apply(fragment(s, nodes), edits),
+                literal: regexp::literal(s, nodes),
+            });
+        }
+        function.render(&values, insensitive, self.table.dialect)
+    }
+
     pub(in crate::select) fn formula_expression(
         &self,
         s: &str,
@@ -543,6 +729,7 @@ impl SelectContext<'_> {
         let mut edits = vec![];
         let mut scope = Scope {
             formula: Some((column, bindings)),
+            clause: "formula",
             ..Default::default()
         };
         self.lower_nodes(s, nodes, model, calls, &mut edits, &mut scope)?;
@@ -589,7 +776,10 @@ impl SelectContext<'_> {
                 self.root,
                 calls,
                 &mut edits,
-                &mut Scope::default(),
+                &mut Scope {
+                    clause: "order_by",
+                    ..Default::default()
+                },
             )
         };
         let result = if let Some(clause) = &order.collection {
@@ -623,6 +813,7 @@ impl SelectContext<'_> {
             &mut edits,
             &mut Scope {
                 join: true,
+                clause: "join",
                 ..Default::default()
             },
         )?;
@@ -643,6 +834,12 @@ impl SelectContext<'_> {
         let nodes = &clause.children;
         let mut scope = Scope {
             keys,
+            clause: match clause.kind {
+                Kind::OrderBy => "order_by",
+                Kind::GroupBy => "group_by",
+                Kind::Having => "having",
+                _ => "where",
+            },
             ..Default::default()
         };
         let role = match clause.kind {
@@ -742,6 +939,7 @@ impl SelectContext<'_> {
                     &mut Scope {
                         aggregate_operand: input.aggregate,
                         steps: input.steps,
+                        clause: "columns",
                         ..Default::default()
                     },
                 )
@@ -775,6 +973,7 @@ impl SelectContext<'_> {
         let mut edits = Vec::new();
         let mut aggregates = BTreeMap::new();
         let mut previous = None;
+        let mut generated = Vec::new();
         for projection in nodes.iter().filter(|n| n.kind != Kind::Comma) {
             if projection.kind != Kind::Projection {
                 return Err(Error::Expression(projection.text(s).into()));
@@ -837,16 +1036,19 @@ impl SelectContext<'_> {
             if let [n] = term {
                 if n.kind == Kind::Bundle {
                     let (path, order, items) = super::bundle_args(s, n)?;
+                    let filter = super::filtered::options(s, n)?;
                     if choice::single_prefix(self.table, self.root, s, &n.children[0]) == Some(path)
                     {
                         return Err(missing_choice_field());
                     }
                     let measures = aggregate_columns(
+                        self.table.dialect,
                         path,
                         s,
                         items,
                         super::MeasureTarget::Projection {
                             order_by: order.clone(),
+                            filter,
                         },
                     )?;
                     let retained = match order {
@@ -899,9 +1101,42 @@ impl SelectContext<'_> {
                     continue;
                 }
             }
-            self.lower_nodes(s, term, self.root, calls, &mut edits, &mut Scope::default())?;
+            let mut scope = Scope {
+                clause: "columns",
+                ..Default::default()
+            };
+            self.lower_nodes(s, term, self.root, calls, &mut edits, &mut scope)?;
             edits.extend(alias_edit);
+            if let Some(name) = self.slice_name(s, term)? {
+                let end = projection.span.end;
+                edits.push((end..end, format!(" AS {}", crate::ident(&name)?)));
+                generated.push((name, text));
+            }
             projection.interpreted();
+        }
+        for (name, text) in generated {
+            let key = crate::casefold::casefold(&name);
+            let conflict = nodes.iter().any(|other| {
+                let other_name = match other.children.as_slice() {
+                    [n] if n.kind == Kind::Wildcard => {
+                        return self.root.all_columns.contains(&name)
+                    }
+                    [.., keyword, label] if keyword.kind == Kind::Alias => {
+                        super::label(label.text(s)).ok()
+                    }
+                    [n] if n.kind == Kind::Reference => {
+                        Some(path_name(n.text(s).trim_start_matches('$')))
+                    }
+                    term => self.slice_name(s, term).ok().flatten(),
+                };
+                other.text(s) != text
+                    && other_name.is_some_and(|n| crate::casefold::casefold(&n) == key)
+            });
+            if conflict {
+                return Err(Error::Query(format!(
+                    "Duplicate generated column '{name}'. Use an explicit AS alias"
+                )));
+            }
         }
         clause.interpreted();
         Ok((

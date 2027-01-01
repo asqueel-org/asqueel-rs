@@ -1,4 +1,4 @@
-//! SELECT-visible parts of model_source.prepare_source().
+//! Prepare the model and its option-owned metadata before resolution.
 use super::{attr, children, members, packages, source_bag};
 use crate::{Dialect, Error};
 use genro_bag::{Bag, BagNode, Value};
@@ -121,6 +121,14 @@ fn system_columns(
     columns: &mut Vec<BagNode>,
     virtuals: &mut Vec<BagNode>,
 ) -> Result<(), Error> {
+    let group = options::group(table).to_owned();
+    let label = attr(spec, "group_name").unwrap_or("System");
+    if !label.is_empty() && !attr(spec, "group").unwrap_or("zzz").is_empty() {
+        table
+            .attrs
+            .entry(format!("group_{group}"))
+            .or_insert_with(|| label.into());
+    }
     for (setting, name, dtype, label) in [
         ("id", "id", "A", "Id"),
         ("ins", "__ins_ts", "DHZ", "Insert date"),
@@ -137,7 +145,20 @@ fn system_columns(
         }) {
             continue;
         }
-        columns.push(add(table, key, name, dtype, label, None, option)?);
+        let mut col = add(table, key, name, dtype, label, None, option)?;
+        use serde_json::json;
+        options::defaults(&mut col, json!({"group":group}));
+        let attrs = match setting {
+            "id" => json!({"readOnly":true}),
+            "ins" => json!({"indexed":true,"onInserting":"setTSNow"}),
+            "upd" => json!({"indexed":true,"onInserting":"setTSNow","onUpdating":"setTSNow"}),
+            "user_ins" => json!({"onInserting":"setCurrentUser"}),
+            "user_upd" => json!({"onInserting":"setCurrentUser","onUpdating":"setCurrentUser"}),
+            "ldel" | "draft" => json!({"indexed":true}),
+            _ => json!({}),
+        };
+        options::defaults(&mut col, attrs);
+        columns.push(col);
         if let Some(field) = match setting {
             "id" => Some("pkey"),
             "ldel" => Some("logicalDeletionField"),
@@ -231,6 +252,11 @@ fn system_columns(
         virtuals.push(node);
     }
 
+    for v in virtuals {
+        v.attrs
+            .entry("group".into())
+            .or_insert_with(|| group.clone().into());
+    }
     Ok(())
 }
 // Type declarations contribute defaults before sysFields and FK inference.

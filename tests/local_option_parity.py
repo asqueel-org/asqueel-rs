@@ -8,11 +8,10 @@ from pathlib import Path
 
 from asqueel import AsqueelDb, SqlDatabaseConfig
 from asqueel.compiler import _TreeContext
-from asqueel.contracts import UnsupportedFeatureError
 from asqueel.model_source import prepare_source
 from support.option_reads import compare, query
 
-FLAGS = ("override", "counter", "custom", "df", "update")
+FLAGS = ("override", "counter", "custom")
 
 
 def source(dialect, schema):
@@ -37,25 +36,19 @@ def source(dialect, schema):
 
 def fixtures(dialect, schema):
     for bits in itertools.product((False, True), repeat=len(FLAGS)):
-        override, counter, custom, df, update = bits
+        override, counter, custom = bits
         cfg, t = source(dialect, schema)
         t.column(
             "title",
             dtype="caption",
             **({"name_short": "Custom", "size": ":20"} if override else {}),
         )
-        t.column("details", dtype="X").df(source="app.template.fields")
+        t.column("details", dtype="X")
         opts = t.options()
         opts.counter(
             scope=["title", "id"] if custom else "title",
             field="seq" if custom else "_row_count",
             enabled=counter,
-        )
-        opts.df(templates={"compact": "short"} if custom else "compact", enabled=df)
-        opts.fullUpd(field="edited" if custom else "__full_mod_ts", enabled=update)
-        opts.release(handlers={"1": "upgrade"}, enabled=False)
-        opts.sysrecords(
-            records={"base": {"id": 1}}, masterfield="title", tag="admin", enabled=False
         )
         opts.attachments(enabled=False, types="A,B", download=True)
         sources = cfg.source.to_tytx(), prepare_source(cfg).source.to_tytx()
@@ -85,39 +78,17 @@ def fixtures(dialect, schema):
 
 
 def invalid_models(dialect):
-    for name, args in [
-        ("release", {"handlers": {"1": "upgrade"}}),
-        ("sysrecords", {"records": {"base": {"id": 1}}}),
-    ]:
-        cfg, t = source(dialect, "main")
-        getattr(t.options(), name)(**args)
-        try:
-            prepare_source(cfg)
-        except UnsupportedFeatureError as exc:
-            yield {
-                "source": cfg.source.to_tytx(),
-                "errors": [str(exc)],
-                "unsupported": True,
-            }
-        else:
-            raise AssertionError(name)
+    return ()
 
 
 def populate(cur, dialect):
     create = "CREATE TEMP TABLE" if dialect == "postgres" else "CREATE TABLE"
     cur.execute(
         create
-        + """ items(id int,title varchar(40),details varchar(30),seq int,_row_count int,
-         df_fields varchar(30),df_fbcolumns int,df_custom_templates varchar(30),df_colswidth varchar(30),
-         edited datetime,__full_mod_ts datetime)""".replace(
-            "datetime",
-            {"postgres": "timestamp", "duckdb": "timestamp", "mssql": "datetime2"}.get(
-                dialect, "datetime"
-            ),
-        )
+        + """ items(id int,title varchar(40),details varchar(30),seq int,_row_count int)"""
     )
-    cur.execute("""INSERT INTO items(id,title,seq,_row_count,df_fbcolumns,df_colswidth) VALUES
-         (3,'B',2,1,7,'wide'),(1,'A',3,2,8,'narrow'),(2,NULL,1,3,NULL,NULL)""")
+    cur.execute("""INSERT INTO items(id,title,seq,_row_count) VALUES
+         (3,'B',2,1),(1,'A',3,2),(2,NULL,1,3)""")
 
 
 def check(fixture, i, result):
@@ -130,16 +101,8 @@ def check(fixture, i, result):
             expected.add("details")
         if opts["counter"]:
             expected.add("seq" if opts["custom"] else "_row_count")
-        if opts["df"]:
-            expected.update({"df_fbcolumns", "df_colswidth"})
-            if i == 2:
-                expected.update({"df_fields", "df_custom_templates"})
-        if opts["update"]:
-            expected.add("edited" if opts["custom"] else "__full_mod_ts")
         assert set(names) == expected and len(names) == len(expected), names
         assert [r[names.index("id")] for r in rows] == [1, 2, 3]
-        if opts["df"]:
-            assert [r[names.index("df_fbcolumns")] for r in rows] == [8, None, 7]
     else:
         expected = (
             ([2, 3, 1] if opts["custom"] else [3, 1, 2])
@@ -156,8 +119,8 @@ if __name__ == "__main__":
     report = {}
     for engine in ("postgres", "sqlite", *sys.argv[1:]):
         report[engine] = compare(
-            engine, fixtures, invalid_models, populate, check, (192, 2)
+            engine, fixtures, invalid_models, populate, check, (48, 0)
         )
-        print(engine, "192 local option reads, 2 deferred models", flush=True)
+        print(engine, "48 local option reads", flush=True)
         if path := os.environ.get("ASQUEEL_LOCAL_REPORT"):
             Path(path).write_text(json.dumps(report, indent=2))

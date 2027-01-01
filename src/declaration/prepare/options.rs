@@ -1,9 +1,12 @@
-//! SELECT-visible option expansion in the same order as model_expansion.py.
+//! Model option expansion in the same order as model_expansion.py.
 mod catalogs;
 mod links;
+mod metadata;
 mod numbering;
 use super::*;
 use crate::declaration::json_data;
+use metadata::{declaration_defaults, index, rel_attrs, require};
+pub(super) use metadata::{defaults, group};
 use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
 
@@ -65,9 +68,26 @@ fn relation(col: &mut BagNode, target: &str, inverse: &str) -> Result<(), Error>
         .iter()
         .find(|n| n.node_tag.as_deref() == Some("relation"))
     {
+        if !inverse.is_empty() && attr(old, "relation_name").is_some_and(|v| v != inverse) {
+            return Err(Error::InvalidModel(format!(
+                "{}: conflicting relation relation_name",
+                col.label
+            )));
+        }
         if attr(old, "related_column").is_some_and(|s| {
             s == target || target.strip_suffix(s).is_some_and(|p| p.ends_with('.'))
         }) {
+            let label = old.label.clone();
+            let rel = col
+                .value
+                .as_bag_mut()
+                .unwrap()
+                .get_node_mut(&label)
+                .unwrap();
+            rel.attrs.insert("related_column".into(), target.into());
+            if !inverse.is_empty() {
+                rel.attrs.insert("relation_name".into(), inverse.into());
+            }
             return Ok(());
         }
         return Err(Error::InvalidModel(format!(
@@ -109,6 +129,10 @@ fn hierarchy(
             "{key}: hierarchical requires id size 22 as primary key, as in legacy"
         )));
     }
+    let grp = group(t).to_owned();
+    if let Some(caption) = attr(h, "caption_field").filter(|c| !c.is_empty()) {
+        defaults(t, json!({"caption_field":caption}));
+    }
     let parent = attr(h, "parent").unwrap_or("parent_id");
     for (name, label, inverse) in [
         (parent, "Parent id", "_children"),
@@ -118,8 +142,27 @@ fn hierarchy(
             continue;
         }
         let mut c = generated(t, name, "A", label, None)?;
-        c.attrs.insert("size".into(), "22".into());
+        require(&mut c, json!({"size":"22"}))?;
         relation(&mut c, &format!("{key}.id"), inverse)?;
+        if inverse == "_children" {
+            defaults(
+                &mut c,
+                json!({"group":"*","onInserting":"hierarchical_before","onUpdating":"hierarchical_before","onUpdated":"hierarchical_after"}),
+            );
+            rel_attrs(
+                &mut c,
+                json!({"deferred":true,"onDelete":"cascade","one_name":"!![en]Parent","many_name":"!![en]Children","one_group":grp,"many_group":grp}),
+            )?;
+        } else {
+            defaults(
+                &mut c,
+                json!({"group":"_","one_group":"*","sql_value":"substr(:hierarchical_pkey,1,22)"}),
+            );
+            rel_attrs(
+                &mut c,
+                json!({"deferred":true,"onDelete":"ignore","one_name":"!![en]Root","many_name":"!![en]Grandchildren","one_group":"*"}),
+            )?;
+        }
         cols.push(c);
     }
     let mut count = generated(t, "child_count", "L", "", Some(Json::Null))?;
@@ -128,6 +171,7 @@ fn hierarchy(
         "select".into(),
         json!({"table":key,"where":format!("${parent}=#THIS.id"),"columns":"COUNT(*)"}).into(),
     );
+    defaults(&mut count, json!({"group":"*"}));
     virt.push(count);
     virt.push(generated(
         t,
@@ -138,6 +182,7 @@ fn hierarchy(
             "length($hierarchical_pkey)-length(replace($hierarchical_pkey,'/',''))+1"
         )),
     )?);
+    defaults(virt.last_mut().unwrap(), json!({"group":"*"}));
     if flag(h, "virtual_roots") {
         cols.push(generated(t, "_virtual_node", "B", "H.Virtual node", None)?);
     }
@@ -171,6 +216,17 @@ fn hierarchy(
             &format!("Hierarchical {name}"),
             None,
         )?);
+        let col = cols.last_mut().unwrap();
+        if *name == "pkey" {
+            require(col, json!({"unique":true}))?;
+            defaults(col, json!({"group":grp}));
+        } else {
+            let unique = items
+                .iter()
+                .any(|i| i["name"] == *name && i["unique"] == true);
+            require(col, json!({"unique":unique}))?;
+            defaults(col, json!({"hierarchical_field_of":name}));
+        }
         let label = if *name == "pkey" {
             String::new()
         } else {
@@ -183,6 +239,7 @@ fn hierarchy(
             &label,
             None,
         )?);
+        defaults(cols.last_mut().unwrap(), json!({"group":grp}));
     }
     let order = if let Some(spec) = counter {
         if spec
@@ -198,6 +255,7 @@ fn hierarchy(
         }
         for n in ["_h_count", "_parent_h_count"] {
             cols.push(generated(t, n, "T", "", None)?);
+            defaults(cols.last_mut().unwrap(), json!({"group":grp}));
         }
         let sql = if names.len() == 1 {
             "$_h_count".into()
@@ -205,6 +263,7 @@ fn hierarchy(
             format!(" COALESCE($_h_count,${}) ", names[0])
         };
         virt.push(generated(t, "_h_sortcol", "A", "", Some(json!(sql)))?);
+        defaults(virt.last_mut().unwrap(), json!({"group":grp}));
         "$_h_sortcol".into()
     } else {
         format!("$hierarchical_{}", names[0])
@@ -214,6 +273,8 @@ fn hierarchy(
 }
 
 pub(super) fn expand(source: &mut Cow<'_, Bag>, dialect: Dialect) -> Result<(), Error> {
+    declaration_defaults(source);
+    metadata::relation_defaults(source)?;
     let Some(db) = source.get_node("db") else {
         return Ok(());
     };
@@ -279,15 +340,7 @@ pub(super) fn expand(source: &mut Cow<'_, Bag>, dialect: Dialect) -> Result<(), 
                 enabled(n)
                     && matches!(
                         n.node_tag.as_deref(),
-                        Some(
-                            "sysFields"
-                                | "fullUpd"
-                                | "df"
-                                | "counter"
-                                | "hierarchical"
-                                | "fullText"
-                                | "embedding"
-                        )
+                        Some("sysFields" | "counter" | "hierarchical" | "fullText" | "embedding")
                     )
             }) {
                 jobs.push((
@@ -298,6 +351,7 @@ pub(super) fn expand(source: &mut Cow<'_, Bag>, dialect: Dialect) -> Result<(), 
             }
         }
     }
+    let mut vector = false;
     for (key, path, original) in jobs {
         let t = source.to_mut().get_node_mut(&path).unwrap();
         let mut cols = vec![];
@@ -305,42 +359,32 @@ pub(super) fn expand(source: &mut Cow<'_, Bag>, dialect: Dialect) -> Result<(), 
         if let Some(spec) = option(&original, "sysFields") {
             system_columns(t, spec, &key, dialect, &mut cols, &mut virt)?;
         }
-        if let Some(upd) = option(&original, "fullUpd") {
-            cols.push(generated(
-                t,
-                attr(upd, "field").unwrap_or("__full_mod_ts"),
-                "DHZ",
-                "Full Update TS",
-                None,
-            )?);
-        }
-        if option(&original, "df").is_some() {
-            for (name, ty) in [
-                ("df_fields", "X"),
-                ("df_fbcolumns", "L"),
-                ("df_custom_templates", "X"),
-                ("df_colswidth", "T"),
-            ] {
-                cols.push(generated(t, name, ty, "", None)?);
-            }
-        }
         let h = option(&original, "hierarchical");
         let counter = option(&original, "counter");
         if let Some(spec) = counter {
             let field = attr(spec, "field").unwrap_or("_row_count");
             cols.push(generated(t, field, "L", "Counter", None)?);
+            defaults(cols.last_mut().unwrap(), json!({"group":group(t)}));
             if h.is_none() {
+                defaults(
+                    cols.last_mut().unwrap(),
+                    json!({"onInserting":"setRowCounter"}),
+                );
                 t.attrs
                     .entry("order_by".into())
                     .or_insert(format!("${field}").into());
             }
         }
         let before_search = (cols.len(), virt.len());
-        search_fields(t, &key, &dbopts, dialect, &mut cols, &mut virt)?;
+        let indexes = search_fields(t, &key, &dbopts, dialect, &mut cols, &mut virt)?;
         let search_columns = cols.split_off(before_search.0);
         let search_formulas = virt.split_off(before_search.1);
         append_generated(t, "columns", search_columns);
         append_generated(t, "virtual_columns", search_formulas);
+        vector |= t.attrs.contains_key("embedding_fields");
+        for (columns, attrs) in indexes {
+            index(t, &columns, attrs)?;
+        }
         if let Some(h) = h {
             hierarchy(t, &key, h, counter, &mut cols, &mut virt)?;
             if let Some(target) = attr(h, "linked_to") {
@@ -355,13 +399,20 @@ pub(super) fn expand(source: &mut Cow<'_, Bag>, dialect: Dialect) -> Result<(), 
                     continue;
                 };
                 let replacement = match col.label.as_str() {
-                    "__record_pointer" if attr(t, "pkey").is_some_and(|pk|
-                        sql.trim() == format!("'{key}.' || ${pk}")) => {
+                    "__record_pointer"
+                        if attr(t, "pkey")
+                            .is_some_and(|pk| sql.trim() == format!("'{key}.' || ${pk}")) =>
+                    {
                         let pk = attr(t, "pkey").unwrap();
                         format!(" N'{key}.' + CAST(${pk} AS nvarchar(max)) ")
                     }
-                    "hlevel" if sql == "length($hierarchical_pkey)-length(replace($hierarchical_pkey,'/',''))+1" =>
-                        "LEN($hierarchical_pkey+'#')-LEN(REPLACE($hierarchical_pkey,'/','')+'#')+1".into(),
+                    "hlevel"
+                        if sql
+                            == "length($hierarchical_pkey)-length(replace($hierarchical_pkey,'/',''))+1" =>
+                    {
+                        "LEN($hierarchical_pkey+'#')-LEN(REPLACE($hierarchical_pkey,'/','')+'#')+1"
+                            .into()
+                    }
                     _ => continue,
                 };
                 col.attrs.insert("sql_formula".into(), replacement.into());
@@ -374,6 +425,14 @@ pub(super) fn expand(source: &mut Cow<'_, Bag>, dialect: Dialect) -> Result<(), 
         if !virt.is_empty() {
             prepend(t, "virtual_columns", virt);
         }
+    }
+    if vector {
+        let db = source.to_mut().get_node_mut("db").unwrap();
+        links::branch(
+            links::branch(db, "extensions", "extensions"),
+            "vector",
+            "extension",
+        );
     }
     if numbering {
         for pkg in packages(source) {
@@ -402,18 +461,18 @@ pub(super) fn expand(source: &mut Cow<'_, Bag>, dialect: Dialect) -> Result<(), 
 }
 // Match embeddings._vector_index before exposing the generated read fields.
 // Index DDL remains the migration layer's responsibility.
-fn validate_vector_index(opt: &BagNode, size: u64) -> Result<(), Error> {
+fn vector_index(opt: &BagNode, size: u64, vector: &str) -> Result<Option<Json>, Error> {
     let Some(indexed) = opt.attrs.get("indexed") else {
-        return Ok(());
+        return Ok(None);
     };
     let mut options = match json_data(indexed) {
-        Some(Json::Bool(false)) => return Ok(()),
+        Some(Json::Bool(false)) => return Ok(None),
         Some(Json::Bool(true)) => serde_json::Map::new(),
         Some(Json::Object(map)) => map,
         _ => {
             return Err(Error::InvalidModel(
                 "embedding indexed expects a boolean or a dictionary".into(),
-            ))
+            ));
         }
     };
     if size > 2000 {
@@ -435,7 +494,7 @@ fn validate_vector_index(opt: &BagNode, size: u64) -> Result<(), Error> {
             _ => {
                 return Err(Error::InvalidModel(format!(
                     "Unsupported {method} embedding index option '{name}'"
-                )))
+                )));
             }
         };
         if !value.as_u64().is_some_and(|n| (low..=high).contains(&n)) {
@@ -450,7 +509,15 @@ fn validate_vector_index(opt: &BagNode, size: u64) -> Result<(), Error> {
             "with_ef_construction must be at least twice with_m".into(),
         ));
     }
-    Ok(())
+    let mut attrs = json!({"method":method,"opclasses":{(vector):"vector_cosine_ops"}});
+    if !options.is_empty() {
+        let storage: serde_json::Map<_, _> = options
+            .into_iter()
+            .map(|(key, value)| (key[5..].to_owned(), json!(value.to_string())))
+            .collect();
+        attrs["with_options"] = Json::Object(storage);
+    }
+    Ok(Some(attrs))
 }
 
 fn search_fields(
@@ -460,7 +527,7 @@ fn search_fields(
     dialect: Dialect,
     cols: &mut Vec<BagNode>,
     virt: &mut Vec<BagNode>,
-) -> Result<(), Error> {
+) -> Result<Vec<(String, Json)>, Error> {
     let opts = members(t, "options");
     let language = db
         .iter()
@@ -468,6 +535,8 @@ fn search_fields(
         .and_then(|o| attr(o, "language"))
         .unwrap_or("simple");
     let mut local = serde_json::Map::new();
+    let mut profiles = serde_json::Map::new();
+    let mut indexes = vec![];
     for opt in opts
         .iter()
         .filter(|o| o.node_tag.as_deref() == Some("fullText") && enabled(o))
@@ -514,14 +583,24 @@ fn search_fields(
         let lang = attr(opt, "language")
             .filter(|s| !s.is_empty())
             .unwrap_or(language);
-        identifier(
-            node(t, field)
-                .and_then(|n| attr(n, "sqlname"))
-                .unwrap_or(field),
-        )?;
+        let source = node(t, field).unwrap();
+        let physical = attr(source, "sqlname").unwrap_or(field);
+        identifier(physical)?;
+        let mut reference = format!("\"{physical}\"");
+        if attr(source, "dtype").is_some_and(|ty| ty != "T")
+            || attr(source, "size").is_some_and(|s| !s.is_empty())
+        {
+            reference = format!("({reference})::text");
+        }
         identifier(&format!("{field}_tsv"))?;
         local.insert(field.into(), lang.into());
-        cols.push(generated(t, &format!("{field}_tsv"), "TSV", "", None)?);
+        let mut tsv = generated(t, &format!("{field}_tsv"), "TSV", "", None)?;
+        require(
+            &mut tsv,
+            json!({"sql_generatedExpression":format!("to_tsvector('{lang}'::regconfig, {reference})")}),
+        )?;
+        defaults(&mut tsv, json!({"indexed":{"method":"gin"}}));
+        cols.push(tsv);
         virt.push(generated(
             t,
             &format!("{field}_rank"),
@@ -577,13 +656,12 @@ fn search_fields(
             )));
         }
         embedding_identifier(attr(t, "pkey").unwrap())?;
-        embedding_identifier(
-            node(t, field)
-                .and_then(|n| attr(n, "sqlname"))
-                .unwrap_or(field),
-        )?;
+        let physical = node(t, field)
+            .and_then(|n| attr(n, "sqlname"))
+            .unwrap_or(field);
+        embedding_identifier(physical)?;
         embedding_identifier(&format!("{field}_emb_stale"))?;
-        validate_vector_index(opt, size)?;
+
         let version = attr(profile, "version").unwrap_or_default();
         let encoded = [kind, model, version]
             .map(|s| serde_json::to_string(s).unwrap())
@@ -603,12 +681,23 @@ fn search_fields(
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
         let vector = format!("{field}_emb");
-        cols.push(generated(t, &format!("{field}_hash"), "T", "", None)?);
+        profiles.insert(field.into(),json!({"emb_type":kind,"model":model,"dimensions":size,"version":version,"signature":signature}));
+        if let Some(attrs) = vector_index(opt, size, &vector)? {
+            indexes.push((vector.clone(), attrs));
+        }
+        let mut hash = generated(t, &format!("{field}_hash"), "T", "", None)?;
+        require(
+            &mut hash,
+            json!({"sql_generatedExpression":format!("md5(\"{physical}\"::text)")}),
+        )?;
+        cols.push(hash);
         let mut col = generated(t, &vector, "VEC", "", None)?;
-        col.attrs.insert("size".into(), size.to_string().into());
+        require(&mut col, json!({"size":size.to_string()}))?;
         cols.push(col);
         cols.push(generated(t, &format!("{vector}_hash"), "T", "", None)?);
-        let sql=format!("(${field} IS NOT NULL AND ${field} <> '' AND (${vector} IS NULL OR ${vector}_hash IS DISTINCT FROM ('{signature}' || ${field}_hash)))");
+        let sql = format!(
+            "(${field} IS NOT NULL AND ${field} <> '' AND (${vector} IS NULL OR ${vector}_hash IS DISTINCT FROM ('{signature}' || ${field}_hash)))"
+        );
         virt.push(generated(
             t,
             &format!("{vector}_stale"),
@@ -617,11 +706,15 @@ fn search_fields(
             Some(json!(sql)),
         )?);
     }
+    if !profiles.is_empty() {
+        t.attrs
+            .insert("embedding_fields".into(), Json::Object(profiles).into());
+    }
     if !local.is_empty() {
         t.attrs
             .insert("fts_local".into(), Json::Object(local).into());
     }
-    Ok(())
+    Ok(indexes)
 }
 fn valid_source(t: &BagNode, name: &str, embedding: bool) -> bool {
     node(t, name).is_some_and(|col| {
@@ -632,3 +725,6 @@ fn valid_source(t: &BagNode, name: &str, embedding: bool) -> bool {
                     && attr(col, "sql_pg_generatedExpression").is_none())
     })
 }
+
+#[cfg(test)]
+mod tests;

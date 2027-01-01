@@ -10,7 +10,11 @@ def plan_column(column):
     assert omitted == {"origin"}, omitted
     data = asdict(column)
     data.pop("origin")
-    assert set(data) == {"name", "source", "dtype", "ui", "encrypted"}
+    expected = {"name", "source", "dtype", "ui", "encrypted"}
+    if column.computed is not None:
+        assert data["computed"]["steps"]
+        expected.add("computed")
+    assert set(data) == expected
     return data
 
 

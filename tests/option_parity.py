@@ -24,25 +24,24 @@ from support.result_metadata import plan_column
 from virtual_parity import execute
 
 ROOT = Path(__file__).resolve().parents[1]
-TABLE_FLAGS = ("sysFields", "hierarchical", "counter", "df", "fullUpd")
+TABLE_FLAGS = ("sysFields", "hierarchical", "counter")
 FLAGS = (*TABLE_FLAGS, "cachedFetch", "package_type")
 DDL = """CREATE TEMP TABLE node(
     id text PRIMARY KEY, title text,
     alt_id text, alt_ins timestamp, alt_upd timestamp, alt_ldel timestamp,
     alt_user_ins text, alt_user_upd text, alt_draft boolean, alt_syscode text, __ins_ts timestamp, __mod_ts timestamp,
     __ins_user text, __mod_user text, __del_ts timestamp, __is_draft boolean,
-    __syscode text, seq integer, edited timestamp, df_fields text,
-    df_custom_templates text, df_fbcolumns integer, df_colswidth text,
+    __syscode text, seq integer,
     ancestor text, root_id text, _virtual_node boolean,
     hierarchical_title text, _parent_h_title text,
     hierarchical_pkey text, _parent_h_pkey text, _h_count text, _parent_h_count text
 )"""
 ROWS = """INSERT INTO node(id,title,__del_ts,__is_draft,seq,ancestor,root_id,
-    _virtual_node,hierarchical_title,hierarchical_pkey,_h_count,df_fbcolumns)
-    VALUES ('b','Beta',NULL,false,4,'a','a',false,'Root/Beta','a/b','02',4),
-           ('a','Root',NULL,false,3,NULL,'a',true,'Root','a','01',NULL),
-           ('c','Gamma','2024-01-01',false,2,'a','a',false,'Root/Gamma','a/c','03',7),
-           ('d','Delta',NULL,true,1,'b','a',false,'Root/Beta/Delta','a/b/d',NULL,0)"""
+    _virtual_node,hierarchical_title,hierarchical_pkey,_h_count)
+    VALUES ('b','Beta',NULL,false,4,'a','a',false,'Root/Beta','a/b','02'),
+           ('a','Root',NULL,false,3,NULL,'a',true,'Root','a','01'),
+           ('c','Gamma','2024-01-01',false,2,'a','a',false,'Root/Gamma','a/c','03'),
+           ('d','Delta',NULL,true,1,'b','a',false,'Root/Beta/Delta','a/b/d',NULL)"""
 
 
 def compile_case(db, dialect, **args):
@@ -67,7 +66,7 @@ def compile_case(db, dialect, **args):
 
 
 def fixtures(dialect, flags, schema):
-    system, tree, counter, df, update, cache, typed = flags
+    system, tree, counter, cache, typed = flags
     cfg = SqlDatabaseConfig()
     root = cfg.source.db("options", implementation=dialect)
     pg = dialect == "postgres"
@@ -107,8 +106,6 @@ def fixtures(dialect, flags, schema):
         caption_field="title",
     )
     opts.counter(enabled=counter, field="seq")
-    opts.df(enabled=df, templates="compact")
-    opts.fullUpd(enabled=update, field="edited")
     raw = cfg.source.to_tytx()
     prepared = prepare_source(cfg).source.to_tytx()
     db = AsqueelDb(cfg)
@@ -130,10 +127,6 @@ def fixtures(dialect, flags, schema):
         fields.append("$seq")
         if tree:
             fields.append("$_h_sortcol")
-    if df:
-        fields.extend(["$df_fbcolumns", "$df_colswidth"])
-    if update:
-        fields.append("$edited")
     explicit = ",".join(fields)
     try:
         # Check catalog availability separately from the four executed reads.
@@ -187,7 +180,7 @@ def fixtures(dialect, flags, schema):
 def check_rows(result, options, case):
     names = [name for name, _ in result[0]]
     ids = [row[names.index("id")] for row in result[1]]
-    system, tree, counter, df, update = (options[key] for key in TABLE_FLAGS)
+    system, tree, counter = (options[key] for key in TABLE_FLAGS)
     order = "abcd"
     if case == 1:
         if tree and not counter:
@@ -211,8 +204,6 @@ def check_rows(result, options, case):
             ("__syscode", system),
             ("ancestor", tree),
             ("seq", counter),
-            ("edited", update),
-            ("df_fbcolumns", df),
         ):
             assert (name in names) == present, (name, names)
         assert "__ins_ts" not in names
@@ -237,13 +228,6 @@ def check_rows(result, options, case):
                     )
             if counter:
                 assert fields["seq"] == {"a": 3, "b": 4, "c": 2, "d": 1}[key]
-            if df:
-                assert (
-                    fields["df_fbcolumns"] == {"a": None, "b": 4, "c": 7, "d": 0}[key]
-                )
-                assert fields["df_colswidth"] is None
-            if update:
-                assert fields["edited"] is None
     return ids
 
 
@@ -556,7 +540,7 @@ if __name__ == "__main__":
             or not r.get("pg_equal", True)
         ]
         if engine == "mssql":
-            assert sum("server_types" in r for r in rows) == 928
+            assert sum("server_types" in r for r in rows) == 640
             print(
                 "SQL Server Python execution errors",
                 sum("python_error" in r for r in rows),

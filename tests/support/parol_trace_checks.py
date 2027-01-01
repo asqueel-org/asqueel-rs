@@ -331,7 +331,6 @@ with tempfile.TemporaryDirectory() as tmp:
         "Terms",
         "Options",
         "Measure",
-        "Value",
         "Pivot",
         "Dimension",
         "Part",

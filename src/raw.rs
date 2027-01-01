@@ -17,7 +17,11 @@ pub struct PostgresMetadata {
     pub text: Vec<String>,
 }
 
+pub(crate) mod reuse;
+use reuse::{Plans, Shape, Template};
+
 pub struct RawCompiler {
+    plans: Plans,
     source: std::sync::Arc<Bag>,
     application: Option<crate::ApplicationInputs>,
     tables: BTreeMap<String, Table>,
@@ -32,6 +36,9 @@ const OPTIONS: &[&str] = &[
     "limit",
     "offset",
     "group_by",
+    "rollup",
+    "cube",
+    "grouping_sets",
     "having",
     "distinct",
     "bagFields",
@@ -196,6 +203,7 @@ impl RawCompiler {
             true,
         )
         .map_err(|e| Error::InvalidModel(e.to_string()))?;
+        crate::declaration::validate_source(&source).map_err(Error::InvalidModel)?;
         let dialect = match crate::source_dialect(&source)?.0 {
             Dialect::Postgres => "postgres",
             Dialect::Sqlite => "sqlite",
@@ -204,6 +212,7 @@ impl RawCompiler {
             Dialect::Mssql => "mssql",
         };
         Ok(Self {
+            plans: Plans::default(),
             source: source.into(),
             application: None,
             tables: BTreeMap::new(),
@@ -255,7 +264,8 @@ impl RawCompiler {
                     match self.tables.entry(table.clone()) {
                         std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                         std::collections::btree_map::Entry::Vacant(e) => {
-                            let mut t = Table::from_source(&self.source, e.key())?.into_raw_sql();
+                            let mut t =
+                                Table::from_checked_source(&self.source, e.key())?.into_raw_sql();
                             if let Some(edits) = self.source.get_node("db").and_then(|db| {
                                 crate::declaration::attr(db, "_asql_live_conditions")
                             }) {
@@ -337,29 +347,98 @@ impl RawCompiler {
 
     /// Prepare a query for the native Rust driver.
     pub fn query(&mut self, request: Value) -> Result<CompiledQuery, Error> {
-        let (q, count) = self.resolve(request)?;
-        if count {
-            q.count()
-        } else {
-            q.compiled()
+        let shape = Shape::new(&request, true);
+        if let Some(Template::Native(p)) = shape.as_ref().and_then(|k| self.plans.get(k)) {
+            return p.prepare_arguments(crate::source_dialect(&self.source)?.0, None);
         }
+        let (q, count) = self.resolve(request)?;
+        let p = q.read_plan(count)?;
+        let saved = shape
+            .filter(|key| key.admits(&p))
+            .map(|k| (k, Template::Native(Box::new(p.clone()))));
+        let result = q.prepare_read(p, count)?.0;
+        if let Some((key, template)) = saved {
+            self.plans.put(key, template)
+        }
+        Ok(result)
+    }
+
+    /// Reused plans on this immutable model handle. Rows are never cached.
+    pub fn plan_hits(&self) -> u64 {
+        self.plans.hits
     }
 
     /// Return a named plan for adapter preparation in the embedding language.
     pub fn compile(&mut self, request: Value) -> Result<Value, Error> {
-        // A trusted host supplies lifecycle data separately from user query options.
-        if let Some(record) = request.get("record_plan") {
-            if self.dialect != "sqlite" || request.as_object().unwrap().len() != 1 {
+        let mut shape = Shape::new(&request, false);
+        if let Some(Template::Wire(out)) = shape.as_ref().and_then(|k| self.plans.get(k)) {
+            return Ok(out);
+        }
+        let output = self.compile_inner(request, &mut shape)?;
+        if let Some(key) = shape.filter(|_| output.get("sql").is_some()) {
+            self.plans.put(key, Template::Wire(output.clone()));
+        }
+        Ok(output)
+    }
+
+    fn compile_inner(&mut self, request: Value, shape: &mut Option<Shape>) -> Result<Value, Error> {
+        if let Some(args) = request.get("embedding_task") {
+            if self.dialect != "postgres" || request.as_object().unwrap().len() != 1 {
                 return Err(Error::Query(
-                    "Expected an isolated SQLite record plan".into(),
+                    "Expected an isolated PostgreSQL embedding task".into(),
                 ));
             }
-            return crate::record_plan::compile(record.clone());
+            let table = Table::from_source(
+                &self.source,
+                args["table"]
+                    .as_str()
+                    .ok_or_else(|| Error::Query("Missing table".into()))?,
+            )?;
+            let result = table.embedding_task(args)?;
+            return Ok(json!({"embedding_task":result}));
+        }
+        // A trusted host supplies lifecycle data separately from user query options.
+        if let Some(record) = request.get("record_plan") {
+            if !matches!(self.dialect, "sqlite" | "postgres")
+                || request.as_object().unwrap().len() != 1
+            {
+                return Err(Error::Query(
+                    "Expected an isolated SQLite or PostgreSQL record plan".into(),
+                ));
+            }
+            let mut payload = record.clone();
+            let selection = payload.as_object_mut().and_then(|o| o.remove("selection"));
+            let dialect = crate::source_dialect(&self.source)?.0;
+            let mut out = if let Some(request) = selection {
+                let (query, count) = self.resolve(request)?;
+                if count {
+                    return Err(Error::Query("Expected selected keys".into()));
+                }
+                crate::record_plan::compile_selected(
+                    payload,
+                    Some(query.selection_keys()?),
+                    dialect,
+                )?
+            } else {
+                crate::record_plan::compile(payload, dialect)?
+            };
+            if self.dialect == "postgres"
+                && record["operation"] == "delete"
+                && record.get("selection").is_none()
+            {
+                out["sql"] = json!(format!(
+                    "{} RETURNING 1",
+                    out["sql"].as_str().expect("record SQL")
+                ));
+            }
+            out["dialect"] = json!(self.dialect);
+            return Ok(out);
         }
         if let Some(inputs) = request.get("application_inputs") {
             let mut req = request.clone();
             req.as_object_mut().unwrap().remove("application_inputs");
             let mut isolated = Self {
+                plans: Plans::default(),
                 source: self.source.clone(),
                 tables: BTreeMap::new(),
                 dialect: self.dialect,
@@ -368,7 +447,7 @@ impl RawCompiler {
                         .map_err(|e| Error::InvalidModel(e.to_string()))?,
                 ),
             };
-            return match isolated.compile(req) {
+            return match isolated.compile_inner(req, shape) {
                 Err(Error::MissingModelInput {
                     table,
                     method,
@@ -383,8 +462,28 @@ impl RawCompiler {
                 result => result,
             };
         }
+        let mut request = request;
+        let description = request
+            .as_object_mut()
+            .and_then(|o| o.remove("describe_language"));
         let (query, count) = self.resolve(request)?;
+        if let Some(language) = description {
+            if count {
+                return Err(Error::Query("Expected a query to describe".into()));
+            }
+            let d = query.describe(
+                language
+                    .as_str()
+                    .ok_or_else(|| Error::Query("Expected a language".into()))?,
+            )?;
+            return Ok(
+                json!({"description":{"text":d.text,"complete":d.complete,"diagnostics":d.diagnostics}}),
+            );
+        }
         let p = query.read_plan(count)?;
+        if shape.as_ref().is_some_and(|k| !k.admits(&p)) {
+            *shape = None;
+        }
         let origins = query.cache_origins(&p.columns);
         let scopes = p
             .scoped
@@ -434,6 +533,7 @@ impl RawCompiler {
         }
         let (dialect, schema) = crate::source_dialect(&self.source)?;
         let prepared = declaration::prepare(&self.source, dialect)?;
+        declaration::validate_prepared(prepared.as_ref()).map_err(Error::InvalidModel)?;
         let mut keys = BTreeMap::new();
         for pkg in declaration::packages(prepared.as_ref()) {
             for table in declaration::members(pkg, "tables") {

@@ -18,7 +18,7 @@ fn build_uses_canonical_grammar() {
     if canonical.exists() {
         assert_eq!(SOURCE, std::fs::read_to_string(canonical).unwrap());
     }
-    assert_eq!(SOURCE.lines().filter(|l| l.contains("::=")).count(), 57);
+    assert_eq!(SOURCE.lines().filter(|l| l.contains("::=")).count(), 63);
     assert_eq!(
         generated.grammar,
         convert::generate(SOURCE).unwrap().grammar

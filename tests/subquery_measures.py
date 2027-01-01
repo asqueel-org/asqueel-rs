@@ -26,7 +26,7 @@ GOOD = {
         [(1, 54), (2, None), (3, None)],
     ),
     "modifiers": (
-        "$id,@sales.aggregate(sum(ALL $amount AS total, DISTINCT $amount AS unique_sum, $amount * 2 AS doubled)),@sales.count(DISTINCT $amount) AS n",
+        "$id,@sales.aggregate(sum(ALL $amount) AS total, sum(DISTINCT $amount) AS unique_sum, sum($amount * 2) AS doubled),@sales.count(DISTINCT $amount) AS n",
         [(1, 18, 11, 36, 2), (2, None, None, None, 0), (3, None, None, None, 0)],
     ),
     "pivot": (

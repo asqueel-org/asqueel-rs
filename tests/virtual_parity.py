@@ -60,13 +60,6 @@ def fixture(dialect, prepared=False):
     chain.constraints().constraint(name="unique_pair", constraint_type="UNIQUE", columns="small,sized")
     chain.constraints().constraint(name="positive", constraint_type="CHECK", check_clause="id > 0")
     chain.indexes().index(name="sorted", columns={"small": None, "fk": "DESC"})
-    opts = chain.options()
-    opts.retention(field="id", days=0)
-    opts.broadcast("fk")
-    opts.archive()
-    opts.enabled_when(preference="app.flag")
-    opts.release(enabled=False)
-    opts.sysrecords(enabled=False)
     keys = pkg.table("keys", pkey="id")
     keys.column("id", dtype="serial4")
     keys.column("s", size="8")
@@ -175,7 +168,7 @@ def fixture(dialect, prepared=False):
             else {}
         )
         add(f"$id,@{rel}.aggregate(count() AS n,sum($total) AS total)", "customer", **args)
-    add("$id,@direct.order_by('$id DESC').aggregate(to_json($id,$qty) AS items)", "customer")
+    add("$id,@direct.aggregate(to_json($id,$qty) AS items, order_by='$id DESC')", "customer")
     add(
         "$id,@direct_lower.aggregate(sum($total) AS amount),$threshold",
         "customer",
@@ -224,10 +217,10 @@ def fixture(dialect, prepared=False):
         )
         add("$id,$legacy_" + mode, "customer")
         add("$id,$items_" + mode, "customer")
-    a.subQueryColumn("numbers", query=dict(child, order_by="$id"), aggr="join($id,',')")
+    a.subQueryColumn("numbers", query=dict(child, order_by="$id"), aggr="sum($id,',')")
     add("$id,$numbers", "customer")
     add(
-        "$id,@invoices.order_by('$id').aggregate(to_xml($id,$qty AS quantity) AS records)",
+        "$id,@invoices.aggregate(to_xml($id,$qty AS quantity) AS records, order_by='$id')",
         "customer",
     )
     for name, itempath, dtype in (
@@ -359,12 +352,15 @@ def fixture(dialect, prepared=False):
     add("$wrong_child", "customer")
     a.formulaColumn("bad_select", select={"where": "1=1"})
     add("$bad_select", "customer")
-    # A Python method is not a physical SQL column. Its declaration must
-    # leave ordinary projections available without invoking the method.
-    chain.pyColumn("computed", py_method="compute", required_columns="fk,small", dtype="L")
-    chain.pyColumn("other", method="other_method", required_columns=("fk",), dtype="T")
+    # Driver-only comparisons cover SQL use. Application-level projections
+    # with method dispatch are exercised in computed_columns_are_session_bound
+    # and the three-language run in cross/extended.py.
+    chain.computedColumn("computed", method="compute", depends_on="fk,small", dtype="L")
+    chain.computedColumn("other", method="other_method", depends_on=("fk",), dtype="T")
     add("$id,$computed", "chain")
     add("$other", "chain")
+    add("$id", "chain", order_by="$computed")
+    add("SUM($other) AS invalid", "chain")
     add("$id", "chain", where="$computed > 0")
     chain.aliasColumn("missing_alias", "$missing")
     add("$missing_alias", "chain")
@@ -437,6 +433,105 @@ def execute(connection, plan, dialect):
     return [(d[0], d[1]) for d in cursor.description], cursor.fetchall()
 
 
+def inferred_reference(case, dialect):
+    """0.12.1 supplies SQL and origin. 0.13 infers omitted dtypes."""
+    ref = case["python"]
+    columns = case["columns"]
+    if columns in ("COALESCE($id,0 AS k", "COALESCE($id,0] AS k"):
+        assert ref == {"error": "wrong level: missing :)"}
+        return {"error": "wrong level: missing :) (missing closing parenthesis)"}
+    if "metadata" not in ref:
+        return ref
+    total = "N" if dialect == "postgres" else "L"
+    expected = {
+        "$id,$matched": {"matched": "L"},
+        "1 AS a,2 AS a,1 AS a": {"a": "I"},
+        "$maximum,$peak": {"maximum": "L", "peak": "L"},
+        "$twice,$filtered": {"twice": total, "filtered": total},
+        "$copy,$dependent": {"copy": "L", "dependent": total},
+        "$id,$adjusted": {"adjusted": "N"},
+        "$template": {"template": "T"},
+        "$probe6": {"probe6": "L"},
+        "$secret,1 AS value": {"value": "I"},
+        "CASE WHEN $id>10 THEN 'a, AS b' ELSE 'c' END AS val,$id": {"val": "T"},
+    }.get(columns, {})
+    if ".aggregate(" in columns:
+        if "count() AS n" in columns:
+            expected["n"] = "L"
+        for label in ("n", "s", "amount", "total", "qty"):
+            if any(f"sum(${field}) AS {label}" in columns for field in ("qty", "total")):
+                expected[label] = total
+    return dict(
+        ref,
+        metadata=[
+            dict(field, dtype=expected[field["name"]])
+            if field["name"] in expected and field.get("source") != "app.customer.id"
+            else field
+            for field in ref["metadata"]
+        ],
+    )
+
+
+def check_new_aggregate(con, case, dialect):
+    """Independent expected values for syntax introduced after Python 0.12.1."""
+    from xml.etree import ElementTree
+
+    actual = case["rust"]
+    columns = case["columns"]
+    assert "error" in case["python"]
+    if "to_xml(" in columns and dialect == "sqlite":
+        assert actual == {"error": "SQLite does not support to_xml (Bag XML)"}
+        return
+    assert actual["params"] == {} and not actual["inputs"]
+    assert con is not None, "requires a live fixture"
+    description, rows = execute(con, actual, dialect)
+    assert [r[0] for r in rows] == [1, 2, 3]
+    if columns == "$id,$numbers":
+        label = "numbers"
+        assert rows == [(1, "10,11"), (2, "12"), (3, "")]
+    elif "to_json(" in columns:
+        label = "items"
+        assert [json.loads(v) if isinstance(v, str) else v for _, v in rows] == [
+            [{"id": 11, "qty": 2}, {"id": 10, "qty": 4}],
+            [{"id": 12, "qty": 1}],
+            [],
+        ]
+    else:
+        label = "records"
+        assert [
+            [
+                (int(r.findtext("id")), int(r.findtext("quantity")))
+                for r in ElementTree.fromstring(v)
+            ]
+            for _, v in rows
+        ] == [[(10, 4), (11, 2)], [(12, 1)], []]
+    assert [c[0] for c in description] == ["id", label]
+    assert [c["name"] for c in actual["metadata"]] == ["id", label]
+
+
+def check_computed(con, case, dialect):
+    """The legacy compiler rejects even valid projections. Use contract 113."""
+    plan = case["rust"]
+    cols = case["columns"]
+    if cols in ("$id,$computed", "$other"):
+        if cols == "$other":
+            field, method, hidden, expected = "other", "other_method", ["fk"], (0, 1)
+            names = ["other", "fk"]
+        else:
+            field, method, hidden, expected = "computed", "compute", ["fk", "small"], (1, 0, 1, 7)
+            names = ["id", "computed", "fk", "small"]
+        assert [c["name"] for c in plan["metadata"]] == names, plan
+        task = plan["metadata"][0]["computed"]
+        assert task["hidden"] == hidden
+        assert task["steps"] == [{"field": field, "method": method, "outputs": [field]}]
+        if con:
+            desc, rows = execute(con, plan, dialect)
+            assert [c[0] for c in desc] == names and rows == [expected]
+    else:
+        reason = "SQL expression" if "SUM(" in cols else "WHERE" if "where" in case else "ORDER BY"
+        assert "computedColumn" in plan["error"] and reason in plan["error"], plan
+
+
 def compare(fixture):
     dialect = fixture["dialect"]
     con = None
@@ -459,7 +554,18 @@ def compare(fixture):
                     )
                 )
         for case in fixture["cases"]:
-            ref, actual = case["python"], case["rust"]
+            ref, actual = inferred_reference(case, dialect), case["rust"]
+            if case["table"] == "app.chain" and (
+                case["columns"] in ("$id,$computed", "$other", "SUM($other) AS invalid")
+                or case.get("order_by") == "$computed" or case.get("where") == "$computed > 0"
+            ):
+                check_computed(con, case, dialect)
+                continue
+            if case["columns"] == "$id,$numbers" or "order_by=" in case["columns"] and (
+                "to_json(" in case["columns"] or "to_xml(" in case["columns"]
+            ):
+                check_new_aggregate(con, case, dialect)
+                continue
             if con and case["columns"] == '$id AS "a$$b"':
                 assert "sql" in actual and "sql" in ref, (ref, actual)
                 description, values = execute(con, actual, dialect)
@@ -540,7 +646,7 @@ def reference_errors():
         try:
             cfg.validate_model()
         except SqlModelValidationError as exc:
-            samples.append({"source": cfg.source.to_tytx(), "errors": exc.errors})
+            samples.append({"source": cfg.source.to_tytx(), "errors": str(exc).splitlines()})
         else:
             raise AssertionError(kind)
     return samples

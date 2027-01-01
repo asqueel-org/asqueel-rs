@@ -45,7 +45,7 @@ pub(super) fn catalog<'a>(
 }
 
 pub(super) fn cache(source: &mut Bag) -> Result<(), Error> {
-    catalog(
+    let cache = catalog(
         source,
         "_asql_cached_fetch",
         "id",
@@ -65,6 +65,10 @@ pub(super) fn cache(source: &mut Bag) -> Result<(), Error> {
             ("projection", "T"),
         ],
     )?;
+    defaults(
+        branch(branch(cache, "columns", "columns"), "owner", "column"),
+        json!({"indexed":true}),
+    );
     Ok(())
 }
 
@@ -72,14 +76,6 @@ pub(super) fn declare(source: &mut Cow<'_, Bag>, dialect: Dialect) -> Result<(),
     let mut parents = vec![];
     for pkg in packages(source) {
         for t in members(pkg, "tables") {
-            for spec in members(t, "options").iter().filter(|o| enabled(o)) {
-                if let Some(name @ ("sysrecords" | "release")) = spec.node_tag.as_deref() {
-                    return Err(Error::UnsupportedFeature(format!(
-                        "db.packages.{}.tables.{}.options.{name}: {name} is deferred; no expansion in this release",
-                        pkg.label,t.label
-                    )));
-                }
-            }
             if option(t, "attachments").is_some() {
                 parents.push((pkg.label.clone(), t.label.clone()));
             }
@@ -100,12 +96,19 @@ pub(super) fn declare(source: &mut Cow<'_, Bag>, dialect: Dialect) -> Result<(),
         let key = format!("{name}_atc");
         let parent = table(source, &format!("{pkg}.{name}"))?;
         expanded &= attr(parent, "atc_attachmenttable") == Some(format!("{pkg}.{key}").as_str());
+        source
+            .to_mut()
+            .get_node_mut(&format!("db.packages.{pkg}.tables.{name}"))
+            .unwrap()
+            .attrs
+            .insert("atc_attachmenttable".into(), format!("{pkg}.{key}").into());
         let tables = source
             .to_mut()
             .get_node_mut(&format!("db.packages.{pkg}.tables"))
             .unwrap();
         let child = branch(tables, &key, "table");
         expanded &= flag(child, "atc_link");
+        child.attrs.insert("atc_link".into(), true.into());
         if attr(child, "pkey").is_some_and(|k| k != "id") {
             return Err(Error::InvalidModel(format!(
                 "{pkg}.{key}: attachments requires primary key id"
@@ -190,6 +193,12 @@ pub(super) fn declare(source: &mut Cow<'_, Bag>, dialect: Dialect) -> Result<(),
         }
     }
     let files = catalog(source.to_mut(), "attachment_file", "id", &fields)?;
+    let cols = files
+        .value
+        .as_bag_mut()
+        .unwrap()
+        .pop_node("columns")
+        .unwrap();
     branch(
         branch(files, "options", "options"),
         "sysFields",
@@ -197,6 +206,28 @@ pub(super) fn declare(source: &mut Cow<'_, Bag>, dialect: Dialect) -> Result<(),
     )
     .attrs
     .insert("ldel".into(), false.into());
+    files.value.as_bag_mut().unwrap().append_node(cols);
+    let columns = branch(files, "columns", "columns");
+    for (name, attrs) in [
+        ("external_url", json!({"unmodifiable":true})),
+        ("last_attempt", json!({"readOnly":true})),
+        ("filepath", json!({"unique":true,"unmodifiable":true})),
+        (
+            "is_foreign_document",
+            json!({"notnull":true,"unmodifiable":true,"sql_default":"true"}),
+        ),
+        (
+            "ref_count",
+            json!({"notnull":true,"readOnly":true,"sql_default":"0"}),
+        ),
+        ("orphan_since", json!({"readOnly":true,"indexed":true})),
+        (
+            "deleting",
+            json!({"notnull":true,"readOnly":true,"sql_default":"false"}),
+        ),
+    ] {
+        require(branch(columns, name, "column"), attrs)?;
+    }
     Ok(())
 }
 
@@ -234,6 +265,10 @@ pub(super) fn expand(source: &Bag, extra: &mut Contributions) -> Result<(), Erro
                 let cols = extra.entry(key.clone()).or_default();
                 let mut master = reference(child, t, "maintable_id", &owner, "atc_attachments")?;
                 master.attrs.insert("notnull".into(), true.into());
+                rel_attrs(
+                    &mut master,
+                    json!({"onDuplicate":false,"onDelete_sql":"cascade","onUpdate_sql":"cascade","onDelete":"cascade","deferred":true}),
+                )?;
                 cols.push(master);
                 let mut file = generated(child, "file_id", "A", "", None)?;
                 file.attrs.insert("size".into(), "22".into());
@@ -243,6 +278,10 @@ pub(super) fn expand(source: &Bag, extra: &mut Contributions) -> Result<(), Erro
                     &mut file,
                     "_asql_.attachment_file.id",
                     &format!("{}_links", key.replace('.', "_")),
+                )?;
+                rel_attrs(
+                    &mut file,
+                    json!({"onDelete_sql":"restrict","onUpdate_sql":"restrict","deferred":false}),
                 )?;
                 cols.push(file);
                 cols.push(generated(child, "description", "T", "", None)?);
@@ -297,6 +336,10 @@ pub(super) fn expand(source: &Bag, extra: &mut Contributions) -> Result<(), Erro
                 "Rel.Idx",
                 None,
             )?);
+            defaults(
+                extra.get_mut(&owner).unwrap().last_mut().unwrap(),
+                json!({"group":group(t),"onInserting":"setRelidx"}),
+            );
             let mut count = generated(
                 xtd,
                 &format!("{}_relidx", owner.replace('.', "_")),

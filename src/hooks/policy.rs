@@ -174,7 +174,17 @@ pub(super) fn check_changes(
             if protected(col) && !equal {
                 return Err(WriteError::Model(format!("{name}.{field} is unmodifiable")));
             }
-        } else if col.attrs.get("readOnly") == Some(&true.into()) {
+        } else if col.attrs.get("readOnly") == Some(&true.into())
+            && !(field == "id"
+                && crate::declaration::attr(table, "pkey") == Some("id")
+                && crate::declaration::members(table, "options")
+                    .iter()
+                    .any(|o| {
+                        o.label == "sysFields"
+                            && o.attrs.get("enabled") != Some(&false.into())
+                            && o.attrs.get("id") != Some(&false.into())
+                    }))
+        {
             return Err(WriteError::Model(format!("{name}.{field} is read-only")));
         }
     }

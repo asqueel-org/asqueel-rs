@@ -16,20 +16,20 @@ PREFIX = "measure_" + "x" * 52
 BASE = PREFIX + "ab"
 RESERVED = PREFIX + "_01"
 CASES = {
-    "inner": (f"sum($amount AS {RESERVED})", [RESERVED], [(17,), (None,), (None,)]),
+    "later": (f"count() AS n,sum($amount) AS {RESERVED}", ["n", RESERVED], [(4, 17), (1, None), (0, None)]),
     "outer": (f"sum($amount) AS {RESERVED}", [RESERVED], [(17,), (None,), (None,)]),
     "pivot": (
         f"count() AS {BASE},pivot=($qty,[2,0])",
         [PREFIX + "_02", RESERVED],
         [(2, 0), (0, 1), (0, 0)],
     ),
-    "inner_pivot": (
-        f"sum($amount AS {BASE}),pivot=($qty,[2,0])",
+    "sum_pivot": (
+        f"sum($amount) AS {BASE},pivot=($qty,[2,0])",
         [PREFIX + "_02", RESERVED],
         [(12, None), (None, None), (None, None)],
     ),
     "collision": (
-        (f"sum($amount AS {RESERVED})", f"count() AS {BASE},pivot=($qty,[2,0])"),
+        (f"sum($amount) AS {RESERVED}", f"count() AS {BASE},pivot=($qty,[2,0])"),
         [RESERVED, PREFIX + "_03", PREFIX + "_02"],
         [(17, 2, 0), (None, 0, 1), (None, 0, 0)],
     ),
@@ -42,7 +42,7 @@ CASES = {
     "sigma": ("count() AS units,pivot=($tag,['ΟΣ','οσ'])", None, None),
     "ligature": ("count() AS units,pivot=($tag,['ﬃ','FFI'])", None, None),
     "explicit_conflict": (
-        ("count() AS units,pivot=($tag,['ß'])", "sum($amount AS units_ss)"),
+        ("count() AS units,pivot=($tag,['ß'])", "sum($amount) AS units_ss"),
         None,
         None,
     ),
@@ -57,7 +57,7 @@ CASES = {
         [(1, 0), (0, 1), (0, 0)],
     ),
     "mixed": (
-        "sum($amount AS Total,$qty AS Units)",
+        "sum($amount) AS Total,sum($qty) AS Units",
         ["Total", "Units"],
         [(17, 3), (None, 0), (None, None)],
     ),

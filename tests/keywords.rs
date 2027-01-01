@@ -205,7 +205,7 @@ fn invoice_table_order_and_join_bindings_work_in_the_native_builder(
                         INSERT INTO customers VALUES (1), (2);
                         INSERT INTO bills VALUES (1, 1), (2, 1);",
     )?;
-    let columns = "@invoices.aggregate(join($id, :sep) AS ids)";
+    let columns = "@invoices.aggregate(sum($id, :sep) AS ids)";
     let plan =
         customers.query(kw! {columns: columns, sqlparams: kw! {sep: ":"}, order_by: "$id"})?;
     assert_eq!(
@@ -223,7 +223,7 @@ fn invoice_table_order_and_join_bindings_work_in_the_native_builder(
         "?"
     );
     let raw = customers.into_raw_sql();
-    let ordered = "@invoices.order_by('$id').aggregate(join($id, :sep) AS ids)";
+    let ordered = "@invoices.aggregate(sum($id, :sep) AS ids, order_by='$id')";
     let plan = raw.query(kw! {columns: ordered, sqlparams: kw! {sep: ":"}, order_by: "$id"})?;
     assert_eq!(
         plan.query_sqlite(&conn, |r| r.get::<_, String>(0))?,

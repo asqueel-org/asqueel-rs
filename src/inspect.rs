@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 mod asql_grammar;
-#[path = "sql_lexer.rs"]
-mod sql_parameters;
+mod sql_lexer;
+use sql_lexer as sql_parameters;
 use sql_parameters::word;
 
 // The standalone inspector has no model layer. Match the model's ASCII identifiers.
@@ -60,14 +60,14 @@ fn tree(s: &str, nodes: &[asql_grammar::Node]) -> Bag {
                 | Kind::ChoiceOption
                 | Kind::Item
                 | Kind::Measure
-                | Kind::Value
                 | Kind::Pivot
                 | Kind::Dimension
                 | Kind::Part
                 | Kind::Domain
                 | Kind::Integers
                 | Kind::Integer
-                | Kind::Labels => entries(&node.children, out),
+                | Kind::Interval
+                | Kind::Labels =>entries(&node.children, out),
                 _ => out.push(node),
             }
         }
@@ -96,10 +96,13 @@ fn tree(s: &str, nodes: &[asql_grammar::Node]) -> Bag {
         let ordering = n
             .children
             .iter()
+            .filter(|_| n.kind == asql_grammar::Kind::Bundle)
+            .filter(|child| child.kind == asql_grammar::Kind::Group)
+            .flat_map(|items| &items.children)
+            .flat_map(|item| &item.children)
             .find(|child| child.kind == asql_grammar::Kind::Ordering);
         if let Some(o) = ordering
-            .and_then(|order| order.children.get(1))
-            .and_then(|group| group.children.first())
+            .and_then(|order| order.children.last())
             .filter(|literal| literal.kind == asql_grammar::Kind::OrderingGroup)
             .map(|literal| &literal.span)
         {

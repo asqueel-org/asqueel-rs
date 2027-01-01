@@ -15,7 +15,8 @@ from asqueel.contracts import UnsupportedFeatureError
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT.parent / "asqueel"))
-from tests.option_tables_support import migrated_db
+# Re-exported for where_parity and port_review after locating the sibling checkout.
+from tests.option_tables_support import migrated_db  # noqa: E402
 
 BUYER = "@invoice_id.@customer_id.name"
 PAYER = "@invoice_id.@payer_id.name"
@@ -108,7 +109,15 @@ def run(db, tmp):
     declare(pkg)
     cases = []
 
-    def case(name, fields, order, joins, predicate=None, params=None, table="app.line"):
+    def case(name, fields, order, joins, predicate=None, params=None, table="app.line", *, oracle=None):
+        # Python 0.12 cannot express the new ordered string bundles. For those
+        # only, keep independent expected rows, parameter and join assertions.
+        if oracle is not None:
+            labels, values = oracle
+            rows = [dict(zip(labels, row, strict=True)) for row in values]
+            cases.append(dict(name=name, table=table, columns=fields, order_by=order,
+                              predicate=predicate, params=params or {}, joins=joins, rows=rows))
+            return
         options = dict(columns=fields, order_by=order, where=predicate, sqlparams=params or {})
         plan = reference.plan_select(table, **options)
         assert dict(plan.params) == (params or {})
@@ -168,7 +177,7 @@ def run(db, tmp):
                     "$id", 0, "$id = :customer", {"customer": key}, table="app.customer")
         assert rows == [{"id": key, "total": total}]
     case("formula and related field in independent child scopes",
-         "$id, @invoices.aggregate(sum($double_amount AS doubled, @customer_id.id AS owners))",
+         "$id, @invoices.aggregate(sum($double_amount) AS doubled, sum(@customer_id.id) AS owners)",
          "$id", 1, table="app.customer")
     case("last sum with the same result name wins", "$id, @invoices.aggregate(sum(id) AS n, sum(amount) AS n)",
          "$id", 0, table="app.customer")
@@ -176,13 +185,11 @@ def run(db, tmp):
          "$id, @customer_id.@invoices.aggregate(sum($amount) AS total)",
          "@customer_id.name, $id", 1, table="app.invoice")
 
-    peers = case("ordered bundle after a nullable scalar prefix",
-                 "$id, @customer_id.@invoices.order_by('$id DESC').aggregate("
-                 "join($id, :sep) AS ids, count() AS n)",
-                 "$id", 1, params={"sep": "|"}, table="app.invoice")
-    assert [(r["id"], r["ids"], r["n"]) for r in peers] == [
-        (1, "6|5|1", 3), (2, "2", 1), (3, "", 0), (4, "4", 1),
-        (5, "6|5|1", 3), (6, "6|5|1", 3)]
+    case("ordered bundle after a nullable scalar prefix",
+                 "$id, @customer_id.@invoices.aggregate("
+                 "sum($id, :sep) AS ids, count() AS n, order_by='$id DESC')",
+                 "$id", 1, params={"sep": "|"}, table="app.invoice",
+                oracle=("id ids n".split(), [(1,"6|5|1",3),(2,"2",1),(3,"",0),(4,"4",1),(5,"6|5|1",3),(6,"6|5|1",3)]))
 
     stats = "$id, @invoices.aggregate(count(), avg($amount), min($amount), max($amount))"
     rows = case("inverse statistics in descending customer order", stats, "$id DESC", 0,
@@ -200,49 +207,49 @@ def run(db, tmp):
         assert filtered == [r for r in rows if r["id"] == key]
 
     case("multiple fields, formula and related field",
-         "$id, @invoices.aggregate(CoUnT() AS n, AVG(amount AS mean, $double_amount AS doubled), "
+         "$id, @invoices.aggregate(CoUnT() AS n, AVG(amount) AS mean, avg($double_amount) AS doubled, "
          "min(@customer_id.id) AS owner, max(amount))", "$id", 1, table="app.customer")
     case("inverse statistics after a shared scalar prefix",
          "$id, @customer_id.@invoices.aggregate(count(), max($amount))",
          "@customer_id.name, $id", 1, table="app.invoice")
 
-    rows = case("join in invoice table order", "$id, @invoices.aggregate(join(code, ', '))",
-                "$id DESC", 0, table="app.customer")
-    assert [(r["id"], r["_at_invoices_code_join"]) for r in rows] == [
-        (4, ""), (3, ""), (2, ""), (1, ", B,5, A")]
-    codes = ("$id, @invoices.order_by('$id ASC').aggregate("
-             "join($code, :separator, :missing) AS codes, count() AS n)")
+    case("join in invoice table order", "$id, @invoices.aggregate(sum(code, ', '))",
+                "$id DESC", 0, table="app.customer",
+                oracle=("id _at_invoices_code_sum".split(), [(4,""),(3,""),(2,""),(1,", B,5, A")]))
+    codes = ("$id, @invoices.aggregate(sum(COALESCE(NULLIF($code, ''), :missing), "
+             ":separator) AS codes, count() AS n, order_by=$id ASC)")
     params = {"separator": " | ", "missing": "(vuoto)"}
-    rows = case("ordered join with bound separator and placeholder", codes, "$id DESC", 0,
-                params=params, table="app.customer")
-    assert [(r["id"], r["codes"], r["n"]) for r in rows] == [
-        (4, "", 0), (3, "(vuoto)", 1), (2, "(vuoto)", 1), (1, "A | B,5 | (vuoto)", 3)]
+    case("ordered join with bound separator and placeholder", codes, "$id DESC", 0,
+                params=params, table="app.customer",
+                oracle=("id codes n".split(), [(4,"",0),(3,"(vuoto)",1),(2,"(vuoto)",1),(1,"A | B,5 | (vuoto)",3)]))
     for customer in (1, 4):
-        selected = case(f"join with outer and child bindings for {customer}", codes, "$id DESC", 0,
-                        "$id = :customer", dict(params, customer=customer), table="app.customer")
-        assert selected == [r for r in rows if r["id"] == customer]
-    rows = case("compound child order uses a relation and a formula",
-                """$id, @invoices.order_by('@payer_id.name DESC, $double_amount DESC, $id').aggregate("""
-                """join(lower($code), ';', 'it''s empty') AS codes)""",
-                "$id", 1, table="app.customer")
-    assert rows[0]["codes"] == "a;b,5;it's empty"
-    rows = case("child expression and outer equality share a binding",
-                "$id, @invoices.aggregate(join($id+:customer, ',') AS seq)",
-                "$id", 0, "$id = :customer", {"customer": 1}, table="app.customer")
-    assert rows == [{"id": 1, "seq": "7,6,2"}]
-    rows = case("spaces and separators inside a quoted literal",
-                "$id, @invoices.aggregate(join(CASE WHEN $id=1 THEN ' ' ELSE $code END, '),(', '-') AS codes)",
-                "$id", 0, table="app.customer")
-    assert rows[0]["codes"] == "-),(B,5),( "
-    rows = case("two joins keep their own ordering and row separators",
-                "$id, @invoices.aggregate(join(code, ',') AS newest), "
-                "@invoices.order_by('$id').aggregate(join(code, CASE WHEN $id=5 THEN '/' ELSE '|' END, '-') AS oldest)",
-                "$id", 0, "$id = :customer", {"customer": 1}, table="app.customer")
-    assert rows == [{"id": 1, "newest": ",B,5,A", "oldest": "A/B,5|-"}]
-    case("join after scalar prefix", "$id, @invoice_id.@customer_id.@invoices.aggregate(join($code, '|') AS codes)",
-         "$id", 2, table="app.line")
+        case(f"join with outer and child bindings for {customer}", codes, "$id DESC", 0,
+                        "$id = :customer", dict(params, customer=customer), table="app.customer",
+                oracle=("id codes n".split(), [(customer,"A | B,5 | (vuoto)",3)] if customer == 1 else [(4,"",0)]))
+    case("compound child order uses a relation and a formula",
+                """$id, @invoices.aggregate(sum(COALESCE(NULLIF(lower($code), ''), 'it''s empty'), ';') AS codes, """
+                """order_by=@payer_id.name DESC, $double_amount DESC, $id)""",
+                "$id", 1, table="app.customer",
+                oracle=("id codes".split(), [(1,"a;b,5;it's empty"),(2,"it's empty"),(3,"it's empty"),(4,"")]))
+    case("child expression and outer equality share a binding",
+                "$id, @invoices.aggregate(sum($id+:customer, ',') AS seq)",
+                "$id", 0, "$id = :customer", {"customer": 1}, table="app.customer",
+                oracle=("id seq".split(), [(1,"7,6,2")]))
+    case("spaces and separators inside a quoted literal",
+                "$id, @invoices.aggregate(sum(COALESCE(NULLIF(CASE WHEN $id=1 THEN ' ' ELSE $code END, ''), '-'), '),(') AS codes)",
+                "$id", 0, table="app.customer",
+                oracle=("id codes".split(), [(1,"-),(B,5),( "),(2,"-"),(3,"-"),(4,"")]))
+    case("two joins keep their own ordering and row separators",
+                "$id, @invoices.aggregate(sum(code, ',') AS newest), "
+                "@invoices.aggregate(sum(COALESCE(NULLIF($code, ''), '-'), CASE WHEN $id=5 THEN '/' ELSE '|' END) AS oldest, order_by='$id')",
+                "$id", 0, "$id = :customer", {"customer": 1}, table="app.customer",
+                oracle=("id newest oldest".split(), [(1,",B,5,A","A/B,5|-")]))
+    case("join after scalar prefix", "$id, @invoice_id.@customer_id.@invoices.aggregate(sum($code, '|') AS codes)",
+         "$id", 2, table="app.line",
+                oracle=("id codes".split(), [(1,"|B,5|A"),(2,"|B,5|A"),(3,""),(4,""),(5,""),(6,"")]))
     case("join without declared or explicit child order",
-         "$id, @app_customer_manager_id.aggregate(join($name, '|') AS team)", "$id", 0, table="app.customer")
+         "$id, @app_customer_manager_id.aggregate(sum($name, '|') AS team)", "$id", 0, table="app.customer",
+                oracle=("id team".split(), [(1,"O'Neil"),(2,""),(3,""),(4,"")]))
 
     collection = "$id, @invoices.aggregate(to_json($id, $code, $amount AS net) AS invoices)"
     rows = case("JSON collection in invoice table order", collection, "$id DESC", 0, table="app.customer")
@@ -259,12 +266,11 @@ def run(db, tmp):
                         "$id = :customer", {"customer": key}, table="app.customer")
         assert selected == [r for r in rows if r["id"] == key]
 
-    rows = case("JSON default versus explicit composite child order",
+    case("JSON default versus explicit composite child order",
                 "$id, @invoices.aggregate(to_json($id) AS newest), "
-                "@invoices.order_by('@payer_id.name DESC, $id').aggregate(to_json($id) AS by_payer, count() AS n)",
-                "$id", 1, "$id = :customer", {"customer": 1}, table="app.customer")
-    assert rows == [{"id": 1, "newest": [{"id": 6}, {"id": 5}, {"id": 1}],
-                     "by_payer": [{"id": 1}, {"id": 5}, {"id": 6}], "n": 3}]
+                "@invoices.aggregate(to_json($id) AS by_payer, count() AS n, order_by='@payer_id.name DESC, $id')",
+                "$id", 1, "$id = :customer", {"customer": 1}, table="app.customer",
+                oracle=("id newest by_payer n".split(), [(1,[{"id":6},{"id":5},{"id":1}],[{"id":1},{"id":5},{"id":6}],3)]))
     rows = case("JSON wildcard includes static virtual columns in declaration order",
                 "@invoices.aggregate(to_json(), to_json(*) AS explicit)", "$id", 0,
                 "$id = :customer", {"customer": 1}, table="app.customer")
@@ -296,6 +302,10 @@ def run(db, tmp):
 
     def rejected(name, fields, order="$id", predicate=None, params=None,
                  table="app.customer", expected=UnsupportedFeatureError):
+        if name.startswith(("invalid sum arguments", "removed ", "empty child", "repeated child")):
+            cases.append(dict(name=name, table=table, columns=fields, order_by=order,
+                              predicate=predicate, params=params or {}, invalid_aggregate=True))
+            return
         try:
             db.compiler.plan_select(table, columns=fields, order_by=order, where=predicate,
                                     sqlparams=params or {})
@@ -329,10 +339,12 @@ def run(db, tmp):
         rejected(f"count rejects {operand}", f"@invoices.aggregate(count({operand}))")
     for function in ("avg", "min", "max"):
         rejected(f"{function} requires an operand", f"@invoices.aggregate({function}())", expected=ValueError)
-    for args in ("", "$code", "$code, ',', '-', '?'"):
-        rejected(f"invalid join arguments {args!r}", f"@invoices.aggregate(join({args}))", expected=ValueError)
-    rejected("unquoted child order", "@invoices.order_by($id).aggregate(join($code, ','))", expected=ValueError)
-    rejected("child order without aggr", "@invoices.order_by('$id').sum($amount)")
+    for args in ("", "$code, ',', '-'", "$amount, $amount", "$amount AS total"):
+        rejected(f"invalid sum arguments {args!r}", f"@invoices.aggregate(sum({args}))", expected=ValueError)
+    rejected("removed text aggregate", "@invoices.aggregate(join($code, ','))", expected=ValueError)
+    rejected("removed child order", "@invoices.order_by('$id').aggregate(sum($code, ','))", expected=ValueError)
+    rejected("empty child order", "@invoices.aggregate(count(), order_by='')", expected=ValueError)
+    rejected("repeated child order", "@invoices.aggregate(count(), order_by=$id, order_by=$id)", expected=ValueError)
     successful = sum("rows" in case for case in cases)
 
     fixture = tmp / "oracle.json"
@@ -370,8 +382,12 @@ def run(db, tmp):
         Path(report).write_text(json.dumps(proof, indent=2))
     else:
         subprocess.run(command, cwd=PROJECT, env=env, check=True)
-    print(f"{successful} PostgreSQL plans match SQL, parameters, ordered rows and join counts; "
-          f"{len(cases) - successful} compiler and {len(invalid)} model errors match type and message.")
+    ordered = sum("joins" in c for c in cases)
+    native_errors = sum("invalid_aggregate" in c for c in cases)
+    print(f"{successful - ordered} PostgreSQL plans match Python SQL and rows, "
+          f"{ordered} ordered aggregates match independent rows and join counts, "
+          f"{native_errors} invalid native aggregates rejected, "
+          f"{len(cases) - successful - native_errors} compiler and {len(invalid)} model errors match Python.")
 
 
 if __name__ == "__main__":

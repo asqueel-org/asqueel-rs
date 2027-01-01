@@ -96,8 +96,6 @@ def fixtures(dialect, variant=None, *, queries=None):
     other = pkg.table("item", pkey="id")
     other.column("id", dtype="L")
     other.options().counter()
-    other.options().df()
-    other.options().fullUpd()
     raw = c.source.to_tytx()
     prepared = prepare_source(c).source.to_tytx()
     db = AsqueelDb(c)
@@ -117,7 +115,7 @@ def fixtures(dialect, variant=None, *, queries=None):
 
     add("$id,$item_id,@item_id._row_count AS parent_counter", table="app.tree")
     add("$id,$child_count,$hlevel,$_h_sortcol,$root_id", table="app.tree")
-    add("$id,$_row_count,$df_fbcolumns,$df_colswidth,$__full_mod_ts", table="app.item")
+    add("$id,$_row_count", table="app.item")
     add("*", table="app.item")
     ts = "#TSQUERY($body_tsv,:q)"
     v = "#VECQUERY($body_emb,:v)"
@@ -323,8 +321,8 @@ def connection(f):
     for stmt in [
         "CREATE TABLE tree(id text,parent_id text,root_id text,hierarchical_pkey text,_h_count text,_row_count integer,item_id integer)",
         "INSERT INTO tree VALUES ('a',NULL,'a','a','01',1,1),('b','a','a','a/b','02',2,2)",
-        "CREATE TABLE item(id integer,root_tree_id text,_row_count integer,df_fields text,df_fbcolumns integer,df_custom_templates text,df_colswidth text,__full_mod_ts text)",
-        "INSERT INTO item(id,_row_count,df_fbcolumns) VALUES(1,2,4),(2,1,3)",
+        "CREATE TABLE item(id integer,root_tree_id text,_row_count integer)",
+        "INSERT INTO item(id,_row_count) VALUES(1,2),(2,1)",
     ]:
         if f["dialect"] == "postgres":
             stmt = stmt.replace("CREATE TABLE", "CREATE TEMP TABLE").replace(

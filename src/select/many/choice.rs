@@ -23,6 +23,8 @@ pub(super) struct Choice {
     pub condition: String,
     pub condition_nodes: Vec<Node>,
     pub order: Vec<OrderTerm>,
+    /// Rows kept for an aggregate. A field always reads one row.
+    pub limit: Option<u64>,
     pub suffix: String,
 }
 pub(super) fn criteria_error() -> Error {
@@ -33,7 +35,16 @@ fn invalid() -> Error {
 }
 
 impl Choice {
+    /// The options of `@(...)` before an aggregate. Each matching row remains.
+    pub(super) fn from_rows(source: &str, rows: &Node) -> Result<Self, Error> {
+        Self::from_options(source, rows, true)
+    }
+
     pub(super) fn from_selector(source: &str, selector: &Node) -> Result<Self, Error> {
+        Self::from_options(source, selector, false)
+    }
+
+    fn from_options(source: &str, selector: &Node, rows: bool) -> Result<Self, Error> {
         let [operator, group] = selector.children.as_slice() else {
             return Err(criteria_error());
         };
@@ -42,14 +53,14 @@ impl Choice {
         }
         let op = operator.text(source);
         let choice = match (operator.kind, op, group.children.as_slice()) {
-            (Kind::SelectorMark, "@", []) => Self::from_nodes(op, source, &[])?,
+            (Kind::SelectorMark, "@", []) => Self::from_nodes(op, source, &[], rows)?,
             (Kind::SelectorMark, "@", [options]) if options.kind == Kind::Options => {
-                let selected = Self::from_nodes(op, source, &options.children)?;
+                let selected = Self::from_nodes(op, source, &options.children, rows)?;
                 options.interpreted();
                 selected
             }
             (Kind::SelectorGroup, "@min" | "@max", [terms]) if terms.kind == Kind::Terms => {
-                let selected = Self::from_nodes(op, source, &group.children)?;
+                let selected = Self::from_nodes(op, source, &group.children, false)?;
                 operator.interpreted();
                 selected
             }
@@ -59,7 +70,7 @@ impl Choice {
         Ok(choice)
     }
 
-    fn from_nodes(op: &str, source: &str, nodes: &[Node]) -> Result<Self, Error> {
+    fn from_nodes(op: &str, source: &str, nodes: &[Node], rows: bool) -> Result<Self, Error> {
         let mut choice = Self {
             suffix: if op == "@" {
                 "_at".into()
@@ -116,6 +127,12 @@ impl Choice {
                     }
                     "order_by" if quoted => choice.order = ordering(&decoded, default)?,
                     "order_by" => choice.order = typed_order(source, value, default)?,
+                    "limit" if rows => {
+                        let limit = decoded.parse::<u64>().ok().filter(|n| *n > 0);
+                        choice.limit = Some(limit.ok_or_else(|| {
+                            Error::Relation("@() limit requires a positive integer".into())
+                        })?);
+                    }
                     "limit" if decoded == "1" => (),
                     _ => return Err(invalid()),
                 }
@@ -133,7 +150,15 @@ impl Choice {
                 choice.suffix += &format!("_{}", dir.to_lowercase());
             }
         }
+        if let Some(limit) = choice.limit {
+            choice.suffix += &format!("_limit_{limit}");
+        }
         Ok(choice)
+    }
+    /// The expressions that contribute fields and parameters.
+    pub fn inputs(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.condition.as_str())
+            .chain(self.order.iter().map(|term| term.text.as_str()))
     }
     pub fn order_signature(&self) -> Vec<(&str, &str)> {
         self.order

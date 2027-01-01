@@ -42,21 +42,12 @@ def evidence(section, name):
         # These option families have executable probes for the named
         # parameters in addition to the generic declaration checks.
         option = name.removesuffix("_arg")
-        if option in {"archive", "broadcast", "retention", "enabled_when", "sysFields", "relidx"}:
+        if option in {"sysFields", "relidx"}:
             name = option
-        if option in {"release", "sysrecords"}:
-            return (
-                "local_option_parity.py",
-                "opzioni disattivate con handlers, records, masterfield e tag, lettura con e senza campi Bag",
-                "espansione attiva rifiutata con la stessa diagnosi di Python, valori non validi in grammar_matrix.rs",
-                "cinque motori. Nessun gestore eseguito o record inserito dalle opzioni",
-            )
-        if option in {"type", "counter", "df", "fullUpd"}:
+        if option in {"type", "counter"}:
             positive = {
                 "type": "tipo locale con size, name_long e name_short, dimensione e nome breve ridefiniti sulla colonna",
                 "counter": "scope testuale o lista, campo predefinito o personalizzato, ordine implicito",
-                "df": "templates testuale o mappa, source sulla colonna, inclusione dei campi Bag",
-                "fullUpd": "campo predefinito o personalizzato, inclusione nella proiezione e valori NULL",
             }
             return (
                 "local_option_parity.py", positive[option],
@@ -88,7 +79,7 @@ def evidence(section, name):
             "subQueryColumn_arg": "subquery_measures.py su cinque motori con SUM calcolata e DISTINCT, aggr=max, SUM con var, opzioni indipendenti in nested_policy_parity.py, JSON ordinato con limite su PostgreSQL e DuckDB",
             "compositeColumn_arg": "testo e intero, Unicode, NULL, proprietario assente, campo locale e correlato",
             "bagItemColumn_arg": "attributo XPath PostgreSQL, tag assente e NULL, rifiuto sugli altri motori",
-            "pyColumn_arg": "metodo e alias py_method, required_columns lista e testo, esclusione da *",
+            "computedColumn_arg": "method, depends_on lista e testo, esclusione da *",
             "virtualRelation_arg": "selezione ordinata, one_one con var e condizione. In virtual_inputs.py variabili della riga sorgente con media, scelta e parametri. In virtual_owner_scope.py var_* e #THIS su righe distinte oltre una relazione intermedia",
             "relation_arg": "percorso inverso, ordinamento predefinito e selettore, dichiarazioni di vincolo",
         }
@@ -100,7 +91,7 @@ def evidence(section, name):
                     "subQueryColumn_arg": "modo non supportato e aggr multiplo in virtual_parity.py, pivot in subquery_measures.py, tipi aggr/mode in subqueries.rs",
                     "compositeColumn_arg": "colonna mancante e nome duplicato in virtual_parity.py",
                     "bagItemColumn_arg": "dialetto senza XPath e bagcolumn inesistente in virtual_parity.py",
-                    "pyColumn_arg": "proiezione esplicita di un metodo Python",
+                    "computedColumn_arg": "uso di una computed in SQL",
                     "virtualRelation_arg": "ask e dipendenza ciclica in virtual_parity.py, espressione ciclica diretta in raw_collections.rs e campo assente in virtual_inputs.py e virtual_owner_scope.py",
                     "relation_arg": "attributi duplicati in grammar_matrix.rs",
                 }[name],
@@ -144,16 +135,9 @@ def evidence(section, name):
         if name in {"driver", "connection_options"}:
             return (
                 "grammar_matrix.rs",
-                "connection_options, driver della connessione e reset",
+                "connection_options, driver della connessione",
                 "dialetto, nome e combinazioni con dsn non ammessi",
                 "dichiarazione PostgreSQL e SQLite, senza aprire connessioni",
-            )
-        if name == "reset":
-            return (
-                "grammar_matrix.rs",
-                "reset_options e imperative_reset_is_scoped_and_atomic",
-                "opzione sconosciuta o livello non valido",
-                "rimozione per famiglia, riattivazione e metadati",
             )
         if name in {"embedding", "embeddingProfile"}:
             return (
@@ -168,13 +152,6 @@ def evidence(section, name):
                 "full_text_options, lingua, ordine di * nel catalogo e campo locale",
                 "campo, lingua, database e catalogo non validi",
                 "PostgreSQL, search_parity.py su modello originale e preparato, test_postgres_fulltext.py",
-            )
-        if name in {"archive", "broadcast", "retention", "enabled_when"}:
-            return (
-                "model_read_parity.py",
-                "16 combinazioni di attivazione su 24 profili di nomi fisici, wildcard, formula e relazione",
-                "grammar_matrix.rs, flag non booleano, colonne duplicate, giorni negativi o preferenza vuota",
-                "cinque motori, sorgente originale e preparata. Solo effetti sulle letture",
             )
         if name == "sysFields":
             return (
@@ -213,7 +190,7 @@ def evidence(section, name):
             )
         keys = {
             "aliasColumn": ("alias a catena, campo correlato", "alias con campo assente"),
-            "pyColumn": ("metodo dichiarato, lettura di * senza invocazione", "proiezione o filtro su campo Python"),
+            "computedColumn": ("metodo dichiarato, lettura di * senza invocazione", "aggregazione o filtro su computed"),
             "compositeColumn": ("composito locale e correlato", "membro inesistente, ripetuto e unicità duplicata"),
             "constraint": ("CHECK e UNIQUE con campi fisici", "clausola mancante, ripetizioni, campi sconosciuti e unicità duplicata"),
             "index": ("mappa ordinata con DESC e ordinamento implicito", "direzione non valida, duplicati e campi sconosciuti"),
@@ -244,6 +221,9 @@ def evidence(section, name):
                 "nome fisico sconosciuto come campo logico, grammar_matrix.rs per proprietario e attributi",
                 "cinque motori, sorgente originale e preparata, solo letture",
             )
+        if name in {"recursiveRelation", "recursiveRelation_arg"}:
+            return ("recursive_relations.rs", "antenati e discendenti, percorso through",
+                    "invalid_paths", "verifica dei percorsi ricorsivi")
         if name == "virtualRelation":
             return (
                 "raw_collections.rs",
@@ -261,7 +241,7 @@ def evidence(section, name):
         if name == "subQueryColumn":
             return (
                 "subquery_measures.py",
-                "aggr e modi in virtual_parity.py, filtri indipendenti in nested_policy_parity.py, SUM calcolata, DISTINCT e formula. In distinct_collections.py deduplicazione prima di LIMIT e OFFSET per JSON, JSON legacy e join",
+                "aggr e modi in virtual_parity.py, filtri indipendenti in nested_policy_parity.py, SUM calcolata, DISTINCT e formula. In distinct_collections.py deduplicazione prima di LIMIT e OFFSET per JSON, JSON legacy e somma testuale",
                 "pivot, aggr multiplo, conflitto con mode, opzioni duplicate, tipi non validi (subqueries.rs)",
                 "PG e SQLite, misure anche su DuckDB, MySQL e SQL Server. In distinct_collections.py 288 letture tra PostgreSQL, SQLite e DuckDB. Otto divergenze di ordine Python su DuckDB senza DISTINCT",
             )
@@ -395,6 +375,9 @@ def evidence(section, name):
         "terms",
         "options",
         "option",
+        "rows",
+        "row_options",
+        "row_option",
     ]:
         return (
             "collection_effects.py",
@@ -402,10 +385,10 @@ def evidence(section, name):
             "malformed_collections con #THIS sul proprietario errato, test_scalar.py, verifica del riuso in parol_trace_checks.py",
             "valori attesi indipendenti sui cinque motori, in choice_variants.py verifica di parametri riusati e NULL. Operando e filtri annidati su cinque motori tramite raw_collections.rs e raw_dialects.py. In support/parol_mssql_types.py verifica SQL Server di tipo nativo e nullabilità, inclusi EXISTS e NOT EXISTS con predicati misti in raw_dialects.py. Altre combinazioni parziali",
         )
-    if name in ["bundle", "bundle_name", "ordering", "item", "measure", "value"]:
+    if name in ["bundle", "bundle_name", "ordering", "item", "measure", "sorts"]:
         return (
             "multihop_parity.py",
-            "aggregate, join, JSON, XML e riuso delle espressioni nelle misure. In bundle_variants.py controlli indipendenti di ordine, stringhe vuote, NULL ed escape. Divergenza sugli alias aggregati tra virgolette registrata separatamente. Alias espliciti interni ed esterni verificati da measure_names.py. In scalar_order.py ordine condiviso dalle misure numeriche, incluse relazioni annidate sui cinque motori. Anche ordine condiviso fra join e JSON con count in bundle_order_parity.py su PostgreSQL, SQLite e DuckDB",
+            "aggregate, somma testuale, JSON, XML e riuso delle espressioni nelle misure. In bundle_variants.py controlli indipendenti di ordine, stringhe vuote, NULL ed escape. Divergenza sugli alias aggregati tra virgolette registrata separatamente. Alias espliciti verificati da measure_names.py. In scalar_order.py ordine condiviso dalle misure numeriche, incluse relazioni annidate sui cinque motori. Anche ordine condiviso fra somma testuale e JSON con count in bundle_order_parity.py su PostgreSQL, SQLite e DuckDB",
             "argomenti e ordine errati, 60 rifiuti in scalar_order.py inclusi aggr(), parametri riservati e campi sconosciuti, tracce alterate in parol_trace_checks.py. In virtual_parity.rs rifiuto di asterisco e modificatori multipli anche dopo una virgola. In support/measure_rejections.py 24 rifiuti Rust, 2 rifiuti Python e 22 SQL Python respinti da PostgreSQL",
             "PG e SQLite, pivot numerico con selettore annidato sui cinque motori in raw_collections.rs e raw_dialects.py. ALL, DISTINCT e moltiplicazione nella stessa misura in subquery_measures.py su cinque motori. Formati dipendenti dal dialetto",
         )
@@ -448,6 +431,7 @@ def evidence(section, name):
     clauses = {
         "columns": ("quattro proiezioni", "seconda colonna sconosciuta"),
         "projection": ("campo e MAX", "campo sconosciuto con alias"),
+        "value": ("espressione con alias", "campo sconosciuto con alias"),
         "alias": ("alias semplice, virgolette e delimitatore raddoppiato in choice_variants.py. In identifier_parity.py 70 letture con nomi letterali sui cinque motori, con confronto di nomi, tipi e valori. Rifiuti Python e delimitatori letterali della misura sono registrati separatamente. In support/word_aliases.py 75 letture Rust sui cinque motori con 2nd, 123 e città. Python concorda sui 30 aggregati, omette 18 descrizioni delle colonne e genera 27 SQL non validi", "virgolette aperte. In macros.rs otto rifiuti lessicali di alias dopo AS in proiezione e in #TEMPLATE"),
         "where": ("esclusione per id", "campo assente nel filtro"),
         "having": ("COUNT con OR e NULL", "campo assente in MAX"),

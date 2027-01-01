@@ -74,6 +74,9 @@ pub struct SelectPlan {
     /// Resolved source clauses before optional PostgreSQL rewrites.
     #[serde(skip)]
     pub(crate) clauses: Option<Box<Value>>,
+    /// SQL Server recursive CTEs that the complete statement still has to declare.
+    #[serde(skip)]
+    pub(crate) recursions: BTreeMap<String, String>,
     #[serde(skip)]
     pub dependencies: SelectDependencies,
     /// Unused direct keywords in scope order, sorted by name within a scope.
@@ -192,6 +195,7 @@ impl CompiledQuery {
 /// Column references in queries always use their logical names.
 #[derive(Clone)]
 pub struct Table {
+    read_plans: raw::reuse::TablePlans,
     methods: Option<BTreeMap<String, BTreeMap<String, Value>>>,
     environment: QueryEnvironment,
     dialect: Dialect,
@@ -241,6 +245,7 @@ struct TableModel {
     probe_indexes: Vec<Vec<String>>,
     policies: policies::Policies,
     dtypes: BTreeMap<String, String>,
+    embedding_fields: Map<String, Value>,
     vector_sizes: BTreeMap<String, usize>,
     search_languages: BTreeMap<String, String>,
     catalog_language: Option<String>,
@@ -252,8 +257,13 @@ struct TableModel {
     implicit_schema: bool,
     name: String,
     columns: BTreeMap<String, String>,
+    computed: BTreeMap<String, select::computed::Definition>,
     formulas: BTreeMap<String, Formula>,
     virtual_dtypes: BTreeMap<String, String>,
+    /// Virtual columns whose dtype is a default, not a declaration.
+    undeclared: std::collections::BTreeSet<String>,
+    /// The `name_long` or `name_short` of the table.
+    caption: Option<String>,
     labels: BTreeMap<String, BTreeMap<String, String>>,
     encryption: BTreeMap<String, String>,
 }
@@ -304,6 +314,7 @@ impl TableModel {
             virtual_relations: Default::default(),
             policies: Default::default(),
             dtypes: Default::default(),
+            embedding_fields: Default::default(),
             vector_sizes: Default::default(),
             search_languages: Default::default(),
             catalog_language: None,
@@ -314,12 +325,24 @@ impl TableModel {
             star_columns: all_columns.clone(),
             all_columns,
             columns: mapping,
+            computed: BTreeMap::new(),
             formulas: BTreeMap::new(),
             virtual_dtypes: BTreeMap::new(),
+            undeclared: Default::default(),
+            caption: None,
             labels: Default::default(),
             encryption: Default::default(),
         })
     }
+
+    /// The dtype of a column, without the default of an undeclared formula.
+    fn declared_dtype(&self, name: &str) -> Option<&String> {
+        self.dtypes
+            .get(name)
+            .or_else(|| self.virtual_dtypes.get(name))
+            .filter(|_| !self.undeclared.contains(name))
+    }
+
     fn from_nodes(pkg: &BagNode, table: &BagNode, default_schema: &str) -> Result<Self, Error> {
         let (schema, name) = declaration::table_name(pkg, table, default_schema);
         let columns = declaration::members(table, "columns").iter().map(|node| {
@@ -365,30 +388,48 @@ impl TableModel {
             .iter()
             .all(|n| declaration::attr(n, "sqlschema").is_none_or(str::is_empty));
         model.pkey = declaration::attr(table, "pkey").map(str::to_owned);
-        if let Some(key) = &model.pkey {
-            model.physical_keys = declaration::members(table, "composites")
-                .iter()
-                .find(|c| c.label == *key)
-                .map(|c| declaration::declared_members(c, "columns"))
-                .unwrap_or_else(|| declaration::declared_members(table, "pkey"));
-        }
-        for node in declaration::children(table)
-            .iter()
-            .filter(|n| n.node_tag.as_deref() == Some("virtualRelation"))
-        {
+        model.physical_keys = declaration::physical_keys(table);
+        for node in declaration::children(table).iter().filter(|n| {
+            matches!(
+                n.node_tag.as_deref(),
+                Some("virtualRelation" | "recursiveRelation")
+            )
+        }) {
             if let Some(name) = declaration::attr(node, "name") {
                 let attrs = node
                     .attrs
                     .iter()
                     .filter_map(|(k, v)| Some((k.clone(), declaration::json_data(v)?)))
                     .collect();
-                declaration::validation::virtual_relation(&attrs).map_err(Error::InvalidModel)?;
-                model
-                    .virtual_relations
-                    .insert(name.to_owned(), relations::VirtualRelation::from_node(node));
+                let relation = relations::VirtualRelation::from_node(node);
+                if relation.recursive {
+                    declaration::validation::recursive_relation(&attrs)
+                } else {
+                    declaration::validation::virtual_relation(&attrs)
+                }
+                .map_err(Error::InvalidModel)?;
+                let recursive = relation.recursive;
+                let previous = model.virtual_relations.insert(name.to_owned(), relation);
+                if previous.is_some_and(|old| old.recursive || recursive) {
+                    return Err(Error::InvalidModel(format!(
+                        "Duplicate relation: {}.@{name}",
+                        model.fullname
+                    )));
+                }
             }
         }
         model.policies = policies::Policies::from_node(table);
+        model.caption = ["name_long", "name_short"]
+            .iter()
+            .find_map(|key| declaration::attr(table, key))
+            .map(str::to_owned);
+        if let Some(Value::Object(fields)) = table
+            .attrs
+            .get("embedding_fields")
+            .and_then(declaration::json_data)
+        {
+            model.embedding_fields = fields;
+        }
         model.catalog_language = declaration::attr(table, "fts_catalog").map(str::to_owned);
         if let Some(Value::Object(fields)) = table
             .attrs
@@ -420,28 +461,6 @@ impl TableModel {
         for node in declaration::members(table, "columns") {
             let dtype = declaration::column_dtype(node).to_owned();
             if let Some(mode) = declaration::attr(node, "encrypted") {
-                if !matches!(mode, "R" | "Q" | "X") {
-                    return Err(Error::InvalidModel("encrypted must be R, Q or X".into()));
-                }
-                if !matches!(dtype.as_str(), "A" | "C" | "T" | "X") {
-                    return Err(Error::InvalidModel(
-                        "encrypted columns require text or Bag storage".into(),
-                    ));
-                }
-                if model.physical_keys.contains(&node.label) {
-                    return Err(Error::InvalidModel(
-                        "encrypted primary keys are unsupported".into(),
-                    ));
-                }
-                if node.attrs.keys().any(|key| {
-                    key == "sql_value"
-                        || key.starts_with("sql_")
-                            && (key.ends_with("_default") || key.ends_with("_generatedExpression"))
-                }) {
-                    return Err(Error::InvalidModel(
-                        "encrypted columns cannot have database-generated values".into(),
-                    ));
-                }
                 model.encryption.insert(node.label.clone(), mode.into());
             }
             if dtype == "VEC" {
@@ -473,7 +492,55 @@ impl TableModel {
                     .virtual_dtypes
                     .insert(node.label.clone(), dtype.to_owned());
             }
-            if node.attrs.get("static") == Some(&true.into()) {
+            if matches!(
+                node.node_tag.as_deref(),
+                Some("formulaColumn" | "subQueryColumn")
+            ) && declaration::attr(node, "dtype").is_none()
+            {
+                model.undeclared.insert(node.label.clone());
+            }
+            if node.node_tag.as_deref() == Some("computedColumn") {
+                let name = &node.label;
+                let method = declaration::attr(node, "method")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("computedColumn_{name}"));
+                let values = match node
+                    .attrs
+                    .get("depends_on")
+                    .and_then(declaration::json_data)
+                {
+                    None | Some(Value::Null) => vec![],
+                    Some(Value::String(s)) => s
+                        .split(',')
+                        .map(|item| Value::String(item.to_owned()))
+                        .collect(),
+                    Some(Value::Array(v)) => v,
+                    _ => {
+                        return Err(Error::Query(format!(
+                            "Invalid computedColumn dependencies for {name}"
+                        )))
+                    }
+                };
+                let mut inputs = Vec::new();
+                for v in values {
+                    let dep = v
+                        .as_str()
+                        .unwrap_or("")
+                        .trim()
+                        .strip_prefix('$')
+                        .unwrap_or_else(|| v.as_str().unwrap_or("").trim());
+                    if !symbol(dep) {
+                        return Err(Error::Query(format!(
+                            "Invalid computedColumn dependency {v} for {name}"
+                        )));
+                    }
+                    inputs.push(dep.to_owned());
+                }
+                model.computed.insert(
+                    name.clone(),
+                    select::computed::Definition { method, inputs },
+                );
+            } else if node.attrs.get("static") == Some(&true.into()) {
                 model.star_columns.push(node.label.clone());
                 model.all_columns.push(node.label.clone());
             }
@@ -606,6 +673,7 @@ impl Table {
             environment: Default::default(),
             dialect: Dialect::Sqlite,
             raw_sql: false,
+            read_plans: Default::default(),
             methods: None,
             model: TableModel::new(
                 format!("{schema}.{physical_name}"),
@@ -624,6 +692,7 @@ impl Table {
     /// in both modes. Raw mode emits SQL without a downstream optimization pass.
     #[must_use]
     pub fn into_raw_sql(mut self) -> Self {
+        self.read_plans = Default::default();
         self.raw_sql = true;
         self
     }
@@ -650,13 +719,25 @@ impl Table {
 
     /// Resolve physical columns, declarative formulas and both directions of declared single-column relations.
     pub fn from_source(source: &Bag, name: &str) -> Result<Self, Error> {
+        declaration::validate_source(source).map_err(Error::InvalidModel)?;
+        Self::from_checked_source(source, name)
+    }
+
+    fn from_checked_source(source: &Bag, name: &str) -> Result<Self, Error> {
         let (dialect, default_schema) = source_dialect(source)?;
         let prepared = declaration::prepare(source, dialect)?;
-        let source = prepared.as_ref();
+        declaration::validate_prepared(&prepared).map_err(Error::InvalidModel)?;
+        Self::from_prepared(&prepared, name, dialect, default_schema)
+    }
+
+    fn from_prepared(
+        source: &Bag,
+        name: &str,
+        dialect: Dialect,
+        default_schema: &str,
+    ) -> Result<Self, Error> {
         let (pkg, table) = declaration::lookup_table(source, name)
             .ok_or_else(|| Error::UnknownTable(name.into()))?;
-        declaration::validate_keys(source).map_err(Error::InvalidModel)?;
-        declaration::validate_relation_names(source).map_err(Error::InvalidModel)?;
         let packages = declaration::packages(source);
         let model = TableModel::from_nodes(pkg, table, default_schema)?;
         // Index each remaining table once. Edges carry names, so cycles and
@@ -676,6 +757,7 @@ impl Table {
             environment: Default::default(),
             dialect,
             raw_sql: false,
+            read_plans: Default::default(),
             methods: None,
             model,
             related,
@@ -694,10 +776,14 @@ pub use application_inputs::ApplicationInputs;
 mod casefold;
 mod compiler;
 mod composition;
+mod embedding_jobs;
 pub use compiler::{BaseQueryCompiler, PostgresQueryCompiler, QueryCompiler};
-pub use composition::SqlQuery;
+#[cfg(not(target_arch = "wasm32"))]
+pub use composition::QueryCursor;
+pub use composition::{QueryDescription, SqlQuery};
 pub use select::dependencies::{Clause, FieldUse, ManyUse, Reference, SelectDependencies};
 pub mod declaration;
+pub use declaration::SqlModelCatalog;
 #[cfg(not(target_arch = "wasm32"))]
 mod fetch;
 #[cfg(not(target_arch = "wasm32"))]
@@ -706,6 +792,8 @@ pub mod hooks;
 mod postgres_fetch;
 mod query;
 pub mod raw;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod record_bag;
 mod record_plan;
 mod relations;
 mod representation;
@@ -717,17 +805,23 @@ pub mod deferred;
 #[cfg(not(target_arch = "wasm32"))]
 mod postgres_session;
 mod select;
+pub use select::computed::Plan as ComputedPlan;
 pub use select::ResultColumn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod session;
 #[cfg(not(target_arch = "wasm32"))]
 mod sqlite;
 #[cfg(not(target_arch = "wasm32"))]
+mod sqlite_regexp;
+#[cfg(not(target_arch = "wasm32"))]
 mod sqlite_session;
+mod sqlserver_regexp;
 #[cfg(not(target_arch = "wasm32"))]
 pub use postgres_session::{PostgresDriver, PostgresSession};
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::{Session, SessionError};
+#[cfg(not(target_arch = "wasm32"))]
+pub use sqlite_regexp::register_sqlite_regexp;
 #[cfg(not(target_arch = "wasm32"))]
 pub use sqlite_session::{SqliteDriver, SqliteSession};
 
@@ -739,7 +833,7 @@ pub use sqlite::FetchRow;
 pub use genro_toolbox::{kw, Kwargs};
 
 pub mod prelude {
-    pub use crate::{declaration::ModelBuilder, kw, QueryEnvironment, Table};
+    pub use crate::{declaration::ModelBuilder, kw, QueryEnvironment, SqlModelCatalog, Table};
 }
 
 include!(concat!(env!("OUT_DIR"), "/asql_modules.rs"));

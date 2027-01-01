@@ -59,8 +59,12 @@ impl TableModel {
                 "{label}: dynamic formula redefines a declared column"
             )));
         }
-        let dtype = attrs.get("dtype").and_then(Value::as_str).unwrap_or("A");
-        self.virtual_dtypes.insert(name.clone(), dtype.into());
+        let dtype = attrs.get("dtype").and_then(Value::as_str);
+        if dtype.is_none() {
+            self.undeclared.insert(name.clone());
+        }
+        self.virtual_dtypes
+            .insert(name.clone(), dtype.unwrap_or("A").into());
         for key in ["name_long", "name_short"] {
             if let Some(s) = attrs.get(key).and_then(Value::as_str) {
                 self.labels

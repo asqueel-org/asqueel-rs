@@ -286,7 +286,7 @@ pub(super) fn projection_columns(
                 }
                 text
             };
-            name = col_to_as(&text);
+            name = col_to_as(&super::regexp::restore(&text));
             generated_name = text != column;
         }
         if generated_name || name.len() > 63 {

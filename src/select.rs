@@ -8,30 +8,39 @@ use std::collections::{btree_map, BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
 
+pub(crate) mod computed;
 pub(crate) mod dependencies;
 mod dialects;
 mod direct_exists;
 mod grouped_exists;
+pub(crate) mod grouping;
 mod legacy;
 pub(crate) mod search;
 use legacy::{projection_columns, split_alias, split_sql, terms, FieldReferences};
 use projection_names::{path_name, MeasureName};
 mod buckets;
 mod direct_rows;
+mod format_mask;
 mod in_range;
+pub(crate) mod inference;
 mod macros;
 mod many;
 mod period;
 mod projection_names;
+mod regexp;
 mod shared_exists;
 mod shared_sources;
+mod temporal_types;
 mod virtual_columns;
 mod where_clause;
+mod windows;
 
 /// Python ResultColumn, plus the projection path that read_composition keeps
 /// in `projection_paths` to trace column origins.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct ResultColumn {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub computed: Option<computed::Plan>,
     pub name: String,
     pub dtype: Option<String>,
     pub source: Option<String>,
@@ -41,6 +50,8 @@ pub struct ResultColumn {
     pub(crate) path: Option<String>,
     #[serde(skip)]
     pub(crate) selected: Option<crate::composition::ColumnOrigin>,
+    #[serde(skip)]
+    pub(crate) typing: inference::Typing,
 }
 
 mod subqueries;
@@ -99,10 +110,13 @@ type Edge<'a> = (bool, &'a str);
 
 struct SelectContext<'a> {
     current: dependencies::Reference,
+    /// The dtype of the reference that this context resolved last.
+    value_type: Option<String>,
     outer_paths: indexmap::IndexSet<String>,
     bound_predicate: Option<crate::asql_grammar::Node>,
     bound_condition: Vec<crate::asql_grammar::Node>,
     collection: bool,
+    ordered_text: bool,
     collection_order: many::CollectionOrder,
     bound_order: Option<many::SelectedOrder>,
     bound_projection: Option<many::RetainedProjection>,
@@ -202,10 +216,12 @@ impl<'a> SelectContext<'a> {
             measures: IndexMap::new(),
             measure_ids: Rc::new(Cell::new(0)),
             current: Default::default(),
+            value_type: None,
             outer_paths: Default::default(),
             bound_predicate: None,
             bound_condition: Vec::new(),
             collection: false,
+            ordered_text: false,
             collection_order: Default::default(),
             bound_order: None,
             bound_projection: None,
@@ -545,9 +561,9 @@ impl<'a> SelectContext<'a> {
         owner: &TableModel,
     ) -> Result<(&'b str, &'b FormulaAttrs, SqlBindings), Error> {
         match definition {
-            Formula::UnsupportedVirtual(tag) if tag == "pyColumn" => {
+            Formula::UnsupportedVirtual(tag) if tag == "computedColumn" => {
                 return Err(Error::UnsupportedFeature(format!(
-                    "{}.{name}: pyColumn is not available in this release",
+                    "{}.{name}: computedColumn cannot be evaluated in a SQL expression",
                     owner.fullname
                 )))
             }
@@ -601,6 +617,26 @@ impl<'a> SelectContext<'a> {
         Ok((sql, attrs, bindings.clone()))
     }
 
+    /// Infer the dtype of an expression whose references are already resolved.
+    fn infer_dtype(
+        &self,
+        sql: &str,
+        references: &FieldReferences,
+        dtypes: &BTreeMap<String, String>,
+        slots: &[Option<String>],
+        bindings: &SqlBindings,
+    ) -> Result<Option<String>, Error> {
+        let reference = |token: &str| dtypes.get(references.paths.get(token)?).cloned();
+        let parameters = bindings.params.borrow();
+        let inference = inference::Inference {
+            dialect: self.table.dialect,
+            references: &reference,
+            slots,
+            parameters: &parameters,
+        };
+        inference.checked(sql)
+    }
+
     /// Expand formula dependencies in the same join context as direct references.
     fn resolve_field(&mut self, expression: &str) -> Result<String, Error> {
         if let Kind::Derived(d) = self.kind {
@@ -614,6 +650,9 @@ impl<'a> SelectContext<'a> {
                     "Column {name} is not exposed by the inner query"
                 )));
             }
+            self.value_type = d
+                .exposed(name)
+                .and_then(|column| inference::scalar_dtype(std::slice::from_ref(column)));
             return Ok(format!("\"{}0\".{}", self.alias_prefix, ident(name)?));
         }
         self.resolve_from(expression, self.root, 0, self.inherited.clone())
@@ -636,13 +675,19 @@ impl<'a> SelectContext<'a> {
         mut active: Active<'a>,
     ) -> Result<String, Error> {
         let mut reference = expression.to_owned();
+        // The first declaration on an alias chain has priority.
+        let mut declared = None;
         loop {
             let (path, name) = field_reference(&reference)?;
             if let Some(path) = path {
                 let pathlist: Vec<&str> = path.split('.').collect();
                 (alias, model) = self.find_relation_alias(&pathlist, model, alias)?;
             }
+            if declared.is_none() {
+                declared = model.declared_dtype(name).cloned();
+            }
             let Some(definition) = model.formulas.get(name) else {
+                self.value_type = declared;
                 self.current
                     .field(model, format!("{}{alias}", self.alias_prefix), name);
                 return Ok(format!(
@@ -653,6 +698,7 @@ impl<'a> SelectContext<'a> {
             };
             if let Some(field) = many::pivot::local_year(model, name) {
                 let value = self.resolve_from(field, model, alias, active)?;
+                self.value_type = declared;
                 return Ok(many::pivot::date_part("YEAR", &value, self.table.dialect));
             }
             if !active.insert((model.fullname.as_str(), name.to_owned())) {
@@ -673,7 +719,7 @@ impl<'a> SelectContext<'a> {
             formula.text = bindings.substitute(&formula.text);
             let attrs = &attrs;
             let children = if matches!(definition, Formula::Subquery(_)) {
-                vec![subqueries::column(attrs, &model.fullname, name)?]
+                vec![subqueries::column(dialect, attrs, &model.fullname, name)?]
             } else {
                 subqueries::definitions(attrs, &formula, &format!("{}.{name}", model.fullname))?
             };
@@ -681,7 +727,9 @@ impl<'a> SelectContext<'a> {
                 .record_parameters(&formula.text, self.table.dialect);
             self.current.opaque |= matches!(definition, Formula::Sql(..) | Formula::Method)
                 && !formula.text.trim().strip_prefix('$').is_some_and(symbol);
-            let formula =
+            // Inference reads the formula before a child becomes dialect SQL.
+            let typed_text = declared.is_none().then(|| formula.text.clone());
+            let (formula, slots) =
                 self.expand_children(formula, children, model, alias, &active, &bindings)?;
             // Formula bindings precede discovery. Resolve each dependency
             // once relative to its owner, before repeating it in the SQL.
@@ -689,10 +737,25 @@ impl<'a> SelectContext<'a> {
             let formula = refs.discover(&formula);
             self.bind_inputs(&formula)?;
             macros::check(&formula)?;
-            refs.resolve(|path| match calls.get(path) {
-                Some(c) => self.scalar_sql(c, model, alias, &active),
-                None => self.resolve_from(path, model, alias, active.clone()),
+            let mut dtypes = BTreeMap::new();
+            refs.resolve(|path| {
+                self.value_type = None;
+                let sql = match calls.get(path) {
+                    Some(c) => self.scalar_sql(c, model, alias, &active),
+                    None => self.resolve_from(path, model, alias, active.clone()),
+                }?;
+                if let Some(dtype) = self.value_type.take() {
+                    dtypes.insert(path.to_owned(), dtype);
+                }
+                Ok(sql)
             })?;
+            self.value_type = match typed_text {
+                Some(text) => {
+                    let text = refs.discover(&text);
+                    self.infer_dtype(&text, &refs, &dtypes, &slots, &bindings)?
+                }
+                None => declared,
+            };
             return Ok(format!("( {} )", refs.substitute(&formula, true)?));
         }
     }
@@ -736,7 +799,12 @@ impl Table {
         if let Some(derived) = derived {
             context.kind = Kind::Derived(derived);
         }
-        Ok(context.compile(columns, predicate, order_by, options)?.plan)
+        let mut plan = context.compile(columns, predicate, order_by, options)?.plan;
+        plan.recursions = context.bindings.state().recursions.clone();
+        // Child SELECTs keep their literal tokens. Restore all of them here,
+        // after the last template expansion.
+        regexp::restore_plan(&mut plan);
+        Ok(plan)
     }
 }
 
@@ -919,6 +987,7 @@ impl<'a> SelectContext<'a> {
             limit,
             offset,
             group_by,
+            grouping,
             having,
             composition,
             inactive_order,
@@ -926,7 +995,12 @@ impl<'a> SelectContext<'a> {
         self.composition = composition;
         let derived = matches!(self.kind, Kind::Derived(_));
         let group_by = group_by.filter(|g| !g.is_empty());
-        let aggregate = group_by.is_some() || distinct;
+        let aggregate = group_by.is_some() || grouping.is_some() || distinct;
+        if numbered && grouping.is_some() {
+            return Err(Error::UnsupportedFeature(
+                "Numbered rows are not available with rollup, cube or grouping_sets".into(),
+            ));
+        }
         if for_update.is_some() {
             if composition {
                 return Err(Error::UnsupportedFeature(
@@ -1010,8 +1084,58 @@ impl<'a> SelectContext<'a> {
             self.bind_search(predicate_text, &condition)?;
         }
         let mut evaluate_bag_columns = Vec::new();
+        let cached = match self.kind {
+            Kind::Derived(source) => source
+                .fields()
+                .iter()
+                .find_map(|f| f.computed.as_ref().map(|plan| (source, plan))),
+            _ => None,
+        };
+        let star: Vec<String> = cached
+            .map(|(source, p)| {
+                source
+                    .fields()
+                    .iter()
+                    .filter(|c| !p.hidden.contains(&c.name))
+                    .map(|c| c.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let application = if matches!(self.kind, Kind::Root) || cached.is_some() {
+            computed::Plan::project(
+                self.root,
+                &columns,
+                aggregate,
+                if cached.is_some() {
+                    &star
+                } else if bag_fields || for_update.is_some() {
+                    &self.root.all_columns
+                } else {
+                    &self.root.star_columns
+                },
+                cached.map(|(_, p)| p),
+                [
+                    ("WHERE", predicate),
+                    ("ORDER BY", order_by),
+                    ("GROUP BY", group_by.as_deref()),
+                    ("HAVING", having.as_deref()),
+                ],
+            )?
+        } else {
+            None
+        };
+        if application.is_some() {
+            if composition && !count && cached.is_none() {
+                return Err(Error::UnsupportedFeature(
+                    "computedColumn cannot be embedded in a SQL source".into(),
+                ));
+            }
+            self.bound_projection = None;
+        }
         let (columns, aggregates) = self.projections(
-            &columns,
+            application
+                .as_ref()
+                .map_or(columns.as_ref(), |p| p.0.as_str()),
             &mut calls,
             &mut evaluate_bag_columns,
             bag_fields || for_update.is_some(),
@@ -1037,11 +1161,11 @@ impl<'a> SelectContext<'a> {
         ) {
             (Some(s), Some(order)) => Some(self.lower_selected_order(s, &order, &mut calls)?),
             (Some(s), None) => Some(self.expression(s, "order_by", self.root, &mut calls)?),
-            (None, Some(order)) if order.collection.is_some() => {
+            (None, Some(order)) => {
                 self.validate_inactive_order(&order.sql, Some(&order), columns)?;
                 None
             }
-            (None, _) => None,
+            (None, None) => None,
         };
 
         let order_by = order_text.as_deref();
@@ -1073,8 +1197,12 @@ impl<'a> SelectContext<'a> {
             order_by
         };
         if count {
-            if let Some(group) = group_by.as_deref() {
+            if grouping.is_some() && distinct {
+                // Different sets can give equal rows. Count the authored projection.
+            } else if let Some(group) = group_by.as_deref() {
                 selected = group.into();
+            } else if grouping.is_some() {
+                selected = "0 AS gnr_empty_group".into();
             } else if !distinct {
                 selected = r#"count(*) AS "gnr_row_count""#.into();
             }
@@ -1178,11 +1306,13 @@ impl<'a> SelectContext<'a> {
         }
         let mut many_names = IndexMap::new();
         let mut recorded = BTreeMap::new();
+        let mut value_types = BTreeMap::new();
         references.resolve(|path| {
             self.current = dependencies::Reference {
                 path: path.into(),
                 ..Default::default()
             };
+            self.value_type = None;
             let sql = match aggregates.get(path) {
                 Some(aggregate) => {
                     let (sql, name) = self.compile_aggregate(aggregate)?;
@@ -1206,11 +1336,13 @@ impl<'a> SelectContext<'a> {
                     }
                 }
             }?;
+            if let Some(dtype) = self.value_type.take() {
+                value_types.insert(path.to_owned(), dtype);
+            }
             // T-SQL forbids a subquery in an aggregate operand (error 130).
             // A SELECT without FROM contributes exactly one value per input
             // row, including NULL when a correlated selector finds no row.
-            let sql = if self.table.raw_sql
-                && dialect == crate::Dialect::Mssql
+            let sql = if dialect == crate::Dialect::Mssql
                 && calls.get(path).is_some_and(|call| call.aggregate_operand)
             {
                 let alias = format!(
@@ -1277,10 +1409,13 @@ impl<'a> SelectContext<'a> {
                     continue;
                 }
                 if let Some(sql) = references.resolved.get(field) {
-                    if sql.starts_with('"')
-                        && self.result_column(field, Some(path))?.dtype.as_deref() == Some("B")
-                    {
-                        bits.insert(sql.clone());
+                    if sql.starts_with('"') {
+                        let column = self.result_column(field, Some(path))?;
+                        if column.dtype.as_deref() == Some("B")
+                            && column.typing != inference::Typing::Inferred
+                        {
+                            bits.insert(sql.clone());
+                        }
                     }
                 }
             }
@@ -1357,7 +1492,14 @@ impl<'a> SelectContext<'a> {
                         })
                         .map(String::as_str);
                     let mut result = self.result_column(&name, path)?;
-                    if path.is_none() {
+                    if let Some(path) = path {
+                        if result.typing == inference::Typing::Assumed {
+                            if let Some(dtype) = value_types.get(path) {
+                                result.dtype = Some(dtype.clone());
+                                result.typing = inference::Typing::Inferred;
+                            }
+                        }
+                    } else {
                         if let Some(selected) = value
                             .strip_prefix('$')
                             .and_then(|token| calls.get(token))
@@ -1369,6 +1511,16 @@ impl<'a> SelectContext<'a> {
                             let sql = references.substitute(value, true)?;
                             result.dtype =
                                 dialects::expression_type(&sql, dialect).map(str::to_owned);
+                            if result.dtype.is_none() {
+                                result.dtype = self.infer_dtype(
+                                    value,
+                                    &references,
+                                    &value_types,
+                                    &[],
+                                    &self.bindings,
+                                )?;
+                                result.typing = inference::Typing::Inferred;
+                            }
                         }
                     }
                     item = Some(result);
@@ -1380,8 +1532,7 @@ impl<'a> SelectContext<'a> {
                 None => complete = false,
             }
             // ANSI_QUOTES and QUOTED_IDENTIFIER allow reserved output names.
-            let column = if self.table.raw_sql
-                && matches!(dialect, crate::Dialect::Mysql | crate::Dialect::Mssql)
+            let column = if matches!(dialect, crate::Dialect::Mysql | crate::Dialect::Mssql)
                 && parts.len() == 2
                 && SIMPLE_NAME.is_match(parts[1].trim())
             {
@@ -1419,16 +1570,51 @@ impl<'a> SelectContext<'a> {
             }
             result_columns.clear();
         }
+        if cached.is_some() {
+            for field in &mut result_columns {
+                field.computed = None;
+            }
+        }
+        if let Some((_, plan)) = application {
+            if !count {
+                plan.attach(self.root, &mut result_columns)?;
+            }
+        }
         if !filter_sql.is_empty() {
             clauses.push_str(&format!("\nWHERE {filter_sql}"));
         }
-        let group_sql = group.as_ref().map(render).transpose()?;
+        let mut group_sql = group.as_ref().map(render).transpose()?;
+        let mut grouping_keys = Vec::new();
+        if let Some(plan) = &grouping {
+            if let Some(keys) = &group_sql {
+                grouping_keys.extend(terms(keys)?.into_iter().map(str::to_owned));
+            }
+            group_sql = Some(plan.native(&grouping_keys)?);
+        }
+        // GROUPING with two or more dimensions has another name on SQL Server.
+        let masks = |sql: String| {
+            if grouping.as_ref().is_some_and(|p| !p.expand_total(dialect))
+                && dialect == crate::Dialect::Mssql
+            {
+                grouping::grouping_id(&sql)
+            } else {
+                Ok(sql)
+            }
+        };
+        if grouping.is_some() {
+            projection = projection
+                .into_iter()
+                .map(masks)
+                .collect::<Result<_, _>>()?;
+        }
         if let Some(group) = &group_sql {
             clauses.push_str(&format!("\nGROUP BY {group}"));
         }
         let having_sql = having
             .as_ref()
             .map(render)
+            .transpose()?
+            .map(masks)
             .transpose()?
             .map(|sql| dialects::conditions(sql, &bits, true));
         if let Some(h) = &having_sql {
@@ -1438,13 +1624,26 @@ impl<'a> SelectContext<'a> {
             .as_ref()
             .map(render)
             .transpose()?
+            .map(masks)
+            .transpose()?
             .unwrap_or_default();
         let order_sql = if dialect == crate::Dialect::Mssql && !order_sql.is_empty() {
             dialects::predicate_order(&order_sql)?
         } else {
             order_sql
         };
-        let rank = if self.collection
+        let rank = if self.ordered_text
+            && matches!(dialect, crate::Dialect::Mysql | crate::Dialect::Mssql)
+        {
+            // Some dialects require a constant separator. Number the selected
+            // rows so each row after the first can supply its own separator.
+            let order = if order_sql.is_empty() {
+                "(SELECT NULL)".to_owned()
+            } else {
+                dialects::order(order_sql.clone(), dialect, &projection, false)?.0
+            };
+            format!(", ROW_NUMBER() OVER (ORDER BY {order}) AS asq_pos")
+        } else if self.collection
             && self.table.raw_sql
             && dialect == crate::Dialect::DuckDb
             && !order_sql.is_empty()
@@ -1470,6 +1669,10 @@ impl<'a> SelectContext<'a> {
         } else {
             order_sql
         };
+        let rewritten = grouping
+            .as_ref()
+            .filter(|plan| grouping::rewrites(dialect) || plan.expand_total(dialect))
+            .map(|plan| (plan, order_sql.clone()));
         // Match ORDER BY against the original expression before folding its slot.
         for (index, literal) in constants {
             projection[index] = literal;
@@ -1590,6 +1793,29 @@ impl<'a> SelectContext<'a> {
                 "SELECT {rendered} FROM ({rows}\nFOR UPDATE OF {}0{suffix}) AS locked_rows",
                 self.alias_prefix
             )
+        } else if let Some((plan, order)) = rewritten {
+            let expand = |text: &str| {
+                replacements
+                    .iter()
+                    .fold(text.to_owned(), |text, (token, value)| {
+                        text.replace(token.as_str(), value)
+                    })
+            };
+            let filter = if filter_sql.is_empty() {
+                String::new()
+            } else {
+                format!("\nWHERE {filter_sql}")
+            };
+            let report = grouping::Report {
+                dialect,
+                prefix: &self.alias_prefix,
+                keys: grouping_keys.iter().map(|key| expand(key)).collect(),
+                projection: projection.iter().map(|column| expand(column)).collect(),
+                having: having_sql.as_deref().map(expand),
+                order: expand(&order),
+                distinct,
+            };
+            plan.rewrite(&report, |columns| self.render(columns, &filter, false))?
         } else {
             self.render(&rendered, &clauses, for_update.is_some())?
         };
@@ -1628,7 +1854,7 @@ impl<'a> SelectContext<'a> {
                     },
                     &format!("TOP ({n}) "),
                 );
-            } else if self.composition && has_order {
+            } else if (self.composition || self.ordered_text) && has_order {
                 // SQL Server requires TOP or OFFSET when this ordered read
                 // becomes the source of a count. Keep the sort and bindings.
                 sql.push_str("\nOFFSET 0 ROWS");
@@ -1690,7 +1916,6 @@ impl<'a> SelectContext<'a> {
             _ => Some(self.root.qualified_name()?),
         };
         let mut order_sql = order_sql;
-        let mut group_sql = group_sql;
         let mut having_sql = having_sql;
         for (token, value) in &replacements {
             order_sql = order_sql.replace(token, value);
@@ -1706,6 +1931,24 @@ impl<'a> SelectContext<'a> {
             for column in &mut projection {
                 *column = column.replace(token, value);
             }
+        }
+        // The enclosing SELECT contains each child, so it checks them too.
+        if !matches!(self.kind, Kind::Child) {
+            windows::validate(&sql, dialect, || {
+                (self.joins.is_empty() && self.scalar_sources.is_empty()).then(|| match self.kind {
+                    Kind::Derived(rows) => rows
+                        .fields()
+                        .iter()
+                        .map(|field| field.name.to_lowercase())
+                        .collect(),
+                    _ => self
+                        .root
+                        .columns
+                        .values()
+                        .map(|name| name.to_lowercase())
+                        .collect(),
+                })
+            })?;
         }
         if sql.contains(":env_") {
             for m in crate::sql_parameters::parameter_matches(&sql, self.table.dialect, None) {
@@ -1783,6 +2026,7 @@ impl<'a> SelectContext<'a> {
             filter: filter_sql,
             plan: crate::SelectPlan {
                 clauses: resolved,
+                recursions: Default::default(),
                 dependencies,
                 scoped: None,
                 warnings: Vec::new(),
@@ -1867,6 +2111,11 @@ impl<'a> SelectContext<'a> {
         };
         if let Some(dtype) = dtype {
             result.dtype = Some(dtype.clone());
+            result.typing = if model.undeclared.contains(name) {
+                inference::Typing::Assumed
+            } else {
+                inference::Typing::Known
+            };
         }
         if let Some(labels) = model.labels.get(name) {
             result.ui.extend(labels.clone());
@@ -1925,6 +2174,7 @@ impl<'a> SelectContext<'a> {
         );
         child.kind = Kind::Child;
         child.bound_projection = definition.projection.clone();
+        child.ordered_text = matches!(definition.mode, Some(many::RowMode::Join));
         child.collection = definition.mode.is_some() || definition.legacy.is_some();
         child.bound_order = definition.selected_order.clone();
         if let Some(call) = scalar {
@@ -1947,6 +2197,7 @@ impl<'a> SelectContext<'a> {
             offset: definition.offset,
             bag_fields: definition.bag_fields,
             having: definition.having.clone(),
+            inactive_order: definition.inactive_order.clone(),
             policies: crate::policies::PolicyOptions {
                 include_draft: !definition.exclude_draft,
                 include_deleted: !definition.exclude_deleted,
@@ -1963,6 +2214,16 @@ impl<'a> SelectContext<'a> {
         );
 
         let compiled = compiled?;
+        many::check_separator(definition.mode, &compiled.plan.columns)?;
+        self.value_type = if definition.legacy.is_some() {
+            None
+        } else if let (Some(cast), None, false) =
+            (&definition.cast, definition.mode, definition.exists)
+        {
+            inference::cast_dtype(cast, self.table.dialect).map(str::to_owned)
+        } else {
+            many::value_dtype(definition.mode, definition.exists, &compiled.plan.columns)
+        };
         // A selector exposes its leaf column, including nested selectors. Its
         // path, however, belongs to the child and cannot address the outer row.
         if let (Some(choice), [leaf]) = (

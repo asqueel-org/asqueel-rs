@@ -19,9 +19,9 @@ pub(crate) fn truthy(v: &Value) -> bool {
 #[derive(Clone, Default)]
 pub(crate) struct Policies {
     pub partition: Option<(String, String)>,
-    catalog: Option<(String, Vec<(String, String)>)>,
-    draft: Option<String>,
-    deleted: Option<String>,
+    pub catalog: Option<(String, Vec<(String, String)>)>,
+    pub draft: Option<String>,
+    pub deleted: Option<String>,
 }
 
 impl Policies {

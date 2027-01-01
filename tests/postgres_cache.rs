@@ -179,3 +179,44 @@ fn grouped_cache_parity() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "uses ASQUEEL_TEST_DSN pointing to a disposable PostgreSQL database"]
+fn computed_cache_freezes_sql_only() -> Result<(), Box<dyn std::error::Error>> {
+    let dsn = std::env::var("ASQUEEL_TEST_DSN")?;
+    let mut client = Client::connect(&dsn, NoTls)?;
+    cached_fetch::install(&mut client)?;
+    client.batch_execute("CREATE TEMP TABLE bill(id integer PRIMARY KEY,amount integer);INSERT INTO bill VALUES(1,7)")?;
+    let source = asqueel::asqueel!(db {implementation:"postgres"} [package {name:"app",sqlschema:"pg_temp",sqlprefix:false} [
+        table {name:"bill",pkey:"id"} [column {name:"id",dtype:"I"},column {name:"amount",dtype:"I"},
+        computedColumn {name:"score",depends_on:"$amount",dtype:"I"}]
+    ]])?;
+    let bill = Table::from_source(&source, "app.bill")?;
+    let owner = format!("computed{}", std::process::id());
+    let key = format!("{owner}:bill");
+    bill.fetch(
+        &mut client,
+        kw! {destinationName:&*key,columns:"$id,$score AS points",order_by:"$id"},
+    )?;
+    client.batch_execute("UPDATE bill SET amount=100")?;
+    let mut session = asqueel::PostgresSession::connect(&dsn)?;
+    session.register_computed("app.bill", "computedColumn_score", |s, row, _| {
+        Ok(serde_json::json!(
+            row["amount"].as_i64().unwrap() * s.current_env()["factor"].as_i64().unwrap()
+        ))
+    });
+    let cached = bill.cached(&key)?;
+    for factor in [2, 3] {
+        session
+            .current_env_mut()
+            .insert("factor".into(), factor.into());
+        let rows = cached.fetch_records(&mut client, &mut session, kw! {columns:"$points"})?;
+        assert_eq!(
+            serde_json::json!(rows),
+            serde_json::json!([{"points":factor*7}])
+        );
+    }
+    assert!(cached.sort(&mut client, Some("points")).is_err());
+    cached_fetch::cleanup(&mut client, &owner)?;
+    Ok(())
+}

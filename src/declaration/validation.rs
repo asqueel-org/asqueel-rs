@@ -62,14 +62,29 @@ pub(crate) fn virtual_relation(attrs: &Map<String, Json>) -> Result<(), String> 
     Ok(())
 }
 
+pub(crate) fn recursive_relation(attrs: &Map<String, Json>) -> Result<(), String> {
+    for key in ["relation", "through"] {
+        let value = attrs.get(key).filter(|v| !v.is_null());
+        if value.is_none() && key == "through" {
+            continue;
+        }
+        if value
+            .and_then(Json::as_str)
+            .is_none_or(|path| !path.trim().starts_with('@'))
+        {
+            return Err(format!("recursiveRelation: {key} requires a relation path"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn option_level(tag: &str) -> Option<&'static str> {
     match tag {
         "cachedFetch" | "fullTextCatalog" | "embeddingProfile" => Some("db"),
         "driver" => Some("connection"),
         "requires" | "type" => Some("package"),
-        "sysFields" | "hierarchical" | "counter" | "relidx" | "df" | "fullUpd" | "sysrecords"
-        | "release" | "retention" | "broadcast" | "archive" | "enabled_when" | "numbering"
-        | "fullText" | "embedding" | "attachments" => Some("table"),
+        "sysFields" | "hierarchical" | "counter" | "relidx" | "numbering" | "fullText"
+        | "embedding" | "attachments" => Some("table"),
         _ => None,
     }
 }
@@ -122,7 +137,7 @@ pub(super) fn system_field(field: &str, value: &Json) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn option(tag: &str, parent: &str, attrs: &Map<String, Json>) -> Result<(), String> {
+pub(super) fn option(tag: &str, attrs: &Map<String, Json>) -> Result<(), String> {
     if tag == "requires" {
         let valid = |v: &Json| {
             v.as_str()
@@ -135,11 +150,6 @@ pub(super) fn option(tag: &str, parent: &str, attrs: &Map<String, Json>) -> Resu
     }
     let required: &[&str] = match tag {
         "relidx" => &["relation"],
-        "sysrecords" => &["records"],
-        "release" => &["handlers"],
-        "retention" => &["field", "days"],
-        "enabled_when" => &["preference"],
-        "df" if parent == "column" => &["source"],
         _ => &[],
     };
     if attrs.get("enabled") != Some(&Json::Bool(false)) {
@@ -152,27 +162,7 @@ pub(super) fn option(tag: &str, parent: &str, attrs: &Map<String, Json>) -> Resu
             }
         }
     }
-    if tag == "df"
-        && attrs
-            .get(if parent == "column" {
-                "templates"
-            } else {
-                "source"
-            })
-            .is_some_and(|v| !v.is_null())
-    {
-        return Err("Invalid df scope".into());
-    }
-    for key in [
-        "linked_to",
-        "preference",
-        "field",
-        "parent",
-        "relation",
-        "source",
-        "caption_field",
-        "masterfield",
-    ] {
+    for key in ["linked_to", "field", "parent", "relation", "caption_field"] {
         if attrs
             .get(key)
             .filter(|v| !v.is_null())
@@ -213,19 +203,6 @@ pub(super) fn option(tag: &str, parent: &str, attrs: &Map<String, Json>) -> Resu
         for s in names {
             if s.trim().is_empty() || !seen.insert(s.trim()) {
                 return Err(bad());
-            }
-        }
-    }
-    for k in ["records", "handlers"] {
-        if let Some(map) = attrs.get(k).and_then(Json::as_object) {
-            for (key, value) in map {
-                if key.trim().is_empty()
-                    || (k == "handlers" && !key.chars().all(|c| c.is_ascii_digit()))
-                    || (!(k == "records" && value.is_object())
-                        && value.as_str().is_none_or(|s| s.trim().is_empty()))
-                {
-                    return Err(format!("Invalid {tag}.{k} entry"));
-                }
             }
         }
     }

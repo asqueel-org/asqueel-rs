@@ -64,7 +64,7 @@ def fixtures(dialect):
             measure = {
                 "pair": "to_json($owner AS client, $amount AS value)",
                 "json": "to_json($amount)",
-                "join": "join($amount,',','-')",
+                "join": "sum(COALESCE(CAST($amount AS text),'-'),',')",
             }[mode]
             t.subQueryColumn(f"ordered{i}", query=child, aggr=measure)
     child = pkg.table("sale", pkey="id")

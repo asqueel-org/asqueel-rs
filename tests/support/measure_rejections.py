@@ -13,15 +13,15 @@ INVALID = {
     "double": "@sales.sum(DISTINCT DISTINCT $amount) AS result",
     "mixed": "@sales.sum(DISTINCT ALL $amount) AS result",
     "all_star": "@sales.sum(ALL *) AS result",
-    "second_mixed": "@sales.aggregate(sum($amount AS n, ALL DISTINCT $amount AS s))",
-    "bundle_all_star": "@sales.aggregate(sum(ALL * AS s))",
+    "second_mixed": "@sales.aggregate(sum($amount) AS n, sum(ALL DISTINCT $amount) AS s)",
+    "bundle_all_star": "@sales.aggregate(sum(ALL *) AS s)",
     "count_double": "@sales.count(DISTINCT DISTINCT $amount) AS result",
-    "star": "@sales.aggregate(sum(* AS s))",
-    "distinct_star": "@sales.aggregate(sum(DISTINCT * AS s))",
-    "first_double": "@sales.aggregate(sum(DISTINCT DISTINCT $amount AS s))",
-    "second_star": "@sales.aggregate(sum($amount AS n, DISTINCT * AS s))",
-    "second_double": "@sales.aggregate(sum($amount AS n, DISTINCT DISTINCT $amount AS s))",
-    "missing": "@sales.aggregate(sum($amount AS n, DISTINCT AS s))",
+    "star": "@sales.aggregate(sum(*) AS s)",
+    "distinct_star": "@sales.aggregate(sum(DISTINCT *) AS s)",
+    "first_double": "@sales.aggregate(sum(DISTINCT DISTINCT $amount) AS s)",
+    "second_star": "@sales.aggregate(sum($amount) AS n, sum(DISTINCT *) AS s)",
+    "second_double": "@sales.aggregate(sum($amount) AS n, sum(DISTINCT DISTINCT $amount) AS s)",
+    "missing": "@sales.aggregate(sum($amount) AS n, sum(DISTINCT) AS s)",
 }
 
 
@@ -42,7 +42,7 @@ def run():
                 assert rust.get("error", "").endswith(
                     (
                         "requires one scalar expression",
-                        "requires an expression and at most one AS",
+                        "An aggregate argument requires one expression",
                     )
                 ), (label, rust)
                 record = {

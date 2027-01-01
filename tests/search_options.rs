@@ -369,3 +369,32 @@ fn unused_search_bindings_report_the_inputs_of_each_candidate() -> Result<(), Er
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires PostgreSQL with pgvector"]
+fn embedding_jobs_reject_stale_and_duplicate_results() -> Result<(), Box<dyn std::error::Error>> {
+    use asqueel::{CompiledQuery, FetchConnection, PostgresSession};
+    let mut db = PostgresSession::connect(&std::env::var("ASQUEEL_TEST_DSN")?)?;
+    let table = documents(3, json!(false))?;
+    let sql = |s: &str| CompiledQuery::new(s.to_owned(), Default::default());
+    db.fetch_query(&sql("CREATE TEMP TABLE doc(id integer PRIMARY KEY,body text,body_hash text GENERATED ALWAYS AS (md5(body)) STORED,body_emb vector(3),body_emb_hash text)"))?;
+    db.fetch_query(&sql("INSERT INTO doc VALUES (1,'first'),(2,'second')"))?;
+    let job = table.embedding_jobs(&mut db, "body", 1, None)?.remove(0);
+    assert_eq!(job["pkey"], 1);
+    assert_eq!(
+        table.embedding_jobs(&mut db, "body", 1, Some(json!(1)))?[0]["pkey"],
+        2
+    );
+    db.fetch_query(&sql("UPDATE doc SET body='new' WHERE id=1"))?;
+    let vector = json!([1, 0, 0]);
+    assert!(!table.store_embedding(&mut db, &job, &vector)?);
+    let next = table.embedding_jobs(&mut db, "body", 1, None)?.remove(0);
+    assert!(table.store_embedding(&mut db, &next, &vector)?);
+    assert!(!table.store_embedding(&mut db, &next, &vector)?);
+    assert_eq!(
+        table.embedding_jobs(&mut db, "body", 1, None)?[0]["pkey"],
+        2
+    );
+    db.rollback()?;
+    Ok(())
+}

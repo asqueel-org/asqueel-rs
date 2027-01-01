@@ -54,12 +54,12 @@ def source(dialect, schema, bits, folder, *, collections=()):
     t.column("details", dtype="X")
     meta = dict(labels, group="summary") if descriptive else {}
     t.compositeColumn("pair", columns="title,id", unique=unique, **meta)
-    t.pyColumn(
+    t.computedColumn(
         "computed",
-        required_columns=["id", "title"] if custom else "id,title",
+        depends_on=["id", "title"] if custom else "id,title",
         static=False,
         dtype="T",
-        **({"method": "calc"} if custom else {"py_method": "calc"}),
+        method="calc",
         **meta,
     )
     t.bagItemColumn(
@@ -174,12 +174,12 @@ def fixtures(dialect, schema):
                 (
                     "ordered_json",
                     "items",
-                    "$id,@sales.order_by('$amount DESC,$id DESC').aggregate(to_json($id AS __asqueel_order) AS ordered_ids)",
+                    "$id,@sales.aggregate(to_json($id AS __asqueel_order) AS ordered_ids, order_by='$amount DESC,$id DESC')",
                 ),
                 (
                     "ordered_join",
                     "items",
-                    "$id,@sales.order_by('$amount DESC,$id DESC').aggregate(join($id,',') AS joined_ids)",
+                    "$id,@sales.aggregate(sum($id,',') AS joined_ids, order_by='$amount DESC,$id DESC')",
                 ),
                 ("computed", "items", "$computed"),
                 ("interactive", "items", "$id,@filtered.count() AS n"),
