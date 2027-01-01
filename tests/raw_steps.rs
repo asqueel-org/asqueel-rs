@@ -551,3 +551,40 @@ fn reuse_never_skips_type_validation_or_collection_expansion() {
     }
     assert_eq!(c.plan_hits(), 0);
 }
+
+#[test]
+fn symbolic_parameters_never_hit_a_literal_plan() {
+    for op in ["select", "count"] {
+        for reference in ["$total", "@who.id"] {
+            let escaped = format!(r"\{reference}");
+            for (a, b) in [(escaped.as_str(), reference), (reference, escaped.as_str())] {
+                let mut warm = compiler();
+                for value in [a, b, "plain", reference, "$missing", "again"] {
+                    let r = json!({"operation":op,"table":"app.invoice","columns":"$id",
+                        "where":"$id = :v","sqlparams":{"v":value}});
+                    let wire = warm.compile(r.clone()).unwrap();
+                    assert_eq!(wire, compiler().compile(r.clone()).unwrap());
+                    let plan = warm.query(r.clone()).unwrap();
+                    let fresh = compiler().query(r).unwrap();
+                    assert_eq!(plan.sql, fresh.sql);
+                    assert_eq!(plan.params, fresh.params);
+                    assert_eq!(plan.params.contains_key("v"), value != reference);
+                }
+                assert!(warm.plan_hits() >= 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_table_keeps_symbolic_values_out_of_literal_plans() {
+    use asqueel::{kw, Table};
+    let t = Table::new("main", "items", &[("code", "code"), ("name", "name")]).unwrap();
+    for value in ["tea", "coffee", "$name", r"\$name", "$name"] {
+        let q = t
+            .query(kw! {columns:"$code",where:"$code=:v", v:value})
+            .unwrap();
+        assert_eq!(q.params.contains_key("v"), value != "$name");
+    }
+    assert!(t.plan_hits() > 0);
+}
