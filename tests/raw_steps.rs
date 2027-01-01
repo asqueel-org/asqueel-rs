@@ -554,6 +554,14 @@ fn reuse_never_skips_type_validation_or_collection_expansion() {
 
 #[test]
 fn symbolic_parameters_never_hit_a_literal_plan() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE invoice(id int,total int,who int);
+        CREATE TABLE customer(id int);
+        INSERT INTO customer VALUES (1),(2);
+        INSERT INTO invoice VALUES (1,1,1),(2,0,1);",
+    )
+    .unwrap();
     for op in ["select", "count"] {
         for reference in ["$total", "@who.id"] {
             let escaped = format!(r"\{reference}");
@@ -568,7 +576,18 @@ fn symbolic_parameters_never_hit_a_literal_plan() {
                     let fresh = compiler().query(r).unwrap();
                     assert_eq!(plan.sql, fresh.sql);
                     assert_eq!(plan.params, fresh.params);
-                    assert_eq!(plan.params.contains_key("v"), value != reference);
+                    let mut stmt = db.prepare(&plan.sql).unwrap();
+                    if value == reference {
+                        assert_eq!(stmt.parameter_count(), 0);
+                        let rows = stmt
+                            .query_map([], |r| r.get::<_, i64>(0))
+                            .unwrap()
+                            .collect::<Result<Vec<_>, _>>()
+                            .unwrap();
+                        assert_eq!(rows, vec![1]);
+                    } else {
+                        assert_eq!(stmt.parameter_index(":v").unwrap(), Some(1));
+                    }
                 }
                 assert!(warm.plan_hits() >= 2);
             }
@@ -580,11 +599,29 @@ fn symbolic_parameters_never_hit_a_literal_plan() {
 fn direct_table_keeps_symbolic_values_out_of_literal_plans() {
     use asqueel::{kw, Table};
     let t = Table::new("main", "items", &[("code", "code"), ("name", "name")]).unwrap();
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE items(code text,name text);
+        INSERT INTO items VALUES ('TEA','TEA'),('$name','Coffee');",
+    )
+    .unwrap();
     for value in ["tea", "coffee", "$name", r"\$name", "$name"] {
         let q = t
             .query(kw! {columns:"$code",where:"$code=:v", v:value})
             .unwrap();
-        assert_eq!(q.params.contains_key("v"), value != "$name");
+        let mut stmt = db.prepare(&q.sql).unwrap();
+        if value == "$name" {
+            let code: String = stmt.query_row([], |r| r.get(0)).unwrap();
+            assert_eq!(code, "TEA");
+        } else {
+            assert_eq!(stmt.parameter_index(":v").unwrap(), Some(1));
+            if value.starts_with('\\') {
+                let code: String = stmt
+                    .query_row([q.params["v"].as_str().unwrap()], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(code, "$name");
+            }
+        }
     }
     assert!(t.plan_hits() > 0);
 }
