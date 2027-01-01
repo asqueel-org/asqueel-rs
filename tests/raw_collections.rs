@@ -140,7 +140,7 @@ const MARKED: &str = "#total #THIS.id 26";
 const NATIVE_TEXT: &str = "it's  a as b ,c\nsecond";
 fn native_projection(t: &Table) -> Test<asqueel::CompiledQuery> {
     assert!(t.query(kw! {columns:"$unused_total"}).is_err());
-    Ok(t.query(kw!{columns:"$marked, 'it''s  a as b ,c\nsecond' aS title, $id /* ignored , AS ) $missing #total */\nAS\tkey_id, @orders.aggregate(sum($amount aS net))",where:"$id=1"})?)
+    Ok(t.query(kw!{columns:"$marked, 'it''s  a as b ,c\nsecond' aS title, $id /* ignored , AS ) $missing #total */\nAS\tkey_id, @orders.aggregate(sum($amount) aS net)",where:"$id=1"})?)
 }
 
 fn ordered_selector(t: &Table) -> Test<asqueel::CompiledQuery> {
@@ -164,7 +164,7 @@ fn nested_order(t: &Table) -> Test<asqueel::CompiledQuery> {
 }
 
 fn ordered_measures(t: &Table, relation: &str) -> Test<asqueel::CompiledQuery> {
-    let columns=format!("$id,@{relation}.order_by('CASE WHEN $id=:preferred THEN 0 ELSE 1 END,$id DESC').aggregate(join($id,',') AS ids,to_json($id) AS entries,count() AS n)");
+    let columns=format!("$id,@{relation}.aggregate(sum($id,',') AS ids,to_json($id) AS entries,count() AS n, order_by='CASE WHEN $id=:preferred THEN 0 ELSE 1 END,$id DESC')");
     Ok(t.query(kw! {columns:columns,order_by:"$id",sqlparams:json!({"preferred":11})})?)
 }
 
@@ -331,7 +331,6 @@ fn plan_hint(t: &Table, hint: Option<bool>) -> Test<asqueel::CompiledQuery> {
         .query(kw! {columns:"*",order_by:"$id"})
         .compiled()?;
     assert_eq!(result.params.len(), 1);
-    assert!(!result.sql.contains("LATERAL"));
     Ok(result)
 }
 fn expected() -> Vec<Vec<Option<i64>>> {
@@ -417,7 +416,7 @@ fn postgres_collections() -> Test {
         assert_eq!(rows[0].get::<_, String>("txt"), "it's :owner #ENV(no)");
     }
     let query = t.query(kw!{
-        columns:r#"$id,$tag$' , AS :owner @missing.id #ENV(no) $tag$ AS "a$$b",@orders.order_by('$id').aggregate(join($id,$s$, :owner $s$) AS ids)"#,
+        columns:r#"$id,$tag$' , AS :owner @missing.id #ENV(no) $tag$ AS "a$$b",@orders.aggregate(sum($id,$s$, :owner $s$) AS ids, order_by='$id')"#,
         where:"$id=:owner AND $$:hidden$$=$q$:hidden$q$",owner:1
     })?;
     for (owner, expected) in [
@@ -470,7 +469,7 @@ fn postgres_collections() -> Test {
         .fetch(&mut c)?;
     assert_eq!(empty.len(), 1);
     assert_eq!(empty[0].get::<_, i32>(0), 3);
-    let names = t.plan_query(kw!{columns:r#"@orders.aggregate(sum($amount AS "Order Total"),count() AS "Number of orders")"#})?;
+    let names = t.plan_query(kw!{columns:r#"@orders.aggregate(sum($amount) AS "Order Total",count() AS "Number of orders")"#})?;
     assert_eq!(names.columns[0].name, "Order Total");
     assert_eq!(names.columns[1].name, "Number of orders");
     let nested = t.query(kw! {columns:NESTED,order_by:"$id"})?;
@@ -579,6 +578,8 @@ fn postgres_collections() -> Test {
         assert_eq!(query.fetch(&mut c)?.len(), n);
     }
     let q = plan_hint(&t, Some(true))?;
+    // The limited @recent source is shared on PostgreSQL, unlike SQLite.
+    assert!(q.sql.contains("LEFT JOIN LATERAL"), "{}", q.sql);
     let rows = q.fetch(&mut c)?;
     let result: Vec<Vec<Option<i64>>> = rows
         .iter()
@@ -664,7 +665,7 @@ fn sqlite_collections() -> Test {
         .rebind(&[("floor".into(), json!(null))].into())?
         .query_sqlite(&db, |r| r.get::<_, i32>(0))?;
     assert_eq!(empty, [3]);
-    let names = t.plan_query(kw!{columns:r#"@orders.aggregate(sum($amount AS "Order Total"),count() AS "Number of orders")"#})?;
+    let names = t.plan_query(kw!{columns:r#"@orders.aggregate(sum($amount) AS "Order Total",count() AS "Number of orders")"#})?;
     assert_eq!(names.columns[0].name, "Order Total");
     assert_eq!(names.columns[1].name, "Number of orders");
     let nested = t.query(kw! {columns:NESTED,order_by:"$id"})?;
@@ -731,6 +732,7 @@ fn sqlite_collections() -> Test {
     })?;
     assert_eq!(rows, [BUCKETS.to_vec()]);
     let q = plan_hint(&t, Some(true))?;
+    assert!(!q.sql.contains("LATERAL"));
     let rows = q.query_sqlite(&db, |r| {
         (0..r.as_ref().column_count())
             .map(|i| r.get(i))
@@ -756,7 +758,8 @@ fn malformed_collections() -> Test {
             "@orders.count(*)",
             "@orders.sum()",
             "@orders.sum($id as x)",
-            "@orders.aggregate(sum($amount AS two words))",
+            "@orders.aggregate(sum($amount) AS two words)",
+            "@orders.aggregate(sum($amount AS total))",
             "@orders.sum($score,)",
             "@orders.@max($score).@owner.@orders.exists()",
             "@orders.avg($id,$score)",
@@ -779,7 +782,7 @@ fn malformed_collections() -> Test {
             "@orders.aggregate(count(),pivot=($kind,[1,'a']))",
             "@orders.aggregate(to_json($id),pivot=($kind,[1]))",
             r#"@orders.aggregate(count() AS "Order Count",pivot=($kind,[1]))"#,
-            r#"@orders.aggregate(sum($amount AS "Order Total"),pivot=($kind,[1]))"#,
+            r#"@orders.aggregate(sum($amount) AS "Order Total",pivot=($kind,[1]))"#,
             "@orders.aggregate(count() AS n, sum($amount) AS N, pivot=($kind,[1]))",
             "@orders.aggregate(count() AS n, sum($amount) AS s, pivot=($kind,[0:513]))",
         ] {
@@ -808,6 +811,9 @@ fn export_dialects() -> Test {
             assert!(!clauses.sql.contains("CASE WHEN 3 IS NULL"));
         }
         let rows = plan_hint(&t, None)?;
+        if dialect == "mssql" {
+            assert!(!rows.sql.contains("LATERAL"), "{dialect}: {}", rows.sql);
+        }
         let page = t.query(
             kw! {columns:"$id,@orders.exists() AS has_sales",order_by:"$id",limit:1,offset:1},
         )?;
@@ -872,11 +878,17 @@ fn selector_retains_leaf_metadata() -> Test {
             columns:"@orders.@max($score).label AS best,@orders.@max($id).@owner.id AS client,@orders.@max($score).@owner.@orders.@min($id).day AS earliest,@orders.sum($amount) AS total,@projected_sales.@min($id).label AS caption,@projected_sales.@max($id).@owner.id AS related"
         })?;
         assert_eq!(plan.columns.len(), 6);
+        // The sum of an integer column follows the backend widening.
+        let sum = match dialect {
+            "mysql" => "N",
+            "mssql" => "I",
+            _ => "L",
+        };
         for (c, (alias, dtype, source)) in plan.columns.iter().zip([
             ("best", Some("T"), Some("app.sale.label")),
             ("client", Some("I"), Some("app.customer.id")),
             ("earliest", Some("D"), Some("app.sale.day")),
-            ("total", None, None),
+            ("total", Some(sum), None),
             ("caption", Some("T"), Some("app.sale.label")),
             ("related", Some("I"), Some("app.customer.id")),
         ]) {
@@ -946,7 +958,7 @@ fn scalar_only_bundle_validates_its_order_in_collection_scope() -> Test {
             ("groups", "$total", "$amount"),
         ] {
             let ordered = |order: &str| {
-                format!("@{relation}.order_by('{order}').aggregate(count() AS n,count() AS m)")
+                format!("@{relation}.aggregate(count() AS n,count() AS m, order_by='{order}')")
             };
             for term in [
                 invalid,
@@ -970,7 +982,7 @@ fn scalar_only_bundle_validates_its_order_in_collection_scope() -> Test {
         }
         let plain = t.plan_query(kw! {columns:"@orders.aggregate(count() AS n)"})?;
         let related = t.plan_query(
-            kw! {columns:"@orders.order_by('@owner.id DESC').aggregate(count() AS n)"},
+            kw! {columns:"@orders.aggregate(count() AS n, order_by='@owner.id DESC')"},
         )?;
         assert_eq!(plain.sql, related.sql);
     }
@@ -1227,8 +1239,7 @@ fn projected_collection_keeps_declared_order() -> Test {
     let db = rusqlite::Connection::open_in_memory()?;
     db.execute_batch(DATA)?;
     let t = model("sqlite", "main")?;
-    let q =
-        t.query(kw! {columns:"@sorted_sales.aggregate(join($id,',') AS ids)",order_by:"$id"})?;
+    let q = t.query(kw! {columns:"@sorted_sales.aggregate(sum($id,',') AS ids)",order_by:"$id"})?;
     let rows = q.query_sqlite(&db, |r| r.get::<_, String>(0))?;
     assert_eq!(rows, ["12,11,10,13", "14", ""]);
     Ok(())

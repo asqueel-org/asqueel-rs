@@ -21,6 +21,8 @@ pub(in crate::select) struct Scalar {
     pub(super) predicate: Option<String>,
     pub(super) exists_nodes: Vec<crate::asql_grammar::Node>,
     pub(super) choice: Option<choice::Choice>,
+    /// The inline `@(...)` that restricts the rows of a scalar aggregate.
+    pub(super) filter: Option<choice::Choice>,
     pub(in crate::select) name: MeasureName,
     pub(in crate::select) origin: std::cell::RefCell<Option<crate::select::ResultColumn>>,
 }
@@ -97,6 +99,7 @@ impl<'a> SelectContext<'a> {
             inputs.push(&choice.condition);
             inputs.extend(choice.order.iter().map(|term| term.text.as_str()));
         }
+        inputs.extend(call.filter.iter().flat_map(choice::Choice::inputs));
         let usage =
             self.current
                 .collection(&call.path, &op, inputs, None, None, self.table.dialect);
@@ -107,6 +110,7 @@ impl<'a> SelectContext<'a> {
                 scalar: Some(call),
                 projection: Some(&call.projection),
                 spec: call.choice.as_ref(),
+                filter: call.filter.as_ref(),
                 predicate: call.predicate.as_deref(),
                 exists: call.predicate.is_some(),
                 mode: None,
@@ -151,8 +155,13 @@ impl<'a> SelectContext<'a> {
                 def.and_condition(predicate);
             }
         } else {
+            let unread = match &call.filter {
+                Some(filter) => self.filter_rows(owner, base, &mut def, filter, active, usage)?,
+                None => None,
+            };
             def.order = None;
-            def.selected_order = None;
+            def.inactive_order = self.inactive_order(unread.as_ref(), None, false);
+            def.selected_order = unread;
         }
         self.subquery(
             owner,

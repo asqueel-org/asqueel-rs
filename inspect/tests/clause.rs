@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn inspect_reports_ordering_byte_offsets_after_unicode() {
-    let text = "'caffè' AS title, @items.order_by('$id').aggregate(count() AS n)";
+    let text = "'caffè' AS title, @items.aggregate(count() AS n, order_by='$id')";
     let mut child = Command::new(env!("CARGO_BIN_EXE_asqueel-inspect"))
         .arg("columns")
         .stdin(Stdio::piped())

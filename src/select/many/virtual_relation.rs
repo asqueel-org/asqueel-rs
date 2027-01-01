@@ -134,6 +134,15 @@ impl<'a> SelectContext<'a> {
             if !visited.insert(key.clone()) {
                 return Err(Error::Relation(format!("Cyclic virtual relation: {key}")));
             }
+            if relation.recursive {
+                let (table, sql) = self.recursive_condition(relation, owner, base, active)?;
+                if conditions.is_empty() {
+                    source.correlation = sql;
+                } else {
+                    conditions.push((sql, owner, base));
+                }
+                break table;
+            }
             if visited.len() > 1
                 && relation
                     .limit
@@ -238,13 +247,22 @@ impl<'a> SelectContext<'a> {
             return Ok(());
         }
         let target = self.table.relation_target(&def.table)?;
-        self.current.many[usage].limit_per_owner = def.limit;
-        let order = super::choice::Choice::default().sort(
-            &super::choice::fallback_order(def.order.as_deref())?,
-            &super::choice::keys(target)?,
-            false,
-        );
-        let prefix = format!("{}{base}_slice", self.alias_prefix);
+        // The smallest limit bounds the rows of one owner.
+        let used = &mut self.current.many[usage].limit_per_owner;
+        *used = (*used).into_iter().chain(def.limit).min();
+        // An inline filter supplies its own order or inherits a sliced one.
+        let order = match def.selected_order.take() {
+            Some(order) => order,
+            None => super::choice::Choice::default().sort(
+                &super::choice::fallback_order(def.order.as_deref())?,
+                &super::choice::keys(target)?,
+                false,
+            ),
+        };
+        // An inline limit on a bounded relation reads the bounded rows.
+        let source = def.source_sql.take();
+        let step = if source.is_some() { "rows" } else { "slice" };
+        let prefix = format!("{}{base}_{step}", self.alias_prefix);
         let mut child = SelectContext::new(
             self.table,
             target,
@@ -254,6 +272,7 @@ impl<'a> SelectContext<'a> {
         );
         child.kind = super::super::Kind::Child;
         child.inherited = active.clone();
+        child.source_sql = source;
         self.correlate(
             &mut child,
             &def.correlation,

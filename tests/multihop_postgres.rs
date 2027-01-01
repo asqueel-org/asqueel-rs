@@ -41,6 +41,8 @@ struct Case {
 #[serde(untagged)]
 enum Expected {
     Plan { sql: String, rows: Vec<Value> },
+    Ordered { joins: usize, rows: Vec<Value> },
+    InvalidAggregate { invalid_aggregate: bool },
     Rejected { kind: String, error: String },
 }
 
@@ -110,7 +112,41 @@ fn compare_python_plans_and_native_rows() -> Result<(), Box<dyn std::error::Erro
         };
         let result = table.plan_query(options());
         let (sql, expected_rows) = match case.expected {
-            Expected::Plan { sql, rows } => (sql, rows),
+            Expected::Plan { sql, rows } => {
+                assert_eq!(
+                    result.as_ref().expect(&case.name).sql,
+                    sql,
+                    "SQL for {}",
+                    case.name
+                );
+                (sql, rows)
+            }
+            Expected::Ordered { joins, rows } => {
+                let plan = result.as_ref().expect(&case.name);
+                assert_eq!(
+                    plan.sql.matches("LEFT JOIN").count(),
+                    joins,
+                    "joins for {}",
+                    case.name
+                );
+                (plan.sql.clone(), rows)
+            }
+            Expected::InvalidAggregate { invalid_aggregate } => {
+                assert!(invalid_aggregate);
+                let error = result.expect_err(&case.name);
+                assert!(
+                    matches!(
+                        error,
+                        Error::Relation(_)
+                            | Error::Expression(_)
+                            | Error::UnsupportedFeature(_)
+                            | Error::Query(_)
+                    ),
+                    "{}: {error:?}",
+                    case.name
+                );
+                continue;
+            }
             Expected::Rejected { kind, error } => {
                 let actual = result.expect_err(&case.name);
                 let actual_kind = match actual {
@@ -126,7 +162,6 @@ fn compare_python_plans_and_native_rows() -> Result<(), Box<dyn std::error::Erro
             }
         };
         let plan = result.map_err(|err| format!("plan for {}: {err}", case.name))?;
-        assert_eq!(plan.sql, sql, "SQL for {}", case.name);
         if let Some(ref inputs) = case.input_parameters {
             assert_eq!(
                 &plan.input_parameters, inputs,

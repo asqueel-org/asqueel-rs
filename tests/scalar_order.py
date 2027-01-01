@@ -51,7 +51,7 @@ def run(dialect):
         path.with_name("schema").write_text(schema)
         cases = {"base": BASE}
         for name, value in {**ORDERS, **INVALID}.items():
-            cases[name] = f"$id,@sales.order_by('{value}')" + MEASURES
+            cases[name] = BASE.removesuffix(")") + f",order_by='{value}')"
         inputs = fixtures(dialect, schema, cases)
         for group in inputs:
             for case in group["cases"]:

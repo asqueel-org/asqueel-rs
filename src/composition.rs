@@ -3,12 +3,22 @@
 //! Port of Python `read_composition.py` and `projected_relations.py`. The
 //! algorithm is the same on every backend. The `QueryCompiler` of the table
 //! supplies the SQL that differs: set operands, output names and name length.
+#[cfg(not(target_arch = "wasm32"))]
+mod cursor;
+mod describe;
 mod search;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod transfer;
+#[cfg(not(target_arch = "wasm32"))]
+mod writes;
 use crate::casefold::casefold;
 use crate::compiler::QueryCompiler;
 use crate::query::{QueryArg, ScopeRole};
-use crate::select::{ResultColumn, DERIVED_FROM};
+use crate::select::{inference::Typing, ResultColumn, DERIVED_FROM};
 use crate::{ident, CompiledQuery, Error, Formula, Kwargs, SelectPlan, Table, TableModel};
+#[cfg(not(target_arch = "wasm32"))]
+pub use cursor::QueryCursor;
+pub use describe::QueryDescription;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -116,6 +126,33 @@ impl<'t> SqlQuery<'t> {
         }
     }
 
+    /// Group by each prefix of the dimensions, from the detail to the grand total.
+    /// `($a, $b)` is one composite dimension.
+    pub fn rollup(self, dimensions: &str) -> Result<Self, Error> {
+        self.grouped("rollup", dimensions.into())
+    }
+
+    /// Group by each combination of the dimensions. N dimensions produce 2^N sets.
+    pub fn cube(self, dimensions: &str) -> Result<Self, Error> {
+        self.grouped("cube", dimensions.into())
+    }
+
+    /// Group by the given sets only. An empty string is the grand total.
+    /// A repeated set returns its rows again.
+    pub fn grouping_sets(self, sets: &[&str]) -> Result<Self, Error> {
+        self.grouped("grouping_sets", sets.into())
+    }
+
+    fn grouped(mut self, option: &'static str, value: QueryArg) -> Result<Self, Error> {
+        if !matches!(self.source, Source::Table | Source::Derived(_)) {
+            return Err(Error::Composition(format!(
+                "Call query() before {option}: this read has no projection of its own"
+            )));
+        }
+        self.options.push((option, value));
+        Ok(self)
+    }
+
     /// Name a reusable common table expression. Clones share a single definition.
     pub fn cte(&self, name: &str, materialized: Option<bool>) -> Result<Self, Error> {
         if !crate::symbol(name) {
@@ -192,6 +229,81 @@ impl<'t> SqlQuery<'t> {
         self.combine(other, "EXCEPT")
     }
 
+    /// Return a fresh query for this call. Validate substitutions against the
+    /// compiled public parameters before changing any branch of a composition.
+    pub fn with_params(&self, values: BTreeMap<String, Value>) -> Result<Self, Error> {
+        self.compiled()?.rebind(&values)?;
+        let mut result = self.clone();
+        result.replace_params(&values);
+        Ok(result)
+    }
+
+    fn replace_params(&mut self, values: &BTreeMap<String, Value>) {
+        for (key, arg) in &mut self.options {
+            match (*key, arg) {
+                ("sqlparams", QueryArg::Bindings(p)) => {
+                    for (k, v) in p {
+                        if let Some(new) = values.get(*k) {
+                            *v = new.clone();
+                        }
+                    }
+                }
+                ("sqlparams", QueryArg::Json(Value::Object(p))) => {
+                    for (k, v) in p {
+                        if let Some(new) = values.get(k) {
+                            *v = new.clone();
+                        }
+                    }
+                }
+                (name, QueryArg::Json(v))
+                    if !matches!(
+                        name,
+                        "columns"
+                            | "where"
+                            | "having"
+                            | "limit"
+                            | "offset"
+                            | "group_by"
+                            | "order_by"
+                            | "distinct"
+                            | "rollup"
+                            | "cube"
+                            | "grouping_sets"
+                            | "for_update"
+                            | "bagFields"
+                            | "addPkeyColumn"
+                            | "exclude_draft"
+                            | "excludeDraft"
+                            | "ignore_partition"
+                            | "ignorePartition"
+                            | "exclude_logical_deleted"
+                            | "excludeLogicalDeleted"
+                            | "sqlparams"
+                    ) =>
+                {
+                    if let Some(new) = values.get(name) {
+                        *v = new.clone();
+                    }
+                }
+                _ => (),
+            }
+        }
+        for (k, v) in &mut self.bindings {
+            if let Some(new) = values.get(k) {
+                *v = new.clone();
+            }
+        }
+        match &mut self.source {
+            Source::Derived(q) => q.replace_params(values),
+            Source::Set(_, a, b) => {
+                a.replace_params(values);
+                b.replace_params(values);
+            }
+            Source::Cte(_, _, q) => std::sync::Arc::make_mut(q).replace_params(values),
+            _ => (),
+        }
+    }
+
     /// The named SELECT plan before the adapter prepares literal values.
     pub fn plan(&self) -> Result<SelectPlan, Error> {
         match self.source {
@@ -233,7 +345,44 @@ impl<'t> SqlQuery<'t> {
     }
 
     fn compile_live(&self, count: bool) -> Result<CompiledQuery, Error> {
-        let mut plan = self.read_plan(count)?;
+        Ok(self.compile_application(count)?.0)
+    }
+
+    pub(crate) fn compile_application(
+        &self,
+        count: bool,
+    ) -> Result<(CompiledQuery, Option<crate::select::computed::Plan>), Error> {
+        // The raw bridge owns a model-wide cache. Direct Rust clients keep
+        // their plans on the table and always prepare fresh driver arguments.
+        let shape = if matches!(self.source, Source::Table)
+            && self.bindings.is_empty()
+            && self.table.methods.is_none()
+        {
+            crate::raw::reuse::Shape::table(&self.options, count, &self.table.environment)
+        } else {
+            None
+        };
+        let cache = &self.table.read_plans;
+        if let Some(p) = shape.as_ref().and_then(|key| cache.get(key)) {
+            return self.prepare_read(p, count);
+        }
+        let plan = self.read_plan(count)?;
+        let saved = shape
+            .filter(|key| key.admits(&plan))
+            .map(|k| (k, plan.clone()));
+        let result = self.prepare_read(plan, count)?;
+        if let Some((key, p)) = saved {
+            cache.put(key, p);
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn prepare_read(
+        &self,
+        mut plan: SelectPlan,
+        count: bool,
+    ) -> Result<(CompiledQuery, Option<crate::select::computed::Plan>), Error> {
+        let computed = plan.columns.first().and_then(|c| c.computed.clone());
         // #ENV is a compilation-time literal. A SELECT retains its original
         // literals even if partition changes require a fresh WHERE clause.
         // Python SqlQuery.count invalidates literal expansions on an env change.
@@ -268,7 +417,7 @@ impl<'t> SqlQuery<'t> {
             }
             live.retain(snapshot.own(self), count, context);
         }
-        Ok(result)
+        Ok((result, computed))
     }
 
     pub(crate) fn at_snapshot(
@@ -847,10 +996,13 @@ fn set_fields(left: &[ResultColumn], right: &[ResultColumn]) -> Result<Vec<Resul
     }
     let mut result = Vec::new();
     for (a, b) in left.iter().zip(right) {
-        let (left_type, right_type) = (
-            type_family(a.dtype.as_deref()),
-            type_family(b.dtype.as_deref()),
-        );
+        // Only declared dtypes can reject a set operation.
+        let family = |column: &ResultColumn| {
+            (column.typing != Typing::Inferred)
+                .then(|| type_family(column.dtype.as_deref()))
+                .flatten()
+        };
+        let (left_type, right_type) = (family(a), family(b));
         if left_type.is_some() && right_type.is_some() && left_type != right_type {
             return Err(Error::Composition(format!(
                 "Incompatible types for set column {}: {} and {}",
@@ -876,6 +1028,7 @@ fn set_fields(left: &[ResultColumn], right: &[ResultColumn]) -> Result<Vec<Resul
                     None
                 },
                 encrypted: a.encrypted.clone(),
+                typing: a.typing.max(b.typing),
                 ..Default::default()
             });
         }
@@ -910,6 +1063,7 @@ struct Scopes<'c, C: QueryCompiler + ?Sized> {
     warnings: Vec<crate::UnusedQueryParameterWarning>,
     serial: usize,
     ctes: IndexMap<String, (usize, Rows, String)>,
+    recursions: BTreeMap<String, String>,
 }
 
 impl<C: QueryCompiler + ?Sized> Scopes<'_, C> {
@@ -1070,6 +1224,7 @@ impl<C: QueryCompiler + ?Sized> Scopes<'_, C> {
         sql.push_str(&plan.sql[pos..]);
         let fields = self.fields(&plan)?;
         self.warnings.extend(plan.warnings);
+        self.recursions.extend(plan.recursions);
         for (key, value) in plan.context {
             if self.context.get(&key).is_some_and(|old| old != &value) {
                 return Err(Error::Composition(format!(
@@ -1134,6 +1289,7 @@ pub(crate) fn compile_composition<C: QueryCompiler + ?Sized>(
         warnings: Vec::new(),
         serial: 0,
         ctes: IndexMap::new(),
+        recursions: BTreeMap::new(),
     };
     let mut rows = scopes.render(query, false)?;
     // Only carry an origin across a set when the branches agree.
@@ -1166,8 +1322,9 @@ pub(crate) fn compile_composition<C: QueryCompiler + ?Sized>(
             .join(", ");
         rows.sql = format!("WITH {definitions} {}", rows.sql);
     }
-    Ok(SelectPlan {
+    let mut plan = SelectPlan {
         clauses: None,
+        recursions: scopes.recursions,
         dependencies: rows.dependencies,
         scoped: Some(scopes.scoped),
         warnings: scopes.warnings,
@@ -1184,17 +1341,23 @@ pub(crate) fn compile_composition<C: QueryCompiler + ?Sized>(
         context: scopes.context,
         projected_terms: rows.fields.len(),
         columns: rows.fields,
-    })
+    };
+    plan.declare_recursions(query.table.dialect);
+    Ok(plan)
 }
 
 #[derive(serde::Deserialize)]
 pub(crate) struct CacheField {
+    pub(crate) computed: Option<crate::select::computed::Plan>,
     name: String,
     dtype: Option<String>,
     source: Option<String>,
     #[serde(default)]
     ui: BTreeMap<String, String>,
     origin: Option<ColumnOrigin>,
+    /// The dtype comes from expression inference, not from a declaration.
+    #[serde(default)]
+    inferred: bool,
 }
 
 impl Table {
@@ -1226,9 +1389,15 @@ impl Table {
             branch.push(field.origin);
             fields.push(ResultColumn {
                 name: field.name,
+                computed: field.computed,
                 dtype: field.dtype,
                 source: field.source,
                 ui: field.ui,
+                typing: if field.inferred {
+                    Typing::Inferred
+                } else {
+                    Typing::Known
+                },
                 ..Default::default()
             });
         }
@@ -1266,5 +1435,52 @@ impl Table {
 impl SqlQuery<'_> {
     pub(crate) fn cache_origins(&self, fields: &[ResultColumn]) -> Vec<Option<ColumnOrigin>> {
         fields.iter().map(|f| self.table.cache_origin(f)).collect()
+    }
+}
+
+impl SqlQuery<'_> {
+    /// Keep filters, ordering and pagination inside the physical key selection.
+    pub(crate) fn selection_keys(&self) -> Result<(SelectPlan, String), Error> {
+        if !matches!(self.source, Source::Table)
+            || self.options.iter().any(|(name, _)| {
+                matches!(
+                    *name,
+                    "group_by" | "having" | "rollup" | "cube" | "grouping_sets"
+                )
+            })
+        {
+            return Err(Error::UnsupportedFeature(
+                "Composed or grouped queries are read-only".into(),
+            ));
+        }
+        let model = &self.table.model;
+        if model.physical_keys.is_empty() {
+            return Err(Error::Query("A write requires a primary key".into()));
+        }
+        let mut cols = Vec::new();
+        let mut names = Vec::new();
+        for key in &model.physical_keys {
+            cols.push(format!("${key}"));
+            names.push(ident(
+                model
+                    .columns
+                    .get(key)
+                    .ok_or_else(|| Error::UnknownColumn(key.clone()))?,
+            )?);
+        }
+        let mut q = self.clone();
+        q.options.retain(|(k, _)| {
+            !matches!(*k, "columns" | "addPkeyColumn" | "bagFields" | "for_update")
+        });
+        q.options
+            .push(("columns", QueryArg::Json(Value::String(cols.join(",")))));
+        let plan = q.plan()?;
+        let key = if names.len() == 1 {
+            names.remove(0)
+        } else {
+            format!("({})", names.join(","))
+        };
+        let predicate = format!("{key} IN ({})", plan.sql);
+        Ok((plan, predicate))
     }
 }

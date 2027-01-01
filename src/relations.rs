@@ -15,6 +15,10 @@ pub(crate) struct VirtualRelation {
     pub relation: Option<String>,
     pub condition: Option<String>,
     pub ask: bool,
+    /// A recursiveRelation: `relation` collects rows at each level.
+    pub recursive: bool,
+    /// The path from a collected row to the next record of the owner table.
+    pub through: Option<String>,
     pub order: Option<String>,
     pub limit: Option<serde_json::Value>,
     pub offset: Option<serde_json::Value>,
@@ -39,6 +43,8 @@ impl VirtualRelation {
             table: text("table"),
             relation: text("relation"),
             condition: text("condition"),
+            recursive: node.node_tag.as_deref() == Some("recursiveRelation"),
+            through: text("through"),
             order: text("order_by"),
             limit: node
                 .attrs
@@ -273,7 +279,7 @@ impl Relations {
             is_virtual,
             switches_store: [switches_store(remote_pkg), switches_store(package)],
             condition,
-            insensitive: attr(node, "insensitive") == Some("Y"),
+            insensitive: node.attrs.get("insensitive") == Some(&true.into()),
             many: Endpoint {
                 table: owner.clone(),
                 column: column.label.clone(),
@@ -304,6 +310,12 @@ impl Relations {
         Ok(())
     }
 
+    pub fn names(&self, table: &str) -> impl Iterator<Item = &str> {
+        self.0
+            .get(table)
+            .into_iter()
+            .flat_map(|m| m.keys().map(String::as_str))
+    }
     pub fn contains(&self, table: &str, name: &str) -> bool {
         self.0
             .get(table)
@@ -437,16 +449,13 @@ impl Relations {
         if (explicit || self.forward_edge(&current, field).is_some())
             && attr(column, "dtype").is_none_or(str::is_empty)
         {
-            let dtype = models
-                .relation_target(&current)
-                .ok()
-                .and_then(|target| {
-                    target
-                        .dtypes
-                        .get(field)
-                        .or_else(|| target.virtual_dtypes.get(field))
-                })
-                .cloned();
+            let dtype = models.relation_target(&current).ok().and_then(|target| {
+                target
+                    .dtypes
+                    .get(field)
+                    .or_else(|| target.virtual_dtypes.get(field))
+                    .map(|dtype| (dtype.clone(), target.undeclared.contains(field)))
+            });
             let origin = if owner == models.model.fullname {
                 Some(&mut models.model)
             } else {
@@ -455,8 +464,11 @@ impl Relations {
                     .get_mut(&owner)
                     .and_then(|result| result.as_mut().ok())
             };
-            if let (Some(model), Some(dtype)) = (origin, dtype) {
+            if let (Some(model), Some((dtype, undeclared))) = (origin, dtype) {
                 model.virtual_dtypes.insert(column.label.clone(), dtype);
+                if undeclared {
+                    model.undeclared.insert(column.label.clone());
+                }
             }
         }
         if explicit {

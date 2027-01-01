@@ -94,6 +94,7 @@ impl SqliteDriver {
                 Ok(pattern.find(&item).is_some_and(|m| m.start() == 0))
             },
         )?;
+        crate::register_sqlite_regexp(&db)?;
         db.busy_timeout(Duration::from_secs(20))?;
         db.pragma_update(None, "foreign_keys", true)?;
         Ok(db)

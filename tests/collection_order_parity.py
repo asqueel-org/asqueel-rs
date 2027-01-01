@@ -61,7 +61,7 @@ def fixtures(dialect, tmp):
                 columns = (
                     f"$id,$records{i}"
                     if limited
-                    else f"$id,@sales.order_by('{order}').aggregate(to_json({COLUMNS}) AS entries)"
+                    else f"$id,@sales.aggregate(to_json({COLUMNS}) AS entries, order_by='{order}')"
                 )
                 cases.append(
                     dict(

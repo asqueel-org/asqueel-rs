@@ -1,4 +1,4 @@
-//! SQLite physical record plans for hosts handling record lifecycle and codecs.
+//! SQLite and PostgreSQL physical record plans for hosts handling record lifecycle and codecs.
 //! Column descriptors and value expressions come from the trusted model only.
 use crate::{ident, Error};
 use serde::Deserialize;
@@ -31,22 +31,26 @@ struct Write {
     partition: Option<Partition>,
 }
 
-fn predicate(w: &mut Write) -> Result<String, Error> {
-    if w.keys.is_empty() {
-        return Err(Error::Query("A write requires a primary key".into()));
-    }
-    let mut parts = Vec::new();
-    for (i, (field, value)) in w.keys.drain(..).enumerate() {
-        let key = format!("__pkey__{i}");
-        if w.data.contains_key(&key) {
-            return Err(Error::Query(format!(
-                "record keys named as key parameters: {key}"
-            )));
+fn predicate(w: &mut Write, selected: Option<String>) -> Result<String, Error> {
+    let key_clause = if let Some(clause) = selected {
+        clause
+    } else {
+        if w.keys.is_empty() {
+            return Err(Error::Query("A write requires a primary key".into()));
         }
-        parts.push(format!("{}=:{key}", ident(&field)?));
-        w.data.insert(key, value);
-    }
-    let key_clause = parts.join(" AND ");
+        let mut parts = Vec::new();
+        for (i, (field, value)) in w.keys.drain(..).enumerate() {
+            let key = format!("__pkey__{i}");
+            if w.data.contains_key(&key) {
+                return Err(Error::Query(format!(
+                    "record keys named as key parameters: {key}"
+                )));
+            }
+            parts.push(format!("{}=:{key}", ident(&field)?));
+            w.data.insert(key, value);
+        }
+        parts.join(" AND ")
+    };
     let Some(policy) = w.partition.take() else {
         return Ok(key_clause);
     };
@@ -69,6 +73,12 @@ fn predicate(w: &mut Write) -> Result<String, Error> {
 }
 
 pub(crate) fn compile(value: Value) -> Result<Value, Error> {
+    compile_selected(value, None)
+}
+pub(crate) fn compile_selected(
+    value: Value,
+    selection: Option<(crate::SelectPlan, String)>,
+) -> Result<Value, Error> {
     let mut w: Write = serde_json::from_value(value).map_err(|e| Error::Query(e.to_string()))?;
     let table = format!("{}.{}", ident(&w.schema)?, ident(&w.table)?);
     let insert = w.operation == "insert";
@@ -105,6 +115,31 @@ pub(crate) fn compile(value: Value) -> Result<Value, Error> {
             values.push(format!(":{key}"));
         }
     }
+    let selected = if let Some((plan, predicate)) = selection {
+        if insert || !w.keys.is_empty() {
+            return Err(Error::Query("Expected a selection update or delete".into()));
+        }
+        let mut params: Map<String, Value> = plan.params.into_iter().collect();
+        for v in &mut values {
+            if let Some(key) = v.strip_prefix(':').filter(|x| crate::symbol(x)) {
+                let Some(value) = w.data.get(key) else {
+                    continue;
+                };
+                let mut name = format!("__set_{}", params.len());
+                while params.contains_key(&name) {
+                    name.push('_');
+                }
+                params.insert(name.clone(), value.clone());
+                *v = format!(":{name}");
+            }
+        }
+        w.data = params;
+        returning = vec!["1 AS affected".into()];
+        Some(predicate)
+    } else {
+        None
+    };
+    let count_rows = selected.is_some();
     let mut sql = match w.operation.as_str() {
         "insert" if columns.is_empty() => format!("INSERT INTO {table} DEFAULT VALUES"),
         "insert" => format!(
@@ -122,12 +157,15 @@ pub(crate) fn compile(value: Value) -> Result<Value, Error> {
                 .map(|(c, v)| format!("{c}={v}"))
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("UPDATE {table} SET {set} WHERE {}", predicate(&mut w)?)
+            format!(
+                "UPDATE {table} SET {set} WHERE {}",
+                predicate(&mut w, selected)?
+            )
         }
-        "delete" => format!("DELETE FROM {table} WHERE {}", predicate(&mut w)?),
+        "delete" => format!("DELETE FROM {table} WHERE {}", predicate(&mut w, selected)?),
         _ => return Err(Error::Query("Unsupported record operation".into())),
     };
-    if w.operation != "delete" && !returning.is_empty() {
+    if (count_rows || w.operation != "delete") && !returning.is_empty() {
         sql.push_str(" RETURNING ");
         sql.push_str(&returning.join(","));
     }

@@ -69,7 +69,6 @@ pub(crate) enum Kind {
 
     Item,
     Measure,
-    Value,
     Pivot,
     Dimension,
     Part,
@@ -77,6 +76,8 @@ pub(crate) enum Kind {
     Integers,
     Integer,
     Labels,
+    Slice,
+    Interval,
 
     Sort,
     Term,
@@ -213,6 +214,7 @@ impl Tape<'_> {
             });
             // Calls share their first token with the path. Consume the path
             // independently so argument slices stay relative to the group.
+            let path_end = self.heads.get(&i).map(|path| path.end);
             let call_path = self
                 .heads
                 .remove(&i)
@@ -233,14 +235,19 @@ impl Tape<'_> {
                     | Kind::Group
                     | Kind::List
             ) {
-                if let Some(open) =
-                    (i..=last).find(|j| matches!(self.text(*j), "(" | "[" | "#ENV("))
-                {
+                // A scalar call ends with its operand. An earlier group in the
+                // same call holds the options of the inline filter.
+                if let Some(open) = (i..=last).find(|j| {
+                    matches!(self.text(*j), "(" | "[" | "#ENV(")
+                        && (kind != Kind::Scalar || self.ends[*j] == last)
+                }) {
                     last = self.ends[open];
                     body = self.spans[open].end..self.spans[last].start;
                     children = if matches!(kind, Kind::Scalar | Kind::Choice) {
                         // Retain the scalar_call or selector, including its operator.
-                        self.nodes(open - 1..last + 1)
+                        // An inline filter precedes the scalar_call.
+                        let start = path_end.map_or(open - 1, |end| end + 1);
+                        self.nodes(start..last + 1)
                     } else {
                         self.nodes(open + 1..last)
                     };
@@ -263,6 +270,51 @@ impl Tape<'_> {
             i = last + 1;
         }
         out
+    }
+}
+
+/// The reason why one measure of `.aggregate(...)` is not valid. `open` is the
+/// token of its opening parenthesis.
+fn measure_error<'s>(
+    op: &str,
+    open: usize,
+    at: &dyn Fn(usize) -> &'s str,
+    ends: &[usize],
+) -> Option<Error> {
+    let close = ends[open];
+    if op == "count" {
+        return (close > open + 1).then(|| {
+            Error::UnsupportedFeature(
+                "aggregate: only count() without arguments is supported".into(),
+            )
+        });
+    }
+    if !matches!(op, "sum" | "avg" | "min" | "max") {
+        return None;
+    }
+    if close == open + 1 {
+        return Some(Error::Relation(format!("{op} requires an expression")));
+    }
+    let (mut arguments, mut alias) = (1, false);
+    let mut i = open + 1;
+    while i < close {
+        arguments += usize::from(at(i) == ",");
+        alias |= at(i).eq_ignore_ascii_case("AS") && !matches!(at(i - 1), "$" | ".");
+        i = ends[i] + 1;
+    }
+    if alias {
+        return Some(Error::Relation(format!(
+            "{op}: write AS after the call. Use one call for each result"
+        )));
+    }
+    match op {
+        "sum" if arguments > 2 => Some(Error::Relation(
+            "sum takes one expression and an optional text separator. Use one call for each result, and COALESCE for missing values".into(),
+        )),
+        "avg" | "min" | "max" if arguments > 1 => Some(Error::Relation(format!(
+            "{op} takes one expression. Use one call for each result"
+        ))),
+        _ => None,
     }
 }
 
@@ -334,24 +386,18 @@ fn diagnostic(
         {
             return Error::Query("Expected four full-text weights".into());
         }
-        if at(i) == ".order_by" {
-            if !at(i + 2).starts_with(['\'', '"']) {
-                return Error::Relation("order_by requires one quoted query ordering".into());
-            }
-            if at(ends[i + 1] + 1) != ".aggregate" {
-                return Error::UnsupportedFeature(
-                    "order_by must be followed by aggregate()".into(),
-                );
-            }
-        }
         if at(i) != ".aggregate" {
             continue;
         }
         if role != "columns" {
             return Error::UnsupportedFeature("aggregate is supported only in projections".into());
         }
+        // An inline filter belongs to the path of the bundle.
+        let start = (1..i)
+            .find(|j| at(*j) == "(" && ends[*j] + 1 == i && at(j - 1) == "@")
+            .map_or(i, |open| open - 1);
         if !matches!(at(ends[i + 1] + 1), "" | ",")
-            || spans[1..i]
+            || spans[1..start]
                 .iter()
                 .rev()
                 .take_while(|r| &s[(*r).clone()] != ",")
@@ -359,26 +405,32 @@ fn diagnostic(
         {
             return Error::UnsupportedFeature("aggregate must be a standalone projection".into());
         }
+        let close = ends[i + 1];
         let mut j = i + 2;
-        while j + 1 < ends[i + 1] && at(j + 1) == "(" {
+        while j < close {
             let op = at(j).to_ascii_lowercase();
-            let close = ends[j + 1];
-            if op == "count" && close > j + 2 {
-                return Error::UnsupportedFeature(
-                    "aggregate: only count() without arguments is supported".into(),
-                );
-            }
-            if matches!(op.as_str(), "avg" | "sum" | "min" | "max" | "join") && close == j + 2 {
-                return Error::Relation(format!("{op} requires an expression"));
-            }
-            if op == "join" {
-                return Error::Relation(
-                    "join requires an expression, separator and optional placeholder".into(),
-                );
-            }
-            j = close + 1;
-            if at(j).eq_ignore_ascii_case("AS") {
-                j += 2
+            match at(j + 1) {
+                "(" => {
+                    if let Some(error) = measure_error(&op, j + 1, &at, ends) {
+                        return error;
+                    }
+                    j = ends[j + 1] + 1;
+                    if at(j).eq_ignore_ascii_case("AS") {
+                        j += 2
+                    }
+                }
+                "=" if op == "order_by" => {
+                    let start = j + 2;
+                    j = start;
+                    while j < close && !(at(j) == "," && lexer::starts_item(at(j + 1), at(j + 2))) {
+                        j = ends[j] + 1;
+                    }
+                    if j == start || at(start) == "," {
+                        return Error::Relation("order_by requires a nonempty ordering".into());
+                    }
+                }
+                "=" if op == "pivot" && at(j + 2) == "(" => j = ends[j + 2] + 1,
+                _ => break,
             }
             if at(j) != "," {
                 break;
@@ -468,7 +520,7 @@ pub(crate) fn parse(text: &str, role: &str) -> Result<Node, Error> {
             }
             "Sort" => Kind::Sort,
             "Term" => Kind::Term,
-            "Selector" => {
+            "Selector" | "Rows" => {
                 if tape.text(r.start) == "@" {
                     tape.kinds[r.start] = Some((Kind::SelectorMark, r.start));
                 }
@@ -476,8 +528,8 @@ pub(crate) fn parse(text: &str, role: &str) -> Result<Node, Error> {
             }
             "SelectorGroup" => Kind::SelectorGroup,
             "Terms" => Kind::Terms,
-            "Options" => Kind::Options,
-            "ChoiceOption" => Kind::ChoiceOption,
+            "Options" | "RowOptions" => Kind::Options,
+            "ChoiceOption" | "RowOption" => Kind::ChoiceOption,
             "ScalarCall" => Kind::ScalarCall,
             "Operand" => Kind::Operand,
             "Numeric" => Kind::Numeric,
@@ -485,7 +537,6 @@ pub(crate) fn parse(text: &str, role: &str) -> Result<Node, Error> {
 
             "Item" => Kind::Item,
             "Measure" => Kind::Measure,
-            "Value" => Kind::Value,
             "Pivot" => Kind::Pivot,
             "Dimension" => Kind::Dimension,
             "Part" => Kind::Part,
@@ -493,6 +544,8 @@ pub(crate) fn parse(text: &str, role: &str) -> Result<Node, Error> {
             "Integers" => Kind::Integers,
             "Integer" => Kind::Integer,
             "Labels" => Kind::Labels,
+            "Slice" => Kind::Slice,
+            "Interval" => Kind::Interval,
 
             "TermOpt" if !r.is_empty() => Kind::Direction,
             "SortOpt" if !r.is_empty() => Kind::NullPlacement,
@@ -580,7 +633,6 @@ pub(crate) fn parse(text: &str, role: &str) -> Result<Node, Error> {
                 | Kind::OrderingGroup
                 | Kind::Item
                 | Kind::Measure
-                | Kind::Value
                 | Kind::Pivot
                 | Kind::Dimension
                 | Kind::Part
@@ -588,6 +640,8 @@ pub(crate) fn parse(text: &str, role: &str) -> Result<Node, Error> {
                 | Kind::Integers
                 | Kind::Integer
                 | Kind::Labels
+                | Kind::Slice
+                | Kind::Interval
         ) {
             let layer = Layer {
                 kind,
@@ -656,7 +710,7 @@ fn retained_relation_paths() {
 
 #[test]
 fn syntax_spans() {
-    let sql = r#"@invoices.sum(@lines.max($qty)), @invoices.@max($id).code, @invoices.order_by('$id').aggregate(count() AS "uno"),'à'"#;
+    let sql = r#"@invoices.sum(@lines.max($qty)), @invoices.@max($id).code, @invoices.aggregate(count() AS "uno", order_by='$id'),'à'"#;
     let projections = parse(sql, "columns").unwrap();
     assert_eq!(projections.kind, Kind::Columns);
     let nodes: Vec<_> = projections
@@ -698,12 +752,13 @@ fn syntax_spans() {
     assert_eq!(nodes[1].text(sql), "@invoices.@max($id).code");
     let bundle = &nodes[2].children[0];
     assert_eq!(bundle.kind, Kind::Bundle);
-    let [path, order, name, args] = bundle.children.as_slice() else {
+    let [path, name, args] = bundle.children.as_slice() else {
         panic!("missing bundle nodes")
     };
     assert_eq!(path.kind, Kind::Path);
+    let order = &args.children[2].children[0];
     assert_eq!(order.kind, Kind::Ordering);
-    let literal = &order.children[1].children[0];
+    let literal = &order.children[2];
     assert_eq!(literal.kind, Kind::OrderingGroup);
     assert_eq!(literal.text(sql), "'$id'");
     assert_eq!(name.kind, Kind::BundleName);
@@ -713,6 +768,87 @@ fn syntax_spans() {
     for invalid in ["#TSRANK(flag)", "#TSRANK(1.5)", "#TSRANK([1,2,x,4],8)"] {
         assert!(parse(invalid, "columns").is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn slice_nodes_keep_source_positions() {
+    let sql = "'è',$surname[0:1] AS letter,@customer.surname[-4:],UPPER($name)[ - 2 ][:]";
+    let clause = parse(sql, "columns").unwrap();
+    let projections: Vec<_> = clause
+        .children
+        .iter()
+        .filter(|n| n.kind == Kind::Projection)
+        .collect();
+    assert_eq!(projections.len(), 4);
+
+    let term = &projections[1].children;
+    assert_eq!(term[0].kind, Kind::Reference);
+    assert_eq!(term[1].kind, Kind::Slice);
+    assert_eq!(term[1].text(sql), "[0:1]");
+    assert_eq!(term[1].span.start, sql.find("[0:1]").unwrap());
+    assert_eq!(term[2].kind, Kind::Alias);
+    let list = &term[1].children[0];
+    assert_eq!(list.kind, Kind::List);
+    let interval = &list.children[0];
+    assert_eq!(interval.kind, Kind::Interval);
+    assert_eq!(
+        interval
+            .children
+            .iter()
+            .map(|n| (n.kind, n.text(sql)))
+            .collect::<Vec<_>>(),
+        [
+            (Kind::Integer, "0"),
+            (Kind::Native, ":"),
+            (Kind::Integer, "1")
+        ]
+    );
+
+    let open = &projections[2].children[1].children[0].children[0];
+    assert_eq!(open.text(sql), "-4:");
+    assert_eq!(open.children.len(), 2);
+
+    // Two slices follow the call. The first holds an integer.
+    let chained = &projections[3].children;
+    assert_eq!(chained.len(), 4);
+    assert_eq!(chained[2].children[0].children[0].kind, Kind::Integer);
+    assert_eq!(chained[3].text(sql), "[:]");
+}
+
+#[test]
+fn slices_need_an_adjacent_logical_operand_and_integer_bounds() {
+    fn slices(nodes: &[Node]) -> usize {
+        nodes
+            .iter()
+            .map(|n| usize::from(n.kind == Kind::Slice) + slices(&n.children))
+            .sum()
+    }
+    for (sql, count) in [
+        ("$code[0]", 1),
+        ("'text'[1:]", 1),
+        ("COALESCE($code[0:2],'x')", 1),
+        ("@orders.@max($id).code[:3]", 1),
+        ("@orders.max($code[0:3])[1]", 2),
+        // These brackets stay native SQL.
+        ("ARRAY[1,2][1]", 0),
+        ("tags[1]", 0),
+        ("$id::text[]", 0),
+        ("$code [0:1]", 0),
+        ("$code/* note */[0:1]", 0),
+        ("$code[0:4:2]", 0),
+        ("$code[::2]", 0),
+        ("$code[first]", 0),
+        ("$code[:stop]", 0),
+        ("$code[1.5]", 0),
+        ("$data['key']", 0),
+        ("'$code[0:1]'", 0),
+        ("1 /* $code[0:1] */", 0),
+        ("@invoices.aggregate(count() AS n,pivot=($qty,[1:3]))", 0),
+    ] {
+        let clause = parse(sql, "columns").unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(slices(&clause.children), count, "{sql}");
+    }
+    assert!(parse("$code[0:1", "columns").is_err());
 }
 
 #[test]
@@ -911,9 +1047,21 @@ impl Node {
         Ok(())
     }
 
+    /// The `@(...)` that restricts the rows of an aggregate.
+    pub fn row_filter(&self) -> Option<&Node> {
+        self.children
+            .iter()
+            .find(|n| n.kind == Kind::Selector)
+            .filter(|_| matches!(self.kind, Kind::Scalar | Kind::Bundle))
+    }
+
     pub fn head<'s>(&self, s: &'s str) -> Result<(&'s str, &'s str), Error> {
         let invalid = || Error::Expression(self.text(s).into());
         let path = self.call_path.as_ref().ok_or_else(invalid)?;
+        if let (Kind::Scalar, [_, _, call]) = (self.kind, self.children.as_slice()) {
+            let function = call.children.first().ok_or_else(invalid)?;
+            return Ok((path.text(s), function.text(s)));
+        }
         let op = s[path.span.end..self.body.start - 1]
             .trim()
             .strip_prefix('.')
@@ -1079,3 +1227,6 @@ fn branch_mutations() {
     }
     assert!(witnesses.len() >= PRODUCTIONS.len());
 }
+
+#[cfg(test)]
+mod row_filters;

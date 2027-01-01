@@ -45,6 +45,22 @@ macro_rules! integer_query_arg {
 }
 integer_query_arg!(bool, i32, i64, u32, u64, usize);
 
+/// A list of strings, such as the value of `grouping_sets`.
+impl From<&[&str]> for QueryArg {
+    fn from(value: &[&str]) -> Self {
+        Self::Json(value.iter().map(|text| Value::from(*text)).collect())
+    }
+}
+impl<const N: usize> From<[&str; N]> for QueryArg {
+    fn from(value: [&str; N]) -> Self {
+        Self::from(value.as_slice())
+    }
+}
+
+fn exclusive_grouping() -> Error {
+    Error::Query("Use only one of group_by, rollup, cube and grouping_sets".into())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScopeRole {
     /// Table::plan_query and plan_count expose compiler options.
@@ -67,6 +83,8 @@ pub(crate) struct SelectOptions {
     pub limit: Option<u64>,
     pub policies: crate::policies::PolicyOptions,
     pub group_by: Option<String>,
+    /// The sets of rollup, cube or grouping_sets. `group_by` lists their dimensions.
+    pub grouping: Option<crate::select::grouping::GroupingPlan>,
     pub having: Option<String>,
     /// True in a scope of a composition: Python sets `projection_paths`.
     pub composition: bool,
@@ -281,6 +299,13 @@ impl Table {
                 ("order_by", QueryArg::Json(Value::String(text))) => order = Some(text),
                 ("group_by", QueryArg::Json(Value::String(text))) => group_by = Some(text),
                 ("group_by", QueryArg::Json(Value::Null)) => (),
+                ("rollup" | "cube" | "grouping_sets", QueryArg::Json(Value::Null)) => (),
+                ("rollup" | "cube" | "grouping_sets", QueryArg::Json(value)) => {
+                    let plan = crate::select::grouping::GroupingPlan::parse(key, &value)?;
+                    if args.grouping.replace(plan).is_some() {
+                        return Err(exclusive_grouping());
+                    }
+                }
                 ("having", QueryArg::Json(Value::String(text))) => having = Some(text),
                 ("having", QueryArg::Json(Value::Null)) => (),
                 ("limit" | "offset" | "distinct" | "order_by", QueryArg::Json(Value::Null)) => (),
@@ -351,7 +376,15 @@ impl Table {
                     if crate::symbol(name)
                         && !matches!(
                             name,
-                            "where" | "sqlparams" | "order_by" | "group_by" | "having" | "columns"
+                            "where"
+                                | "sqlparams"
+                                | "order_by"
+                                | "group_by"
+                                | "rollup"
+                                | "cube"
+                                | "grouping_sets"
+                                | "having"
+                                | "columns"
                         ) =>
                 {
                     if params.insert(name.into(), value).is_some() {
@@ -378,6 +411,12 @@ impl Table {
         }
         let columns = columns.unwrap_or_else(|| "*".into());
         args.policies = policies;
+        if let Some(plan) = &args.grouping {
+            if group_by.is_some_and(|text| !text.is_empty()) {
+                return Err(exclusive_grouping());
+            }
+            group_by = Some(plan.columns());
+        }
         args.group_by = group_by;
         args.having = having;
         // A base count and an unpaged operand need no SQL sort. Resolve the
@@ -428,6 +467,10 @@ impl Table {
                     input_parameters: used.iter().cloned().collect(),
                 });
             }
+        }
+        // A composition declares the CTEs of all its scopes together.
+        if matches!(role, ScopeRole::Compiler | ScopeRole::Application) {
+            plan.declare_recursions(self.dialect);
         }
         Ok(plan)
     }

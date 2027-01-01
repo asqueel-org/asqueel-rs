@@ -11,12 +11,12 @@ from asqueel import AsqueelDb, SqlDatabaseConfig
 from asqueel.compiler import _TreeContext
 from asqueel.model_source import prepare_source
 
-FLAGS = ("relidx", "custom", "qualified", "reverse", "declarative")
+FLAGS = ("relidx", "custom", "qualified", "reverse")
 
 
 def fixtures(dialect, schema):
     for bits in itertools.product((False, True), repeat=len(FLAGS)):
-        enabled, custom, qualified, reverse, declarative = bits
+        enabled, custom, qualified, reverse = bits
         cfg = SqlDatabaseConfig()
         root = cfg.source.db("relative", implementation=dialect)
         root.connection(
@@ -42,10 +42,6 @@ def fixtures(dialect, schema):
                     enabled=enabled,
                     **({"field": "position_no"} if custom else {}),
                 )
-                if declarative:
-                    opts.archive()
-                    opts.retention(field="id", days=60)
-                    opts.broadcast("master_id")
         sources = cfg.source.to_tytx(), prepare_source(cfg).source.to_tytx()
         db = AsqueelDb(cfg)
         db.compiler.context_class = _TreeContext

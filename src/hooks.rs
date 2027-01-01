@@ -161,6 +161,20 @@ impl<'a, S> WriteHooks<'a, S> {
                         environment: &mut self.environment,
                     },
                 )?;
+            } else if matches!(trigger, "setRowCounter" | "setRelidx")
+                && record.get(&column.label).is_some_and(|v| !v.is_null())
+            {
+                continue;
+            } else if trigger == "setTSNow" {
+                let timestamp = if crate::declaration::column_dtype(column) == "DHZ" {
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
+                } else {
+                    chrono::Local::now()
+                        .naive_local()
+                        .format("%Y-%m-%dT%H:%M:%S%.6f")
+                        .to_string()
+                };
+                record.insert(column.label.clone(), timestamp.into());
             } else if trigger == "setCurrentUser" {
                 table_nodes(self.source, target)?;
                 let user = self.environment.get("user").cloned().unwrap_or(Value::Null);
@@ -230,12 +244,23 @@ impl<S> Drop for TempEnv<'_, '_, S> {
 }
 
 mod keys;
-mod physical;
+pub(crate) mod physical;
 mod policy;
 mod postgres;
 pub(crate) use postgres::read_scalar;
 mod sqlite;
 pub use physical::WriteDriver;
+pub(crate) fn cursor_command<D: WriteDriver>(sql: String) -> crate::CompiledQuery {
+    physical::prepare_write::<D>(sql, Record::new())
+}
 pub use physical::WriteError;
 pub use WriteError as InsertError;
 pub use WriteHooks as InsertHooks;
+
+/// Native adapters that can return a complete record selection.
+pub trait SelectionDriver: WriteDriver {
+    fn selection_records(
+        &mut self,
+        query: &crate::CompiledQuery,
+    ) -> Result<Vec<Record>, WriteError>;
+}

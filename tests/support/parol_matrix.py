@@ -372,7 +372,7 @@ bundle_reports = json.loads((log / "bundles.json").read_text())
 bundle_cases = validate_bundles(bundle_reports)
 assert set(bundle_cases) == {
     rule for rule in rules.values()
-    if re.match(r"(Bundle(List|Opt)|Measure(List|Group|Opt\d*)|ValueOpt|DomainGroup|IntegersList|IntegerOpt|LabelsList):", rule)
+    if re.match(r"(Bundle(List|Opt)|Measure(List|Group|Opt\d*)|SortsList|DomainGroup|IntegersList|IntegerOpt|LabelsList):", rule)
 }, "bundle grammar alternatives"
 assert all("postgres" in dialects for dialects in bundle_cases.values())
 assert set(bundle_reports) == set(effects), "missing bundle backend"
@@ -519,7 +519,6 @@ handlers = {
     "Projection",
     "Item",
     "Measure",
-    "Value",
     "Pivot",
     "Dimension",
     "Part",

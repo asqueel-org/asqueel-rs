@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 fn sample(tag: &str) -> Vec<(&'static str, Value)> {
     match tag {
-        "db" | "package" | "table" | "column" | "extension" | "pyColumn" | "colgroup" => {
+        "db" | "package" | "table" | "column" | "extension" | "computedColumn" | "colgroup" => {
             vec![("name", json!("item"))]
         }
         "connection" => vec![("name", json!("main")), ("database", json!(":memory:"))],
@@ -19,6 +19,10 @@ fn sample(tag: &str) -> Vec<(&'static str, Value)> {
                 json!({"table":"app.sale","where":"$owner=#THIS.id"}),
             ),
             ("aggr", json!("count()")),
+        ],
+        "recursiveRelation" => vec![
+            ("name", json!("ancestors")),
+            ("relation", json!("@parent_id")),
         ],
         "virtualRelation" => vec![
             ("name", json!("recent")),
@@ -39,7 +43,6 @@ fn sample(tag: &str) -> Vec<(&'static str, Value)> {
         "index" => vec![("columns", json!("id"))],
         "relation" => vec![("related_column", json!("app.owner.id"))],
         "type" => vec![("name", json!("amount")), ("dtype", json!("N"))],
-        "reset" => vec![("name", json!("counter"))],
         "requires" => vec![("packages", json!("core"))],
         "embeddingProfile" => vec![
             ("name", json!("demo")),
@@ -47,10 +50,6 @@ fn sample(tag: &str) -> Vec<(&'static str, Value)> {
             ("dimensions", json!(3)),
         ],
         "relidx" => vec![("relation", json!("@orders"))],
-        "sysrecords" => vec![("records", json!({"base":{"id":1}}))],
-        "release" => vec![("handlers", json!({"1":"first"}))],
-        "retention" => vec![("field", json!("created")), ("days", json!(7))],
-        "enabled_when" => vec![("preference", json!("active"))],
         "numbering" | "fullText" | "embedding" => vec![("field", json!("code"))],
         _ => vec![],
     }
@@ -80,9 +79,6 @@ fn declaration_pairs() {
             .map(str::trim)
         {
             let mut fields = fields.clone();
-            if tag == "df" && parent == "column" {
-                fields.push(("source", json!("item")));
-            }
             if let Err(e) = create(parent, &fields) {
                 failures.push(format!("{parent}.{tag}: {e}"));
             }
@@ -141,16 +137,26 @@ fn catalog_queries() -> Result<Vec<asqueel::CompiledQuery>, Box<dyn std::error::
     ])?;
     asqueel::declaration::validate_references(&source)?;
     let mut plans = vec![];
-    for (name,fields) in [
-        ("app.parent","$id,@atc_attachments.count()"),
-        ("app.parent_atc","$id,$maintable_id,$description,$info,$atc_type,$atc_download,@file_id.filepath,$_row_count"),
-        ("app.parent_xtd","$app_child_relidx"),
-        ("app.child","$sequence"),
-        ("_asql_.counter","$codekey,@blocks.count()"),
-        ("_asql_.attachment_file","$size,$ref_count,$mimetype"),
-        ("_asql_._asql_cached_fetch","$rowcount,$sort_order_by,$created")
-    ]{
-        plans.push(Table::from_source(&source,name)?.into_raw_sql().query(asqueel::kw!{columns:fields})?);
+    for (name, fields) in [
+        ("app.parent", "$id,@atc_attachments.count()"),
+        (
+            "app.parent_atc",
+            "$id,$maintable_id,$description,$info,$atc_type,$atc_download,@file_id.filepath,$_row_count",
+        ),
+        ("app.parent_xtd", "$app_child_relidx"),
+        ("app.child", "$sequence"),
+        ("_asql_.counter", "$codekey,@blocks.count()"),
+        ("_asql_.attachment_file", "$size,$ref_count,$mimetype"),
+        (
+            "_asql_._asql_cached_fetch",
+            "$rowcount,$sort_order_by,$created",
+        ),
+    ] {
+        plans.push(
+            Table::from_source(&source, name)?
+                .into_raw_sql()
+                .query(asqueel::kw! {columns:fields})?,
+        );
     }
     Ok(plans)
 }
@@ -178,11 +184,6 @@ fn invalid_catalog_options() {
         asqueel!(
             db[packages[package { name: "app" }[table { name: "t" }[options[relidx {
                 relation: "missing"
-            }]]]]]
-        ),
-        asqueel!(
-            db[packages[package { name: "app" }[table { name: "t" }[options[release {
-                handlers: json!({"1":"first"})
             }]]]]]
         ),
     ] {
@@ -258,6 +259,7 @@ fn declared_arguments() {
                 fields.push(pair);
             } else {
                 let value = match (tag.as_str(), key) {
+                    ("recursiveRelation", "through") => json!("@parent_id"),
                     ("virtualRelation", "table") => {
                         fields.retain(|p| p.0 != "relation");
                         fields.push(("condition", json!("$id=#THIS.id")));
@@ -276,7 +278,6 @@ fn declared_arguments() {
                         fields.retain(|p| p.0 != "database");
                         json!("dbname=app")
                     }
-                    ("df", "source") => json!("ref"),
                     ("column", "encrypted") => json!("R"),
                     ("subQueryColumn", "mode") => {
                         fields.retain(|p| p.0 != "aggr");
@@ -286,11 +287,7 @@ fn declared_arguments() {
                 };
                 fields.push((key, value));
             }
-            let owner = if tag == "df" && key == "source" {
-                "column"
-            } else {
-                parent
-            };
+            let owner = parent;
             let create = |pairs: &[(&str, Value)]| {
                 append(&mut Bag::new(), owner, "entry", tag, pairs, |_, _| Ok(()))
             };
@@ -314,77 +311,29 @@ fn declared_arguments() {
         }
     }
     assert!(errors.is_empty(), "{errors:?}");
-    assert!(count > 280);
-}
-
-#[test]
-fn reset_options() -> Result<(), Box<dyn std::error::Error>> {
-    use asqueel::{asqueel, kw, Table};
-    let source = asqueel!(db {implementation:"sqlite"}[
-        options[cachedFetch {},reset {name:"cachedFetch"}],
-        packages[package {name:"app"}[
-            options[type {name:"money",dtype:"N"},type {name:"label",dtype:"T"},reset {name:"type"}],
-            table {name:"item",pkey:"id"}[
-                column {name:"id",dtype:"I"},
-                options[sysFields {id:false,draft:true},counter {}],
-                options[reset {name:"sysFields"}, reset {name:"sysFields"}, sysFields {id:false}],
-                options[reset {name:"counter"}]
-            ]
-        ]]
-    ])?;
-    for path in ["db.options", "db.packages.app.options"] {
-        let options = source.get_node(path).unwrap();
-        assert!(options.value.as_bag().is_none_or(|bag| bag.is_empty()));
-    }
-    let opts = source
-        .get_node("db.packages.app.tables.item.options")
-        .unwrap();
-    let bag = opts.value.as_bag().unwrap();
-    assert_eq!(bag.len(), 1);
-    assert!(!bag
-        .get_node("sysFields")
+    // computedColumn exposes method once, with no legacy spelling.
+    assert_eq!(count, 277);
+    assert!(grammar["elements"].get("pyColumn").is_none());
+    let keys: Vec<_> = grammar["elements"]["computedColumn"]["attributes"]["parameters"]
+        .as_array()
         .unwrap()
-        .attrs
-        .contains_key("draft"));
-    let meta = &opts.attrs["_meta"];
+        .iter()
+        .map(|arg| arg["name"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        meta,
-        &genro_bag::Value::from(json!({"option_resets":["counter","sysFields"]}))
+        keys,
+        [
+            "name",
+            "method",
+            "depends_on",
+            "static",
+            "dtype",
+            "name_long",
+            "group",
+            "name_short",
+            "comment"
+        ]
     );
-    let t = Table::from_source(&source, "app.item")?.into_raw_sql();
-    assert!(t.plan_query(kw! {columns:"$id,$__ins_ts"}).is_ok());
-    for name in ["$__is_draft", "$_row_count"] {
-        assert!(t.plan_query(kw! {columns:name}).is_err(), "{name}");
-    }
-    assert!(asqueel!(db[options[reset { name: "sysFields" }]]).is_err());
-    assert!(asqueel!(db[options[reset { name: "typo" }]]).is_err());
-    Ok(())
-}
-
-#[test]
-fn imperative_reset_is_scoped_and_atomic() -> Result<(), Box<dyn std::error::Error>> {
-    use asqueel::prelude::*;
-    let mut m = ModelBuilder::new();
-    let mut db = m.db("sales", kw! {implementation:"sqlite"})?;
-    db.option("cachedFetch", kw! {})?;
-    db.reset_option("cachedFetch")?;
-    assert!(db.option("fullText", kw! {field:"body"}).is_err());
-    let mut pkg = db.package("app", kw! {sqlprefix:false})?;
-    pkg.column_type("money", "N", kw! {})?;
-    pkg.reset_option("type")?;
-    pkg.column_type("money", "I", kw! {})?;
-    let mut t = pkg.table("doc", kw! {pkey:"id"})?;
-    t.column("id", kw! {dtype:"I"})?;
-    t.sys_fields(kw! {id:false,draft:true})?;
-    assert!(t.reset_option("driver").is_err());
-    assert!(t.reset_option("unknown").is_err());
-    t.option("counter", kw! {})?;
-    t.reset_option("counter")?;
-    let source = m.finish()?;
-    let t = Table::from_source(&source, "app.doc")?.into_raw_sql();
-    assert!(t.plan_query(kw! {columns:"$id,$__is_draft"}).is_ok());
-    assert!(t.plan_query(kw! {columns:"$_row_count"}).is_err());
-    Ok(())
 }
 
 #[test]
@@ -452,11 +401,11 @@ fn connection_options() -> Result<(), Box<dyn std::error::Error>> {
     let db = asqueel!(db {implementation:"postgres"} [
         connection {name:"main",database:"app"} [options[driver {connect_timeout:1}]],
         connection {name:"reports",dsn:"dbname=reports"}[options[driver {sslmode:"require"}]],
-        connection {name:"reports"}[options[reset {name:"driver"}, driver {application_name:"report"}]]
+        connection {name:"reports"}[options[driver {application_name:"report"}]]
     ])?;
     let driver = db.get_node("db.connection_reports.options.driver").unwrap();
     assert!(driver.attrs.contains_key("application_name"));
-    assert!(!driver.attrs.contains_key("sslmode"));
+    assert!(driver.attrs.contains_key("sslmode"));
     assert!(db
         .get_node("db.connection_reports")
         .unwrap()
@@ -523,11 +472,9 @@ fn behavior_options() -> Result<(), Box<dyn std::error::Error>> {
     };
     for (tag, field) in [
         ("counter", "scope"),
-        ("broadcast", "columns"),
         ("hierarchical", "linked_to"),
         ("hierarchical", "caption_field"),
         ("hierarchical", "columns"),
-        ("df", "source"),
     ] {
         create(tag, &[(field, Value::Null)])?;
         assert!(
@@ -536,19 +483,9 @@ fn behavior_options() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     for (tag, attrs) in [
-        ("retention", vec![("field", json!("id"))]),
-        (
-            "retention",
-            vec![("field", json!("id")), ("days", json!(-1))],
-        ),
-        ("enabled_when", vec![("preference", json!("   "))]),
-        ("broadcast", vec![("columns", json!(["id", " id "]))]),
-        ("archive", vec![("enabled", json!(1))]),
-        ("sysrecords", vec![("records", json!({"code":false}))]),
-        (
-            "release",
-            vec![("handlers", json!({"not_version":"handler"}))],
-        ),
+        ("counter", vec![("scope", json!(["id", " id "]))]),
+        ("relidx", vec![("enabled", json!(1))]),
+        ("relidx", vec![]),
     ] {
         assert!(create(tag, &attrs).is_err(), "{tag}");
     }
@@ -556,10 +493,7 @@ fn behavior_options() -> Result<(), Box<dyn std::error::Error>> {
         packages[package {name:"app",sqlschema:"main",sqlprefix:false}[
             table {name:"events",pkey:"id"}[
                 column {name:"id",dtype:"I"}, column {name:"state",dtype:"T"},
-                options[
-                    retention {field:"id",days:0}, broadcast {columns:"state"},
-                    archive {}, enabled_when {preference:"app.flag"},
-                    release {enabled:false},sysrecords {enabled:false}
+                options[counter {enabled:false}
                 ]
             ]
         ]]
@@ -579,15 +513,6 @@ fn behavior_options() -> Result<(), Box<dyn std::error::Error>> {
             Ok((r.get::<_, i32>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
     assert_eq!(rows, [(3, None), (4, Some("x".into()))]);
-    let deferred = asqueel!(
-        db[packages[package { name: "app" }[table { name: "t" }[options[sysrecords {
-            records: json!({"code":{"id":1}})
-        }]]]]]
-    )?;
-    assert!(matches!(
-        Table::from_source(&deferred, "app.t"),
-        Err(asqueel::Error::UnsupportedFeature(_))
-    ));
     Ok(())
 }
 
@@ -691,5 +616,27 @@ fn existing_cache_catalog_keeps_user_fields() -> Result<(), Box<dyn std::error::
         [("a".into(), Some("kept".into()), 2), ("b".into(), None, 0)]
     );
     assert!(source.get_node(path).is_none());
+    Ok(())
+}
+
+#[test]
+fn independent_models_only_expand_their_own_options() -> Result<(), Box<dyn std::error::Error>> {
+    use asqueel::prelude::*;
+    for counter in [true, false] {
+        let mut m = ModelBuilder::new();
+        let mut db = m.db("sales", kw! {implementation:"sqlite"})?;
+        assert!(db.option("fullText", kw! {field:"body"}).is_err());
+        let mut pkg = db.package("app", kw! {sqlprefix:false})?;
+        let mut t = pkg.table("doc", kw! {pkey:"id"})?;
+        t.column("id", kw! {dtype:"I"})?;
+        t.sys_fields(kw! {id:false,draft:true})?;
+        if counter {
+            t.option("counter", kw! {})?;
+        }
+        let source = m.finish()?;
+        let t = Table::from_source(&source, "app.doc")?.into_raw_sql();
+        assert!(t.plan_query(kw! {columns:"$id,$__is_draft"}).is_ok());
+        assert_eq!(t.plan_query(kw! {columns:"$_row_count"}).is_ok(), counter);
+    }
     Ok(())
 }

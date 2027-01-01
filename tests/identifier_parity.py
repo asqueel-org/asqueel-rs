@@ -21,7 +21,7 @@ CASES = {
         [3, 1, 0],
     ),
     "escaped": (
-        '@sales.aggregate(sum($amount AS "€ ""$id"" AS x, n"))',
+        '@sales.aggregate(sum($amount) AS "€ ""$id"" AS x, n")',
         '€ "$id" AS x, n',
         [18, None, None],
     ),

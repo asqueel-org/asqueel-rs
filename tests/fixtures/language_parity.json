@@ -1,0 +1,49 @@
+{
+  "rows": [
+    {
+      "id": 1,
+      "manager_id": null,
+      "amount": 1
+    },
+    {
+      "id": 2,
+      "manager_id": 1,
+      "amount": 13
+    },
+    {
+      "id": 3,
+      "manager_id": 1,
+      "amount": 7
+    },
+    {
+      "id": 4,
+      "manager_id": 2,
+      "amount": 9
+    }
+  ],
+  "cases": {
+    "recursive": "$id, @ancestors.count() AS n",
+    "selector": "$id, @reports.@max($amount,$id).amount AS n",
+    "inline": "$id, @reports.@($amount>0, order_by=$id DESC, limit=1).sum($amount) AS n"
+  },
+  "expected": {
+    "recursive": [
+      0,
+      1,
+      1,
+      2
+    ],
+    "selector": [
+      13,
+      9,
+      null,
+      null
+    ],
+    "inline": [
+      7,
+      9,
+      null,
+      null
+    ]
+  }
+}

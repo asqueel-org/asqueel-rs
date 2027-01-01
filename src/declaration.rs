@@ -6,11 +6,22 @@ use serde_json::{Map, Value as Json};
 use std::sync::LazyLock;
 
 static GRAMMAR: LazyLock<Json> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(
+    let mut grammar: Json = serde_json::from_str(include_str!(concat!(
         env!("OUT_DIR"),
         "/configuration-grammar.json"
     )))
-    .expect("valid exported SqlDatabaseConfig grammar")
+    .expect("valid exported SqlDatabaseConfig grammar");
+    // The export stays equal to Python. An element that Python adds later takes precedence.
+    let extensions: Map<String, Json> =
+        serde_json::from_str(include_str!("../grammar/rust-extensions.json"))
+            .expect("valid Rust grammar extensions");
+    let elements = grammar["elements"]
+        .as_object_mut()
+        .expect("grammar elements");
+    for (tag, spec) in extensions {
+        elements.entry(tag).or_insert(spec);
+    }
+    grammar
 });
 /// A TYTX registry with Bag and SqlSourceBag registered.
 pub fn registry() -> genro_bag::genro_tytx::Registry {
@@ -178,6 +189,26 @@ pub(crate) fn dynamic_attributes(values: Map<String, Json>) -> Result<Map<String
     )
 }
 
+fn column_name<'a>(tag: &str, name: &'a str) -> Result<(&'a str, Option<&'a str>), String> {
+    if matches!(
+        tag,
+        "column"
+            | "aliasColumn"
+            | "formulaColumn"
+            | "subQueryColumn"
+            | "computedColumn"
+            | "bagItemColumn"
+    ) {
+        if let Some((base, dtype)) = name.split_once("::") {
+            if base.trim().is_empty() || dtype.trim().is_empty() || dtype.contains("::") {
+                return Err(format!("{tag}: expected name::dtype"));
+            }
+            return Ok((base, Some(dtype)));
+        }
+    }
+    Ok((name, None))
+}
+
 fn attributes(
     tag: &str,
     spec: &Json,
@@ -186,7 +217,19 @@ fn attributes(
     let parameters = spec["attributes"]["parameters"].as_array().unwrap();
     let mut attrs = Map::new();
     for &(key, ref value) in fields {
-        if tag == "column" && key == "encrypted" {
+        if key == "name" {
+            if let Some(name) = value.as_str() {
+                if let (base, Some(dtype)) = column_name(tag, name)? {
+                    if attrs.insert("name".into(), json!(base)).is_some()
+                        || attrs.insert("dtype".into(), json!(dtype)).is_some()
+                    {
+                        return Err(format!("Duplicate {tag}.name or dtype"));
+                    }
+                    continue;
+                }
+            }
+        }
+        if tag == "column" && key == "encrypted" && !value.is_null() {
             let mode = if value == &Json::Bool(true) {
                 "R"
             } else {
@@ -219,9 +262,21 @@ fn attributes(
             if tag == "virtualRelation" && value.as_str().is_none_or(|s| s.trim().is_empty()) {
                 return Err(format!("{tag}.{key} requires a parent expression"));
             }
-            if value.is_array() || value.is_object() {
-                return Err(format!("{tag}.{key} requires a scalar"));
+            if value.is_object()
+                || value
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|v| v.is_object() || v.is_array()))
+            {
+                return Err(format!(
+                    "{tag}.{key} requires a scalar or a list of scalars"
+                ));
             }
+            if attrs.insert(key.into(), value.clone()).is_some() {
+                return Err(format!("Duplicate {tag}.{key}"));
+            }
+            continue;
+        }
+        if tag == "column" && key.strip_prefix("validate_").is_some_and(crate::symbol) {
             if attrs.insert(key.into(), value.clone()).is_some() {
                 return Err(format!("Duplicate {tag}.{key}"));
             }
@@ -279,7 +334,7 @@ fn attributes(
             return Err(format!("Unsupported {tag}.{key} value: {value}"));
         }
         let value = match (tag, key, value.as_str()) {
-            ("column", "unique", Some(s)) => json!(!matches!(
+            ("column", "unique" | "indexed", Some(s)) => json!(!matches!(
                 s.to_lowercase().as_str(),
                 "" | "n" | "no" | "f" | "false" | "0"
             )),
@@ -297,76 +352,22 @@ fn attributes(
             return Err(format!("Missing {tag}.{key}"));
         }
     }
-    if !spec["_meta"].is_null() {
-        attrs.insert("_meta".into(), spec["_meta"].clone());
-    }
     Ok(attrs)
 }
 
-#[doc(hidden)]
-pub fn append(
-    bag: &mut Bag,
-    parent: &str,
-    table_name: &str,
+fn validate_arguments(
     tag: &str,
-    fields: &[(&str, Json)],
-    build: impl FnOnce(&mut Bag, &str) -> Result<(), String>,
+    parent: &str,
+    attrs: &mut Map<String, Json>,
 ) -> Result<(), String> {
-    insert(bag, parent, table_name, tag, fields, build).map(|_| ())
-}
-
-fn insert<'a>(
-    bag: &'a mut Bag,
-    parent: &str,
-    table_name: &str,
-    tag: &str,
-    fields: &[(&str, Json)],
-    build: impl FnOnce(&mut Bag, &str) -> Result<(), String>,
-) -> Result<&'a mut BagNode, String> {
-    if validation::option_level(tag).is_none()
-        && !matches!(
-            tag,
-            "extensions"
-                | "extension"
-                | "constraints"
-                | "constraint"
-                | "reset"
-                | "pyColumn"
-                | "db"
-                | "connection"
-                | "sysFields"
-                | "options"
-                | "type"
-                | "packages"
-                | "package"
-                | "tables"
-                | "table"
-                | "columns"
-                | "virtualRelation"
-                | "composites"
-                | "compositeColumn"
-                | "column"
-                | "virtual_columns"
-                | "formulaColumn"
-                | "bagItemColumn"
-                | "subQueryColumn"
-                | "aliasColumn"
-                | "colgroup"
-                | "relation"
-                | "indexes"
-                | "index"
-        )
-    {
-        return Err(format!("Unsupported declarative element {tag}"));
-    }
-    let spec = &GRAMMAR["elements"][tag];
-    let expected = spec["parent_tags"].as_str().unwrap_or("");
-    let mut attrs = attributes(tag, spec, fields)?;
     if tag == "virtualRelation" {
-        validation::virtual_relation(&attrs)?;
+        validation::virtual_relation(attrs)?;
+    }
+    if tag == "recursiveRelation" {
+        validation::recursive_relation(attrs)?;
     }
     if tag == "requires" || validation::option_level(tag) == Some("table") {
-        validation::option(tag, parent, &attrs)?;
+        validation::option(tag, attrs)?;
     }
     if tag == "formulaColumn" {
         let select = attrs.contains_key("select") || attrs.contains_key("exists");
@@ -399,8 +400,84 @@ fn insert<'a>(
         }
     }
     if tag == "relation" {
-        attrs.entry("foreign_key").or_insert(json!(true));
+        let physical = matches!(parent, "column" | "compositeColumn");
+        let filtered = attrs
+            .get("cnd")
+            .and_then(Json::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let fk = attrs
+            .entry("foreign_key")
+            .or_insert(json!(physical && !filtered));
+        if fk == &Json::Bool(true) && !physical {
+            return Err("foreign_key is not allowed on virtual columns".into());
+        }
+        if fk == &Json::Bool(true) && filtered {
+            return Err("a relation with cnd= has no foreign key".into());
+        }
     }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub fn append(
+    bag: &mut Bag,
+    parent: &str,
+    table_name: &str,
+    tag: &str,
+    fields: &[(&str, Json)],
+    build: impl FnOnce(&mut Bag, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    insert(bag, parent, table_name, tag, fields, build).map(|_| ())
+}
+
+fn insert<'a>(
+    bag: &'a mut Bag,
+    parent: &str,
+    table_name: &str,
+    tag: &str,
+    fields: &[(&str, Json)],
+    build: impl FnOnce(&mut Bag, &str) -> Result<(), String>,
+) -> Result<&'a mut BagNode, String> {
+    if validation::option_level(tag).is_none()
+        && !matches!(
+            tag,
+            "extensions"
+                | "extension"
+                | "constraints"
+                | "constraint"
+                | "computedColumn"
+                | "db"
+                | "connection"
+                | "sysFields"
+                | "options"
+                | "type"
+                | "packages"
+                | "package"
+                | "tables"
+                | "table"
+                | "columns"
+                | "virtualRelation"
+                | "recursiveRelation"
+                | "composites"
+                | "compositeColumn"
+                | "column"
+                | "virtual_columns"
+                | "formulaColumn"
+                | "bagItemColumn"
+                | "subQueryColumn"
+                | "aliasColumn"
+                | "colgroup"
+                | "relation"
+                | "indexes"
+                | "index"
+        )
+    {
+        return Err(format!("Unsupported declarative element {tag}"));
+    }
+    let spec = &GRAMMAR["elements"][tag];
+    let expected = spec["parent_tags"].as_str().unwrap_or("");
+    let mut attrs = attributes(tag, spec, fields)?;
+    validate_arguments(tag, parent, &mut attrs)?;
     if tag == "index" && !attrs.contains_key("name") {
         let suffix = split_members(attrs.get("columns")).join("_");
         attrs.insert("name".into(), json!(format!("{table_name}_{suffix}_key")));
@@ -426,13 +503,13 @@ fn insert<'a>(
         return Err(format!("Invalid {tag} name"));
     }
     let bag = match (parent, tag) {
-        ("db", "package")
+        ("db", "package" | "extension")
         | ("package", "table" | "type")
         | ("table", "sysFields" | "constraint")
         | (
             "table",
             "column" | "compositeColumn" | "formulaColumn" | "aliasColumn" | "bagItemColumn"
-            | "subQueryColumn" | "index" | "pyColumn",
+            | "subQueryColumn" | "index" | "computedColumn",
         ) => {
             // The shorthand methods select their canonical collection.
             if bag.get_node(expected).is_none() {
@@ -461,15 +538,12 @@ fn insert<'a>(
             .filter(|s| !s.is_empty() && !s.contains('.'))
             .ok_or("Invalid option identifier")?;
         format!("{tag}_{field}")
-    } else if matches!(tag, "embeddingProfile" | "reset") {
+    } else if tag == "embeddingProfile" {
         format!("{tag}_{}", name.ok_or("Missing option name")?)
     } else if tag == "type" {
         format!("type_{}", name.ok_or("Missing type name")?)
-    } else if tag == "virtualRelation" {
-        format!(
-            "virtualRelation_{}",
-            name.ok_or("Missing virtual relation name")?
-        )
+    } else if matches!(tag, "virtualRelation" | "recursiveRelation") {
+        format!("{tag}_{}", name.ok_or("Missing virtual relation name")?)
     } else if tag == "colgroup" {
         format!("colgroup_{}", name.ok_or("Missing colgroup name")?)
     } else if tag == "relation" {
@@ -484,7 +558,15 @@ fn insert<'a>(
     let mut children = source_bag();
     let singleton = matches!(
         tag,
-        "packages" | "options" | "tables" | "columns" | "virtual_columns" | "indexes"
+        "packages"
+            | "options"
+            | "tables"
+            | "columns"
+            | "virtual_columns"
+            | "indexes"
+            | "constraints"
+            | "composites"
+            | "extensions"
     );
     if let Some(previous) = bag.nodes().iter().find(|n| n.label == label) {
         if tag == "colgroup" {
@@ -504,8 +586,28 @@ fn insert<'a>(
                 }
                 attrs.insert(key.clone(), value);
             }
-        } else if !singleton && tag != "reset" {
-            return Err(format!("Repeated declaration of {tag} {label}"));
+        } else if !singleton {
+            if matches!(tag, "db" | "connection" | "extension") {
+                return Err(format!("Repeated declaration of {tag} {label}"));
+            }
+            let mut incoming = BagNode::new(&label, Value::default());
+            incoming.node_tag = Some(tag.into());
+            incoming.attrs = attrs.into_iter().map(|(k, v)| (k, v.into())).collect();
+            let mut staged = composition::reopen(previous, &incoming)?;
+            let mut nested = match std::mem::take(&mut staged.value) {
+                Value::Bag(children) => children,
+                _ => source_bag(),
+            };
+            build(
+                &mut nested,
+                if tag == "table" { &label } else { table_name },
+            )?;
+            if !nested.is_empty() {
+                staged.value = nested.into();
+            }
+            let target = bag.get_node_mut(&label).unwrap();
+            *target = staged;
+            return Ok(target);
         }
         if tag == "options" {
             if let Some(meta) = previous.attrs.get("_meta").and_then(json_data) {
@@ -520,31 +622,6 @@ fn insert<'a>(
         &mut children,
         if tag == "table" { &label } else { table_name },
     )?;
-    if tag == "reset" {
-        let target = attrs
-            .get("name")
-            .and_then(Json::as_str)
-            .ok_or("Missing option name")?;
-        if validation::option_level(target).is_none() {
-            return Err(format!(
-                "Cannot reset unknown option '{target}' at this level"
-            ));
-        }
-        if !children.is_empty() {
-            return Err("reset does not accept children".into());
-        }
-        // Work in the staged options bag. Later declarations in this block
-        // can immediately use the same labels, including named options.
-        let removed = bag
-            .nodes()
-            .iter()
-            .filter(|node| node.node_tag.as_deref() == Some(target))
-            .map(|node| node.label.clone())
-            .collect::<Vec<_>>();
-        for label in removed {
-            bag.pop_node(&label);
-        }
-    }
     if tag == "connection"
         && attrs.get("dsn").is_some_and(|v| !v.is_null())
         && ["database", "host", "port", "user", "password"]
@@ -563,7 +640,7 @@ fn insert<'a>(
         )?;
     }
     if tag == "options" {
-        finish_options(parent, &mut children, &mut attrs)?;
+        finish_options(parent, &children)?;
     }
     let value = if children.is_empty() && tag != "colgroup" {
         Value::default()
@@ -577,43 +654,12 @@ fn insert<'a>(
     Ok(bag.get_node_mut(&label).expect("inserted node"))
 }
 
-/// Consume reset markers before publishing the options container. Retain
-/// the reset history in its metadata when the container is reopened.
-fn finish_options(
-    owner: &str,
-    children: &mut Bag,
-    attrs: &mut Map<String, Json>,
-) -> Result<(), String> {
-    let mut resets = std::collections::BTreeSet::new();
-    let mut markers = vec![];
+fn finish_options(owner: &str, children: &Bag) -> Result<(), String> {
     for opt in children.nodes() {
         let key = opt.node_tag.as_deref().unwrap_or_default();
-        if key == "reset" {
-            let name = attr(opt, "name").ok_or("Missing option name")?;
-            if validation::option_level(name) != Some(owner) {
-                return Err(format!(
-                    "Cannot reset unknown option '{name}' at this level"
-                ));
-            }
-            resets.insert(name.to_owned());
-            markers.push(opt.label.clone());
-        } else if validation::option_level(key).is_some_and(|level| level != owner) {
+        if validation::option_level(key) != Some(owner) {
             return Err(format!("{key}: option is not available at this level"));
         }
-    }
-    if !markers.is_empty() {
-        for label in markers {
-            children.pop_node(&label);
-        }
-        let meta = attrs
-            .entry("_meta")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .ok_or("Invalid options metadata")?;
-        if let Some(previous) = meta.get("option_resets").and_then(Json::as_array) {
-            resets.extend(previous.iter().filter_map(Json::as_str).map(str::to_owned));
-        }
-        meta.insert("option_resets".into(), json!(resets));
     }
     Ok(())
 }
@@ -628,6 +674,17 @@ fn split_members(value: Option<&Json>) -> Vec<String> {
             .collect(),
         _ => vec![],
     }
+}
+
+pub(crate) fn physical_keys(table: &BagNode) -> Vec<String> {
+    let Some(key) = attr(table, "pkey") else {
+        return Vec::new();
+    };
+    members(table, "composites")
+        .iter()
+        .find(|c| c.label == key)
+        .map(|c| declared_members(c, "columns"))
+        .unwrap_or_else(|| declared_members(table, "pkey"))
 }
 
 pub(crate) fn declared_members(node: &BagNode, key: &str) -> Vec<String> {
@@ -705,15 +762,24 @@ pub(crate) fn lookup_table<'a>(source: &'a Bag, name: &str) -> Option<(&'a BagNo
 }
 
 mod builder;
+mod catalog;
+mod metadata;
+pub use catalog::{CatalogNode, CatalogTable, RelationStep, SqlModelCatalog};
+pub use metadata::{expanded_recipe, metadata};
+mod composition;
+mod shape;
 pub use builder::{
-    ColumnBuilder, ColumnDeclarations, DbBuilder, ModelBuilder, PackageBuilder, TableBuilder,
+    ColumnBuilder, ColumnDeclarations, ConnectionBuilder, DbBuilder, ModelBuilder, PackageBuilder,
+    TableBuilder,
 };
+pub use composition::compose_recipe;
+pub use shape::validate_source;
 
 mod prepare;
 mod references;
 pub(crate) use prepare::prepare;
 pub use references::validate_references;
-pub(crate) use references::{resolve_target, validate_keys, validate_relation_names};
+pub(crate) use references::{resolve_target, validate_prepared};
 
 /// Apply SQL naming defaults from a native package's config_attributes method.
 /// Explicit attributes in the recipe take precedence, as in Python package layouts.
@@ -742,3 +808,6 @@ impl PackageConfig {
         Ok(())
     }
 }
+
+#[cfg(all(feature = "migration", not(target_arch = "wasm32")))]
+mod migration;

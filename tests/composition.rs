@@ -455,7 +455,7 @@ fn raw_translation_preserves_independent_correlations() -> Result<(), Box<dyn st
         .plan_query(kw! {columns:columns.replace("aggregate","aggr")})
         .is_err());
     assert!(raw
-        .plan_query(kw! {columns:"@app_invoice_who.order_by('$id').aggr(count())"})
+        .plan_query(kw! {columns:"@app_invoice_who.order_by('$id').aggregate(count())"})
         .is_err());
     let derived = query.query(kw! {columns:"$id,$n,$amount"}).plan()?;
     assert!(!derived.sql.contains("LATERAL"));

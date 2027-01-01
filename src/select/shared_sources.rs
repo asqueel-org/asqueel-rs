@@ -138,7 +138,13 @@ impl SelectContext<'_> {
                 .find(|(_, physical)| crate::ident(physical).as_deref().ok() == Some(col))?;
             child.root.dtypes.get(logical).map(String::as_str)
         });
-        let dtype = physical.or_else(|| plan.plan.columns.first()?.dtype.as_deref());
+        // An inferred dtype is result metadata. It must not select the SQL form.
+        let dtype = physical.or_else(|| {
+            let column = plan.plan.columns.first()?;
+            (column.typing != super::inference::Typing::Inferred)
+                .then_some(column.dtype.as_deref())
+                .flatten()
+        });
         if op == Operation::Pick
             && matches!(dtype, Some("B" | "X" | "J" | "JS" | "VEC" | "TSV" | "U"))
         {

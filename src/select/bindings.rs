@@ -33,6 +33,8 @@ pub(super) struct State {
     owner_expressions: BTreeMap<String, String>,
     pub counter: usize,
     host_calls: BTreeMap<(String, String), usize>,
+    /// Recursive CTEs that the complete statement must declare, by quoted name.
+    pub recursions: BTreeMap<String, String>,
     pub names: BTreeSet<String>,
     pub generated: BTreeSet<String>,
     pub calendar_dates: BTreeSet<String>,
@@ -264,6 +266,18 @@ impl SqlBindings {
             .borrow_mut()
             .owner_expressions
             .insert(name, expression);
+    }
+
+    /// Allocate a slot for SQL rendered in the scope of the owner.
+    pub fn owner_slot(&self, name: &str, expression: String) -> Result<String, Error> {
+        let values = IndexMap::from([(name.to_owned(), Value::Null)]);
+        let bound = self.child(&values, "w")?.scope().names[name].clone();
+        self.bind_owner_expression(bound.clone(), expression);
+        Ok(bound)
+    }
+
+    pub fn declare_recursion(&self, name: String, definition: String) {
+        self.state.borrow_mut().recursions.insert(name, definition);
     }
 
     pub fn check_derived_predicate(&self, sql: &str) -> Result<(), Error> {

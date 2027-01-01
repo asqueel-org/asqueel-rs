@@ -95,24 +95,27 @@ impl RowMode {
         let row = ident(&format!("{prefix}0_rows"))?;
         let order = ordering.clause(&row);
         match (self,dialect) {
-            (mode,Dialect::Mysql)=>Err(Error::UnsupportedFeature(match mode {
-                Self::Join => "mysql: a join aggregate needs a per-row separator; GROUP_CONCAT takes only a literal separator",
-                Self::Json => "mysql: JSON_ARRAYAGG does not keep the row order of the subquery",
-                Self::Xml => "mysql: to_xml (Bag XML) is not available",
-            }.into())),
-            (mode,Dialect::Mssql)=>Err(Error::UnsupportedFeature(match mode {
-                Self::Join => "SQL Server does not support ordered join aggregates",
-                Self::Json => "SQL Server does not support to_json subqueries",
-                Self::Xml => "SQL Server does not support to_xml (Bag XML)",
-            }.into())),
+            (Self::Join,Dialect::Mysql | Dialect::Mssql)=>{
+                let part = format!("CONCAT(CASE WHEN {row}.asq_pos = 1 THEN '' ELSE COALESCE({row}.asq_separator, '') END, {row}.value)");
+                let aggregate = if dialect == Dialect::Mysql {
+                    format!("GROUP_CONCAT({part} ORDER BY {row}.asq_pos SEPARATOR '')")
+                } else {
+                    format!("STRING_AGG(CAST({part} AS NVARCHAR(MAX)), N'') WITHIN GROUP (ORDER BY {row}.asq_pos)")
+                };
+                Ok(format!("(SELECT COALESCE({aggregate}, '') FROM ({sql}) AS {row})"))
+            }
+            (Self::Json,Dialect::Mysql)=>Err(Error::UnsupportedFeature("mysql: JSON_ARRAYAGG does not keep the row order of the subquery".into())),
+            (Self::Xml,Dialect::Mysql)=>Err(Error::UnsupportedFeature("mysql: to_xml (Bag XML) is not available".into())),
+            (Self::Json,Dialect::Mssql)=>Err(Error::UnsupportedFeature("SQL Server does not support to_json subqueries".into())),
+            (Self::Xml,Dialect::Mssql)=>Err(Error::UnsupportedFeature("SQL Server does not support to_xml (Bag XML)".into())),
             (Self::Xml,Dialect::DuckDb)=>Err(Error::UnsupportedFeature("DuckDB does not support to_xml (Bag XML)".into())),
             (Self::Json,Dialect::DuckDb)=>Ok(format!("(SELECT coalesce(to_json({}), '[]') FROM ({sql}) AS {row})",ordering.list(&row))),
-            (Self::Join,Dialect::DuckDb)=>Ok(format!("(SELECT coalesce(substr(string_agg(concat({row}.separator, {row}.value), ''{order}), 1 + length(coalesce(first({row}.separator{order}), ''))), '') FROM ({sql}) AS {row} WHERE {row}.value IS NOT NULL)")),
+            (Self::Join,Dialect::DuckDb)=>Ok(format!("(SELECT coalesce(substr(string_agg(concat({row}.asq_separator, {row}.value), ''{order}), 1 + length(coalesce(first({row}.asq_separator{order}), ''))), '') FROM ({sql}) AS {row} WHERE {row}.value IS NOT NULL)")),
             (Self::Xml,Dialect::Sqlite)=>Err(Error::UnsupportedFeature("SQLite does not support to_xml (Bag XML)".into())),
             (Self::Xml,Dialect::Postgres)=>bag_xml(sql,&format!("{prefix}0_rows"),projection),
             (Self::Join,_)=>{
                 let function=match dialect {Dialect::Postgres=>"string_agg",_=>"group_concat"};
-                Ok(format!("(SELECT COALESCE({function}({row}.value, {row}.separator), '') FROM ({sql}) AS {row})"))
+                Ok(format!("(SELECT COALESCE({function}({row}.value, {row}.asq_separator), '') FROM ({sql}) AS {row})"))
             }
             (Self::Json,Dialect::Postgres)=>Ok(format!("COALESCE((SELECT jsonb_agg(row_to_json({row})) FROM ({sql}) AS {row}), '[]'::jsonb)")),
             (Self::Json,Dialect::Sqlite)=>{

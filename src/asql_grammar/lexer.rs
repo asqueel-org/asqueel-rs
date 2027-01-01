@@ -41,7 +41,75 @@ struct Encoder<'a> {
     ends: Vec<usize>,
     stack: Vec<(&'a str, usize)>,
     previous: &'a str,
+    // The last token can end the operand of a slice.
+    sliceable: bool,
 }
+
+/// Terminal codes of `[index]` or `[start:stop]`, up to the closing bracket.
+/// Any other content keeps its native meaning.
+fn slice_codes(tokens: &[crate::sql_lexer::SqlToken<'_>]) -> Option<Vec<&'static str>> {
+    let mut codes = vec!["["];
+    let mut separator = false;
+    // An integer is possible at the start and after the colon only.
+    let mut integer = true;
+    for (i, token) in tokens.iter().enumerate().skip(1) {
+        let word = token.as_str();
+        let last = *codes.last().unwrap();
+        let code = match word {
+            "-" if integer && last != "-" => "-",
+            ":" if !separator && last != "-" => {
+                separator = true;
+                integer = true;
+                ":"
+            }
+            "]" if i > 1 && last != "-" => {
+                codes.push("]");
+                return Some(codes);
+            }
+            _ if integer && word.bytes().all(|c| c.is_ascii_digit()) => {
+                integer = false;
+                "DIGITS"
+            }
+            _ => return None,
+        };
+        codes.push(code);
+    }
+    None
+}
+
+/// `@(...)` supplies all its rows to an aggregate that follows immediately.
+/// Any other operator reads a field of one selected row.
+fn feeds_aggregate(tokens: &[crate::sql_lexer::SqlToken<'_>]) -> bool {
+    let mut depth = 0usize;
+    for (i, token) in tokens.iter().enumerate() {
+        match token.as_str() {
+            "(" => depth += 1,
+            ")" if depth > 1 => depth -= 1,
+            ")" => {
+                let at = |n: usize| tokens.get(i + n).map_or("", |t| t.as_str());
+                return at(1) == "."
+                    && matches!(at(2), "count" | "sum" | "avg" | "min" | "max" | "aggregate")
+                    && at(3) == "(";
+            }
+            _ => (),
+        }
+    }
+    false
+}
+
+/// The words after a comma that start another item of `.aggregate(...)`.
+/// Any other word continues the sort terms of its `order_by=`.
+pub(super) fn starts_item(word: &str, next: &str) -> bool {
+    match next {
+        "(" => matches!(
+            word.to_ascii_lowercase().as_str(),
+            "count" | "sum" | "avg" | "min" | "max" | "join" | "to_json" | "to_xml"
+        ),
+        "=" => matches!(word, "pivot" | "order_by"),
+        _ => false,
+    }
+}
+
 impl<'a> Encoder<'a> {
     fn put(&mut self, code: &str, span: Range<usize>) -> Result<(), Error> {
         let id = self.spans.len();
@@ -52,6 +120,9 @@ impl<'a> Encoder<'a> {
         self.spans.push(span.clone());
         self.ends.push(id);
         self.previous = &self.sql[span];
+        self.sliceable = matches!(code, "WORD" | "FIELD_NAME" | "QUERY_NAME" | ")")
+            || self.previous == ")"
+            || (self.previous.len() > 1 && self.previous.ends_with(['\'', '$']));
         Ok(())
     }
     fn open(&mut self, mode: &'a str, span: Range<usize>) -> Result<(), Error> {
@@ -71,6 +142,7 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
         ends: vec![],
         stack: vec![],
         previous: "",
+        sliceable: false,
     };
     enc.put(&format!("{role}:"), 0..0)?;
     let tokens = crate::sql_parameters::sql_tokens(&LEX, s).collect::<Vec<_>>();
@@ -89,6 +161,8 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
         let range = token.range();
         let at = |n: usize| tokens.get(i + n).map_or("", |t| t.as_str());
         let next = at(1);
+        // A column can have the name of an option, as in `$limit=1`.
+        let field = |n: usize| i >= n && matches!(tokens[i - n].as_str(), "$" | ".");
         let mode = enc.stack.last().map_or(role, |f| f.0);
         let prev = enc.previous;
         // An environment fallback can be a qualified table name.
@@ -165,6 +239,19 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
                     i = close + 1;
                     continue;
                 }
+                if word == "[" && enc.sliceable && i > 0 && tokens[i - 1].end() == token.start() {
+                    if let Some(codes) = slice_codes(&tokens[i..]) {
+                        let begin = enc.spans.len();
+                        for (code, part) in codes.iter().zip(&tokens[i..]) {
+                            enc.put(code, part.range())?;
+                        }
+                        enc.ends[begin] = enc.spans.len() - 1;
+                        // Another slice can follow this one.
+                        enc.sliceable = true;
+                        i += codes.len();
+                        continue;
+                    }
+                }
                 let context = next_mode.take().unwrap_or(if word == "[" {
                     if mode == "pivot" {
                         "domain"
@@ -196,6 +283,10 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
                 }
                 enc.ends[begin] = enc.spans.len();
                 after_selector = matches!(closed, "@" | "@min" | "@max");
+                // The aggregate consumes a collection, as after a plain path.
+                if closed == "rows" {
+                    relation = true;
+                }
                 code = if closed == "native_list" {
                     "SQL_TOKEN"
                 } else {
@@ -203,9 +294,17 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
                 };
             }
             "," if mode == "native_list" => code = "SQL_TOKEN",
+            "," if mode == "ordering" => {
+                if starts_item(next, at(2)) {
+                    enc.stack.last_mut().unwrap().0 = "aggregate";
+                    code = ",";
+                } else {
+                    code = "TERM_COMMA";
+                }
+            }
             "," => {
                 code = if matches!(mode, "@min" | "@max")
-                    || (mode == "@"
+                    || (matches!(mode, "@" | "rows")
                         && enc.stack.last().is_some_and(|f| {
                             enc.spans[f.1 + 1..]
                                 .iter()
@@ -236,13 +335,24 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
                 after_selector = false;
                 code = "@";
                 if next == "(" {
-                    next_mode = Some("@");
+                    if prev == "." && feeds_aggregate(&tokens[i + 1..]) {
+                        code = "ROWS";
+                        next_mode = Some("rows");
+                    } else {
+                        next_mode = Some("@");
+                    }
                     relation = false;
                 } else {
                     relation = true;
                 }
             }
             "." if relation || after_selector || prev == ")" && next == "aggregate" => {
+                if next == "order_by" && at(2) == "(" {
+                    return Err(Error::Relation(
+                        ".order_by() is not a relation operation. Use .aggregate(..., order_by=...)"
+                            .into(),
+                    ));
+                }
                 let combined = &s[token.start()
                     ..tokens
                         .get(i + 1)
@@ -265,6 +375,10 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
                     next_mode = Some(next);
                 }
             }
+            // The colon of a native interval is SQL. It is not a parameter marker.
+            _ if prev == ":"
+                && mode == "native_list"
+                && word.starts_with(|c: char| c.is_ascii_digit()) => {}
             _ if matches!(prev, "$" | "@" | "#THIS.") || prev == ":" && mode != "domain" => {
                 code = "WORD"
             }
@@ -321,11 +435,17 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
                 next_mode = Some(match word.to_ascii_lowercase().as_str() {
                     // A measure takes value expressions, not scalar_call operands.
                     // DISTINCT here belongs to native SQL within the expression.
+                    // AS stays a terminal, so that the parser can reject it.
                     "avg" | "sum" | "min" | "max" => "measure",
                     "to_xml" => "to_xml",
                     "to_json" => "to_json",
                     _ => word,
                 });
+                if word.eq_ignore_ascii_case("join") {
+                    return Err(Error::Relation(
+                        "join() is not an aggregate. Use sum(expression, separator)".into(),
+                    ));
+                }
                 if terminal(&word.to_ascii_lowercase()).is_none() {
                     return Err(Error::UnsupportedFeature(format!(
                         "aggregate: {word}() is not available in this release"
@@ -339,19 +459,50 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
                 code = "pivot";
                 next_mode = Some("pivot");
             }
-            "condition" | "order_by" | "limit" if mode == "@" && next == "=" => code = word,
-            "=" if matches!(mode, "@" | "aggregate")
-                && matches!(prev, "condition" | "order_by" | "limit" | "pivot") =>
+            "order_by" if mode == "aggregate" && next == "=" => {
+                enc.stack.last_mut().unwrap().0 = "ordering";
+                code = "order_by";
+            }
+            "condition" | "order_by" | "limit" if matches!(mode, "@" | "rows") && next == "=" => {
+                code = word
+            }
+            "=" if (matches!(mode, "@" | "rows" | "aggregate")
+                && matches!(prev, "condition" | "order_by" | "limit" | "pivot")
+                || mode == "ordering" && prev == "order_by")
+                && !field(2) =>
             {
                 code = "="
             }
-            "1" if mode == "@" && prev == "=" && i >= 2 && tokens[i - 2].as_str() == "limit" => {
+            "1" if mode == "@"
+                && prev == "="
+                && i >= 2
+                && tokens[i - 2].as_str() == "limit"
+                && !field(3) =>
+            {
                 code = "1"
+            }
+            _ if mode == "rows"
+                && prev == "="
+                && i >= 2
+                && tokens[i - 2].as_str() == "limit"
+                && !field(3)
+                && word.bytes().all(|c| c.is_ascii_digit()) =>
+            {
+                code = "DIGITS"
             }
             _ if word.starts_with(['\'', '"'])
                 && !enc.stack.is_empty()
-                && matches!(mode, "order_by" | "#TEMPLATE" | "#TSHEADLINE" | "@")
-                && (prev == "(" || prev == "," || prev == "=")
+                && matches!(
+                    mode,
+                    "ordering" | "#TEMPLATE" | "#TSHEADLINE" | "@" | "rows"
+                )
+                // The right side of a comparison is a SQL literal.
+                && (prev == "("
+                    || prev == "," && mode != "ordering"
+                    || prev == "="
+                        && i >= 2
+                        && matches!(tokens[i - 2].as_str(), "condition" | "order_by")
+                        && !field(3))
                 && matches!(next, "," | ")") =>
             {
                 code = if word.starts_with('"') {
@@ -399,11 +550,13 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
             {
                 code = "*"
             }
-            _ if matches!(mode, "order_by" | "@min" | "@max" | "@")
-                && matches!(
-                    word.to_ascii_uppercase().as_str(),
-                    "ASC" | "DESC" | "NULLS" | "FIRST" | "LAST"
-                ) =>
+            _ if matches!(
+                mode,
+                "order_by" | "ordering" | "@min" | "@max" | "@" | "rows"
+            ) && matches!(
+                word.to_ascii_uppercase().as_str(),
+                "ASC" | "DESC" | "NULLS" | "FIRST" | "LAST"
+            ) =>
             {
                 enc.put(&word.to_ascii_uppercase(), range)?;
                 i += 1;
@@ -421,7 +574,7 @@ pub(super) fn encode(s: &str, role: &str) -> Result<Encoded, Error> {
         enc.put(code, range)?;
         i += 1;
     }
-    if let Some(("aggregate" | "exists", open)) = enc.stack.first() {
+    if let Some(("aggregate" | "ordering" | "exists", open)) = enc.stack.first() {
         let path = s[..enc.spans[open - 1].start]
             .rsplit(',')
             .next()

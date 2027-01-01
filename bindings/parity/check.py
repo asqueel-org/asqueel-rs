@@ -134,11 +134,23 @@ def postgres_statement(plan, lang):
     return sql, [plan["params"][name] for name in slots]
 
 
+def parity_cases():
+    cases = json.loads((HERE / "cases.json").read_text())
+    assert len(cases) == len({case["name"] for case in cases}) == 20
+    # Repeat a projection and a predicate with different values on one handle.
+    cases.append(cases[0])
+    for key in (1, 3, 2):
+        cases.append({"name": f"Rebind {key}", "request": {
+            "table": "app.customer", "columns": "$id,$name",
+            "where": "$id=:key", "sqlparams": {"key": key}},
+            "reference": f"SELECT id,name FROM customer WHERE id={key}"})
+    return cases
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Parity checks require enabled Python assertions")
-    cases = json.loads((HERE / "cases.json").read_text())
-    assert len(cases) == len({case["name"] for case in cases}) == 20
+    cases = parity_cases()
     requests = [r["request"] for r in cases]
     fixture = (HERE / "fixture.sql").read_text()
     if PG:
@@ -189,6 +201,23 @@ def main():
                         if row[i] is not None:
                             assert isinstance(row[i], str) and str(int(row[i])) == row[i]
                             row[i] = int(row[i])
+        # Legacy Python leaves these expression types unspecified. Assert the
+        # model and backend contracts independently of all three native readers.
+        sum_type = "N" if PG else "L"
+        inferred = {
+            "Parametro": {"total": "L"},
+            "Conteggio inverso": {"n": "L"},
+            "Somma inversa": {"total": sum_type},
+            "Aggregazione": {"n": "L", "total": sum_type},
+            "Gruppi e HAVING": {"total": sum_type},
+            "Relazione virtuale filtrata": {"n": "L"},
+            "Pivot": {"n_10": "L", "n_11": "L"},
+        }.get(case["name"], {})
+        for col in expected[1]:
+            if col["name"] in inferred:
+                dtype = inferred[col["name"]]
+                assert col["dtype"] in (None, dtype), col
+                col["dtype"] = dtype
         assert expected == (rows, py["columns"]), (case["name"], expected, py)
         assert plan["compiler"] == "asqueel-rust-raw/1"
         # Keep the original raw compiler checks. Compare each automatic path

@@ -58,6 +58,8 @@ pub struct ManyUse {
 fn parameters(text: &str, dialect: Dialect) -> Vec<String> {
     parameter_matches(text, dialect, None)
         .map(|m| text[m.start + 1..m.end].to_owned())
+        // The stop of a slice such as `$code[0:3]` is not a parameter.
+        .filter(|name| !name.starts_with(|c: char| c.is_ascii_digit()))
         .collect::<IndexSet<_>>()
         .into_iter()
         .collect()

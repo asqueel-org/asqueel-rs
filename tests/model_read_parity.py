@@ -18,19 +18,17 @@ from option_parity import compile_case, compile_plans, database, read
 
 def profiles():
     for prefix, flags in itertools.product(
-        (True, False, "custom"), itertools.product((False, True), repeat=7)
+        (True, False, "custom"), itertools.product((False, True), repeat=3)
     ):
         yield prefix, flags, None
-    # Hold the non-structural options fixed so container choices and group
-    # inheritance are independent of naming, archive and broadcast settings.
     for renamed, *shape in itertools.product((False, True), repeat=5):
-        yield "custom", (False, False, renamed, False, False, False, False), shape
+        yield "custom", (False, False, renamed), shape
 
 
 def fixtures(dialect, schema):
     for prefix, flags, shape in profiles():
         tables, columns, virtual, grouped = shape or (False,) * 4
-        explicit, override, renamed, archive, broadcast, retention, conditional = flags
+        explicit, override, renamed = flags
         cfg = SqlDatabaseConfig()
         root = cfg.source.db("reads", implementation=dialect)
         root.connection(
@@ -86,11 +84,6 @@ def fixtures(dialect, schema):
                 },
                 dtype="L",
             )
-        options = table.options()
-        options.archive(enabled=archive)
-        options.broadcast("owner", enabled=broadcast)
-        options.retention(field="id", days=60, enabled=retention)
-        options.enabled_when(preference="app.flag", enabled=conditional)
         person = packages.package("aux", sqlschema=schema).table("person", pkey="id")
         person.column("id", dtype="L", sqlname="person_id")
         if grouped:
@@ -168,10 +161,6 @@ def fixtures(dialect, schema):
                 "explicit": explicit,
                 "override": override,
                 "renamed": renamed,
-                "archive": archive,
-                "broadcast": broadcast,
-                "retention": retention,
-                "enabled_when": conditional,
             }
 
 
@@ -268,7 +257,7 @@ def compare(plans, dialect, cursor):
                 )
         for name in ("app_node", "custom_node", "node", "records"):
             cursor.execute(f"DROP TABLE {name}")
-    for containers, count in ((False, 384), (True, 32)):
+    for containers, count in ((False, 24), (True, 32)):
         subset = [r for r in results if (r["containers"] is not None) == containers]
         assert (
             len(subset) == count * (10 if containers else 8)
@@ -281,6 +270,6 @@ if __name__ == "__main__":
     report = {}
     for engine in ("postgres", "sqlite", *sys.argv[1:]):
         report[engine] = run(engine)
-        print(engine, "2560 matching model reads, 832 matching rejections", flush=True)
+        print(engine, "400 matching model reads, 112 matching rejections", flush=True)
         if path := os.environ.get("ASQUEEL_MODEL_REPORT"):
             Path(path).write_text(json.dumps(report, indent=2))

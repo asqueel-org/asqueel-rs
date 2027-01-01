@@ -11,7 +11,7 @@ from contextlib import closing
 
 from asqueel import SqlDatabaseConfig
 from asqueel.rust_raw import _library
-from check import BIN, HERE, call
+from check import BIN, HERE, call, parity_cases
 
 
 def model(dialect):
@@ -111,7 +111,7 @@ def execute(cur, dialect, plan):
 
 def main(dialect):
     assert __debug__ and dialect in {"mysql", "duckdb", "mssql"}
-    cases = json.loads((HERE / "cases.json").read_text())
+    cases = parity_cases()
     data = {
         "source": model(dialect).source.to_tytx(),
         "cases": [c["request"] for c in cases],

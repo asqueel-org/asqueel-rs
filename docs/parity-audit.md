@@ -1,5 +1,11 @@
 # Algorithmic parity of the Rust ORM
 
+## Recursive relations, 30 December 2026
+
+`recursiveRelation` starts in Rust. Asqueel Python and JavaScript have no equivalent element, so there is no reference algorithm to compare. The declaration is in `grammar/rust-extensions.json`, apart from the Python export. When Python exports an element with the same name, the Python definition takes precedence. See [Recursive relations](recursive-relations.md) for the provisional rules.
+
+`relation(insensitive=True)` has no effect on the joins in Python and Rust. The declaration accepts only a boolean, but the compilers compare the value with `"Y"`. Recursive relations follow the same marker.
+
 ## Search and generated columns, 18 December 2026
 
 [Search parity](../tests/search_parity.py) runs 9 SQLite and 58 PostgreSQL
@@ -11,7 +17,7 @@ named parameters before comparing the two plans.
 
 | Stage | Rust implementation | Coverage |
 | --- | --- | --- |
-| Model | [Options](../src/declaration/prepare/options.rs) and [links](../src/declaration/prepare/options/links.rs) | Counter ordering, hierarchy and linked keys, df, fullUpd, local search, document catalog, vector size, profile signature and stale flag |
+| Model | [Options](../src/declaration/prepare/options.rs) and [links](../src/declaration/prepare/options/links.rs) | Counter ordering, hierarchy and linked keys, local search, document catalog, vector size, profile signature and stale flag |
 | SELECT | [Search](../src/select/search.rs) and [policies](../src/policies.rs) | Independent text and vector channels per SELECT, nested parameters, rank weights, headlines, source and parent visibility |
 | Read composition | [Search helpers](../src/composition/search.rs) | ts_query, vector_query and hybrid_query with text fallback, reranking and reciprocal rank fusion |
 

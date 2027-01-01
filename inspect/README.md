@@ -34,6 +34,8 @@ The app can call these functions directly.
   A role node holds an ordered Bag with local labels n0, n1, ... . Leaves hold
   empty Bags. Attributes include kind, text, start, end, body_start, body_end,
   optional order_start, order_end and rule for mapped grammar kinds.
+  order_start and order_end are on the Bundle. They cover the value of the
+  order_by= item in aggregate(), including the quotes of a literal.
 - inspect_query(source: str) -> Bag. The root is query. Its first child is
   table or source, followed by arg0, arg1, ... in source order. The attribute
   argument holds the parameter name. Clause arguments hold a role Bag. Literal

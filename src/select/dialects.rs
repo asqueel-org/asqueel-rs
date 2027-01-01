@@ -24,7 +24,7 @@ pub(super) fn predicate_order(sql: &str) -> Result<String, Error> {
         .map(|items| items.join(", "))
 }
 
-static SORT: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static SORT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)^(.+?)(?:\s+(ASC|DESC))?(?:\s+NULLS\s+(FIRST|LAST))?$").unwrap()
 });
 
@@ -147,7 +147,7 @@ pub(super) fn order(
 }
 
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"'(?:''|[^'])*'|"(?:""|[^"])*"|\[(?:\]\]|[^\]])*\]|--[^\r\n]*|/\*[\s\S]*?\*/|[:@]\w+|\w+|<=>|\S"#).unwrap()
+    Regex::new(r#"'(?:''|[^'])*'|"(?:""|[^"])*"|\[(?:\]\]|[^\]])*\]|--[^\r\n]*|/\*[\s\S]*?\*/|[:@]\w+|\w+|<=>|->>?|#>>?|\S"#).unwrap()
 });
 
 /// A projected BIT is a scalar in T-SQL, including when its producer was

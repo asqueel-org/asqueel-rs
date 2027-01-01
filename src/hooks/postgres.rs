@@ -23,22 +23,10 @@ impl WriteDriver for PostgresDriver {
     }
 
     fn first_record(&mut self, query: &CompiledQuery) -> Result<Option<Record>, WriteError> {
-        let (sql, values) =
-            postgres_fetch::bindings(query).map_err(|e| WriteError::Binding(e.to_string()))?;
-        let statement = postgres_fetch::prepare(self.client(), &sql, &values)?;
-        let params: Vec<_> = values.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
-        let rows = self.client().query(&statement, &params)?;
-        rows.first()
-            .map(|r| {
-                r.columns()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, col)| Ok((col.name().to_owned(), read_scalar(r, i)?)))
-                    .collect()
-            })
-            .transpose()
+        Ok(super::SelectionDriver::selection_records(self, query)?
+            .into_iter()
+            .next())
     }
-
     fn locked_record(
         &mut self,
         target: &str,
@@ -79,7 +67,7 @@ pub(crate) fn read_scalar(row: &Row, i: usize) -> Result<Value, WriteError> {
         Type::BOOL => Value::from(row.try_get::<_, Option<bool>>(i)?),
         Type::FLOAT4 => Value::from(row.try_get::<_, Option<f32>>(i)?),
         Type::FLOAT8 => Value::from(row.try_get::<_, Option<f64>>(i)?),
-        Type::TEXT | Type::VARCHAR | Type::BPCHAR => {
+        Type::NAME | Type::TEXT | Type::VARCHAR | Type::BPCHAR => {
             Value::from(row.try_get::<_, Option<String>>(i)?)
         }
         Type::UUID => Value::from(
@@ -94,4 +82,23 @@ pub(crate) fn read_scalar(row: &Row, i: usize) -> Result<Value, WriteError> {
         }
     };
     Ok(value)
+}
+
+impl super::SelectionDriver for PostgresDriver {
+    fn selection_records(&mut self, query: &CompiledQuery) -> Result<Vec<Record>, WriteError> {
+        let (sql, values) =
+            postgres_fetch::bindings(query).map_err(|e| WriteError::Binding(e.to_string()))?;
+        let statement = postgres_fetch::prepare(self.client(), &sql, &values)?;
+        let params: Vec<_> = values.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
+        let rows = self.client().query(&statement, &params)?;
+        rows.iter()
+            .map(|r| {
+                r.columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, col)| Ok((col.name().to_owned(), read_scalar(r, i)?)))
+                    .collect()
+            })
+            .collect()
+    }
 }

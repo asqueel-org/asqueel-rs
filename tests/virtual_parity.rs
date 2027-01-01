@@ -450,15 +450,15 @@ fn numeric_measures_require_one_value_per_output() {
         "@children.sum(DISTINCT DISTINCT $id)",
         "@children.sum(DISTINCT ALL $id)",
         "@children.sum(ALL *)",
-        "@children.aggregate(sum($id AS n, ALL DISTINCT $id AS s))",
-        "@children.aggregate(sum(ALL * AS s))",
+        "@children.aggregate(sum($id) AS n, sum(ALL DISTINCT $id) AS s)",
+        "@children.aggregate(sum(ALL *) AS s)",
         "@children.count(DISTINCT DISTINCT $id)",
-        "@children.aggregate(sum(* AS s))",
-        "@children.aggregate(sum(DISTINCT * AS s))",
-        "@children.aggregate(sum(DISTINCT DISTINCT $id AS s))",
-        "@children.aggregate(sum($id AS n, DISTINCT * AS s))",
-        "@children.aggregate(sum($id AS n, DISTINCT DISTINCT $id AS s))",
-        "@children.aggregate(sum($id AS n, DISTINCT AS s))",
+        "@children.aggregate(sum(*) AS s)",
+        "@children.aggregate(sum(DISTINCT *) AS s)",
+        "@children.aggregate(sum(DISTINCT DISTINCT $id) AS s)",
+        "@children.aggregate(sum($id) AS n, sum(DISTINCT *) AS s)",
+        "@children.aggregate(sum($id) AS n, sum(DISTINCT DISTINCT $id) AS s)",
+        "@children.aggregate(sum($id) AS n, sum(DISTINCT) AS s)",
     ] {
         if table.plan_query(kw! {columns:columns}).is_ok() {
             accepted.push(columns);
@@ -472,7 +472,7 @@ fn numeric_measure_modifiers_are_scoped_to_each_argument() {
     let table = subquery_measures();
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE item(id int PRIMARY KEY,parent_id int); INSERT INTO item VALUES(1,NULL),(2,1),(3,1)").unwrap();
-    let q = table.query(kw!{columns:"@children.aggregate(sum($parent_id AS all_ids, distinct $parent_id AS ids, $id * 2 AS doubled, COALESCE($id,0) AS total)),@children.count(DISTINCT $parent_id) AS n",where:"$id=1"}).unwrap();
+    let q = table.query(kw!{columns:"@children.aggregate(sum($parent_id) AS all_ids, sum(distinct $parent_id) AS ids, sum($id * 2) AS doubled, sum(COALESCE($id,0)) AS total),@children.count(DISTINCT $parent_id) AS n",where:"$id=1"}).unwrap();
     let rows = q
         .query_sqlite(&db, |row| {
             Ok((
@@ -502,7 +502,7 @@ fn quoted_aliases_do_not_introduce_references() {
             2,
         ),
         (
-            r#"@children.aggregate(sum($id AS "€ ""$id"" AS x, n"))"#,
+            r#"@children.aggregate(sum($id) AS "€ ""$id"" AS x, n")"#,
             "€ \"$id\" AS x, n",
             5,
         ),

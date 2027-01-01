@@ -115,10 +115,13 @@ pub fn generate(src: &str) -> Result<Output, String> {
                 }
                 literal if literal.starts_with('"') => {
                     let literal = &literal[1..literal.len() - 1];
-                    // Distinguish selector ordering continuation from the next option.
+                    // Distinguish an ordering continuation from the next option or item.
                     // Both separators remain commas in the source language.
-                    let token = if key == "terms" && literal == "," {
+                    let token = if matches!(key.as_str(), "terms" | "sorts") && literal == "," {
                         "TERM_COMMA"
+                    } else if key == "rows" && literal == "@" {
+                        // The lexer looks past the closing parenthesis.
+                        "ROWS"
                     } else {
                         literal
                     };

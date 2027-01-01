@@ -1,5 +1,5 @@
 //! Imperative handles over the same SqlSourceBag used by the declarative macro.
-use super::{attr, insert, members, scalar_json, source_bag, validate_references, GRAMMAR};
+use super::{attr, insert, json_data, members, source_bag, validate_references, GRAMMAR};
 use genro_bag::{Bag, BagNode, Value};
 use genro_toolbox::Kwargs;
 use serde_json::Value as Json;
@@ -7,8 +7,10 @@ use std::ops::{Deref, DerefMut};
 
 type Attributes = Kwargs<Json>;
 
-pub struct ModelBuilder(Bag);
+#[derive(Clone)]
+pub struct ModelBuilder(pub(super) Bag, pub(super) super::composition::Origins);
 pub struct DbBuilder<'a>(&'a mut BagNode);
+pub struct ConnectionBuilder<'a>(&'a mut BagNode);
 pub struct PackageBuilder<'a>(&'a mut BagNode);
 pub struct TableBuilder<'a>(ColumnDeclarations<'a>);
 pub struct ColumnBuilder<'a>(&'a mut BagNode);
@@ -33,7 +35,7 @@ impl Default for ModelBuilder {
 
 impl ModelBuilder {
     pub fn new() -> Self {
-        Self(source_bag())
+        Self(source_bag(), Default::default())
     }
 
     pub fn db(&mut self, name: &str, mut options: Attributes) -> Result<DbBuilder<'_>, String> {
@@ -85,7 +87,7 @@ fn add<'a>(
 
 fn option(owner: &mut BagNode, name: &str, fields: Attributes) -> Result<(), String> {
     let level = owner.node_tag.as_deref().ok_or("Missing option owner")?;
-    if name != "reset" && super::validation::option_level(name) != Some(level) {
+    if super::validation::option_level(name) != Some(level) {
         return Err(format!("{name}: option is not available at this level"));
     }
     let apply = |bag: &mut Bag| {
@@ -104,15 +106,29 @@ fn option(owner: &mut BagNode, name: &str, fields: Attributes) -> Result<(), Str
     }
 }
 
+impl ConnectionBuilder<'_> {
+    pub fn driver(&mut self, fields: Attributes) -> Result<(), String> {
+        option(self.0, "driver", fields)
+    }
+}
+
 impl DbBuilder<'_> {
+    pub fn connection(
+        &mut self,
+        name: &str,
+        mut fields: Attributes,
+    ) -> Result<ConnectionBuilder<'_>, String> {
+        fields.push(("name", name.into()));
+        add(self.0, "connection", &fields).map(ConnectionBuilder)
+    }
+    pub fn extension(&mut self, name: &str, mut fields: Attributes) -> Result<(), String> {
+        fields.push(("name", name.into()));
+        add(self.0, "extension", &fields).map(|_| ())
+    }
+
     /// Declare an option in this owner's scope.
     pub fn option(&mut self, name: &str, fields: Attributes) -> Result<(), String> {
         option(self.0, name, fields)
-    }
-
-    /// Remove every declaration of an option before applying defaults.
-    pub fn reset_option(&mut self, name: &str) -> Result<(), String> {
-        self.option("reset", vec![("name", name.into())])
     }
 
     pub fn package(
@@ -129,11 +145,6 @@ impl PackageBuilder<'_> {
     /// Declare an option in this owner's scope.
     pub fn option(&mut self, name: &str, fields: Attributes) -> Result<(), String> {
         option(self.0, name, fields)
-    }
-
-    /// Remove every declaration of an option before applying defaults.
-    pub fn reset_option(&mut self, name: &str) -> Result<(), String> {
-        self.option("reset", vec![("name", name.into())])
     }
 
     /// Declare a package-local type under options, as in Python options().type().
@@ -177,11 +188,6 @@ impl TableBuilder<'_> {
         option(self.0.table, name, fields)
     }
 
-    /// Remove every declaration of an option before applying defaults.
-    pub fn reset_option(&mut self, name: &str) -> Result<(), String> {
-        self.option("reset", vec![("name", name.into())])
-    }
-
     /// Declare the sysFields option. SELECT model preparation expands its fields.
     pub fn sys_fields(&mut self, options: Attributes) -> Result<(), String> {
         add(self.0.table, "sysFields", &options).map(|_| ())
@@ -200,13 +206,10 @@ impl TableBuilder<'_> {
             .iter()
             .filter_map(|(key, value)| {
                 let key = key.strip_prefix("col_")?;
-                match value {
-                    Value::Scalar(v) => Some((key.to_owned(), scalar_json(v)?)),
-                    _ => None,
-                }
+                Some((key.to_owned(), json_data(value)?))
             })
             .collect();
-        let count = ["columns", "virtual_columns"]
+        let count = ["columns", "virtual_columns", "composites"]
             .into_iter()
             .flat_map(|collection| members(table, collection))
             .filter_map(|node| attr(node, "group"))
@@ -231,7 +234,52 @@ impl TableBuilder<'_> {
         add(self.0.table, "virtualRelation", &options).map(|_| ())
     }
 
-    pub fn index(&mut self, columns: &str, mut options: Attributes) -> Result<(), String> {
+    /// Declare the collection that one or more steps of a relation path reach.
+    ///
+    /// `relation` selects the rows of each level, from the direct ones.
+    /// `through` goes from a collected row to the next record of this table.
+    /// Omit it when `relation` already leads to this table. Each row occurs
+    /// once for an owner. Read the collection with `exists`, `count` or `sum`,
+    /// or use it as the base of a [`virtual_relation`](Self::virtual_relation).
+    ///
+    /// ```
+    /// # use asqueel::{declaration::ModelBuilder, kw};
+    /// # let mut model = ModelBuilder::new();
+    /// # let mut db = model.db("staff", kw! {}).unwrap();
+    /// # let mut app = db.package("app", kw! {}).unwrap();
+    /// let mut employee = app.table("employee", kw! {pkey:"id"}).unwrap();
+    /// employee.column("id", kw! {dtype:"I"}).unwrap();
+    /// employee.column("manager_id", kw! {dtype:"I"}).unwrap()
+    ///     .relation("employee.id", kw! {relation_name:"subordinates"}).unwrap();
+    /// employee.recursive_relation("ancestors", kw! {relation:"@manager_id"}).unwrap();
+    /// employee.recursive_relation("descendants", kw! {relation:"@subordinates"}).unwrap();
+    /// model.finish().unwrap();
+    /// ```
+    pub fn recursive_relation(
+        &mut self,
+        name: &str,
+        mut options: Attributes,
+    ) -> Result<(), String> {
+        options.push(("name", name.into()));
+        add(self.0.table, "recursiveRelation", &options).map(|_| ())
+    }
+
+    pub fn constraint(
+        &mut self,
+        name: &str,
+        kind: &str,
+        mut fields: Attributes,
+    ) -> Result<(), String> {
+        fields.push(("name", name.into()));
+        fields.push(("constraint_type", kind.into()));
+        add(self.0.table, "constraint", &fields).map(|_| ())
+    }
+
+    pub fn index(
+        &mut self,
+        columns: impl Into<Json>,
+        mut options: Attributes,
+    ) -> Result<(), String> {
         options.push(("columns", columns.into()));
         add(self.0.table, "index", &options).map(|_| ())
     }
@@ -244,44 +292,35 @@ impl ColumnDeclarations<'_> {
         name: &str,
         mut options: Attributes,
     ) -> Result<&mut BagNode, String> {
-        if let Some(group) = &self.group {
-            let section = if tag == "column" {
-                "columns"
-            } else {
-                "virtual_columns"
-            };
-            let path = format!("{section}.{name}");
-            let existing = self.table.value.as_bag().and_then(|b| b.get_node(&path));
-            if let Some(old) = existing {
-                if old.node_tag.as_deref() != Some(tag)
-                    || attr(old, "group")
-                        .and_then(|s| s.rsplit_once('.'))
-                        .map(|(g, _)| g)
-                        != Some(&group.name)
-                    || options
-                        .iter()
-                        .any(|(key, v)| old.attrs.get(*key) != Some(&Value::from(v.clone())))
-                {
-                    return Err(format!("Conflicting column group for {name}"));
-                }
-                return Ok(self
-                    .table
-                    .value
-                    .as_bag_mut()
-                    .unwrap()
-                    .get_node_mut(&path)
-                    .unwrap());
-            }
-        }
+        let (base, dtype) = super::column_name(tag, name)?;
         options.push(("name", name.into()));
         let mut fields: Vec<(&str, Json)> = options;
+        let mut new_member = false;
         if let Some(group) = &self.group {
+            let section = match tag {
+                "column" => "columns",
+                "compositeColumn" => "composites",
+                _ => "virtual_columns",
+            };
+            let path = format!("{section}.{base}");
+            let existing = self.table.value.as_bag().and_then(|b| b.get_node(&path));
+            let previous = existing.and_then(|n| attr(n, "group"));
+            if previous.is_some_and(|s| !s.starts_with(&format!("{}.", group.name))) {
+                return Err(format!("Conflicting column group for {name}"));
+            }
             for (key, value) in &group.defaults {
-                if super::allowed_field(tag, key) && !fields.iter().any(|(field, _)| field == key) {
+                if super::allowed_field(tag, key)
+                    && !(key == "dtype" && dtype.is_some())
+                    && !existing.is_some_and(|n| n.attrs.contains_key(key))
+                    && !fields.iter().any(|(field, _)| field == key)
+                {
                     fields.push((key, value.clone()));
                 }
             }
-            let ordinal = format!("{}.{:03}", group.name, group.count + 1);
+            new_member = previous.is_none();
+            let ordinal = previous
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{}.{:03}", group.name, group.count + 1));
             if let Some((_, value)) = fields.iter().find(|(key, _)| *key == "group") {
                 if value.as_str() != Some(&ordinal) {
                     return Err(format!("Conflicting column group for {name}"));
@@ -299,7 +338,9 @@ impl ColumnDeclarations<'_> {
             if let Value::Object(meta) = meta {
                 meta.insert("colgroup".into(), group.name.clone().into());
             }
-            group.count += 1;
+            if new_member {
+                group.count += 1;
+            }
         }
         Ok(node)
     }
@@ -317,6 +358,22 @@ impl ColumnDeclarations<'_> {
 
     pub fn column(&mut self, name: &str, options: Attributes) -> Result<ColumnBuilder<'_>, String> {
         self.declare("column", name, options).map(ColumnBuilder)
+    }
+
+    /// Declare a Python application column as model metadata.
+    pub fn computed_column(&mut self, name: &str, options: Attributes) -> Result<(), String> {
+        self.declare("computedColumn", name, options).map(|_| ())
+    }
+
+    /// Attach a relation to a declared virtual column, without a physical FK.
+    pub fn virtual_column(&mut self, name: &str) -> Result<ColumnBuilder<'_>, String> {
+        self.table
+            .value
+            .as_bag_mut()
+            .and_then(|b| b.get_node_mut(&format!("virtual_columns.{name}")))
+            .filter(|n| n.label == name)
+            .map(ColumnBuilder)
+            .ok_or_else(|| format!("Unknown virtual column {name}"))
     }
 
     pub fn formula_column(

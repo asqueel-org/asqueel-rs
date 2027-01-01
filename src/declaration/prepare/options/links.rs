@@ -44,7 +44,9 @@ pub(super) fn branch<'a>(parent: &'a mut BagNode, name: &str, tag: &str) -> &'a 
     if bag.get_node(name).is_none() {
         let mut n = BagNode::new(name, source_bag());
         n.node_tag = Some(tag.into());
-        n.attrs.insert("name".into(), name.into());
+        if matches!(tag, "table" | "package" | "column" | "index" | "extension") {
+            n.attrs.insert("name".into(), name.into());
+        }
         bag.append_node(n);
     }
     bag.get_node_mut(name).unwrap()
@@ -82,12 +84,14 @@ pub(super) fn declare(source: &mut Bag, spec: &BagNode, dialect: Dialect) -> Res
     Ok(key.into())
 }
 fn catalog(
-    source: &Bag,
+    source: &mut Bag,
     key: &str,
     extra: &mut Contributions,
     language: &str,
 ) -> Result<(Json, Json), Error> {
     let mut fields = vec![];
+    let mut parents = std::collections::BTreeSet::new();
+    let mut annotations = vec![];
     let catalog = table(source, key)?;
     let cols = extra.entry(key.into()).or_default();
     for name in [
@@ -109,7 +113,17 @@ fn catalog(
             "document_tsv" => "TSV",
             _ => "T",
         };
-        cols.push(generated(catalog, name, dtype, "", None)?);
+        let mut col = generated(catalog, name, dtype, "", None)?;
+        if dtype == "T" {
+            defaults(
+                &mut col,
+                json!({"notnull":matches!(name,"source_fkey"|"source_column"|"document_language")}),
+            );
+        }
+        if name == "document_tsv" {
+            defaults(&mut col, json!({"indexed":{"method":"gin"}}));
+        }
+        cols.push(col);
     }
     let mut links = IndexMap::new();
     for package in packages(source) {
@@ -150,6 +164,7 @@ fn catalog(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(language);
                 fields.push(json!([fk, field, lang]));
+                let mut meta = json!({"fts_source":fk,"fts_language":lang});
                 if let Some(parent) = attr(opt, "maintable_pkey").filter(|s| !s.is_empty()) {
                     let target = node(t, parent)
                         .and_then(|c| {
@@ -179,20 +194,34 @@ fn catalog(
                             "The document parent must be a different table".into(),
                         ));
                     }
-                    link(&parent_key)?;
+                    let pk = link(&parent_key)?;
+                    parents.insert(pk.clone());
+                    meta["fts_parent"] = json!(pk);
                 }
+                annotations.push((format!("{}.columns.{field}", path(&owner)), meta));
             }
         }
     }
     let targets = json!(links.iter().collect::<Vec<_>>());
     for (name, target) in links {
-        cols.push(reference(
+        let mut col = reference(
             catalog,
             table(source, &target)?,
             &name,
             &target,
             "ltx_documents",
-        )?);
+        )?;
+        let mut attrs = json!({"onUpdate_sql":"cascade"});
+        if parents.contains(&name) {
+            attrs["deferred"] = json!(true);
+        } else {
+            attrs["onDelete_sql"] = json!("cascade");
+        }
+        rel_attrs(&mut col, attrs)?;
+        cols.push(col);
+    }
+    for (at, meta) in annotations {
+        require(source.get_node_mut(&at).unwrap(), meta)?;
     }
     Ok((Json::Array(fields), targets))
 }
@@ -218,6 +247,16 @@ pub(super) fn finish(
             attr(spec, "language").unwrap_or("simple"),
         )?;
         let t = source.get_node_mut(&path(key)).unwrap();
+        let mut sources = indexmap::IndexSet::new();
+        for field in fields.as_array().unwrap() {
+            sources.insert(field[0].as_str().unwrap().to_owned());
+        }
+        let mut mapping = serde_json::Map::new();
+        for pair in links.as_array().unwrap() {
+            mapping.insert(pair[0].as_str().unwrap().into(), pair[1].clone());
+        }
+        t.attrs
+            .insert("fts_links".into(), Json::Object(mapping).into());
         t.attrs.insert("fts_fields".into(), fields.into());
         t.attrs.insert("fts_targets".into(), links.into());
         t.attrs.insert(
@@ -245,9 +284,20 @@ pub(super) fn finish(
         // cross-table contributions in their own insertion order below.
         append_generated(t, "columns", extra.shift_remove(key).unwrap_or_default());
         append_generated(t, "virtual_columns", virt);
+        for fk in sources {
+            index(
+                t,
+                &format!("{fk},source_column,document_language"),
+                json!({"unique":true,"where":format!("(source_fkey = '{fk}'::text)")}),
+            )?;
+        }
     }
     for (owner, target) in linked {
         let key = qualified(&owner, &target);
+        defaults(
+            source.get_node_mut(&path(&owner)).unwrap(),
+            json!({"hierarchical_linked_to":key}),
+        );
         let t = table(source, &owner)?;
         let master = table(source, &key)
             .map_err(|_| Error::InvalidModel(format!("{owner}: unknown related table '{key}'")))?;
@@ -268,6 +318,11 @@ pub(super) fn finish(
         if let Some(label) = attr(master, "name_long") {
             fk.attrs.insert("name_long".into(), label.into());
         }
+        defaults(&mut fk, json!({"group":"_"}));
+        rel_attrs(
+            &mut fk,
+            json!({"deferred":true,"onDelete":"cascade","onDuplicate":false}),
+        )?;
         extra.entry(owner.clone()).or_default().push(fk);
         let mut root = generated(master, &format!("root_{}_id", t.label), "A", "", None)?;
         root.attrs.insert("size".into(), "22".into());
@@ -276,6 +331,14 @@ pub(super) fn finish(
             format!("{} root", attr(t, "name_long").unwrap_or("None")).into(),
         );
         relation(&mut root, &format!("{owner}.id"), "")?;
+        defaults(
+            &mut root,
+            json!({"onInserting":"insertLinkedHierarchicalRoot","onUpdating":"updateLinkedHierarchicalRoot"}),
+        );
+        rel_attrs(
+            &mut root,
+            json!({"one_one":"*","onDuplicate":false,"onDelete_sql":"setnull","deferred":true}),
+        )?;
         extra.entry(key).or_default().push(root);
     }
     catalogs::expand(source, &mut extra)?;
@@ -285,6 +348,9 @@ pub(super) fn finish(
         let mut ordered = members(t, "columns")[..count].to_vec();
         ordered.append(&mut cols);
         prepend(t, "columns", ordered);
+        if flag(t, "atc_link") {
+            index(t, "maintable_id,file_id", json!({"unique":true}))?;
+        }
     }
     Ok(())
 }

@@ -6,6 +6,31 @@ All notable changes to asqueel (Rust) are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.13.1] — 2027-01-01
+
+- Reuse eligible compiled read plans on the same model with fresh scalar bindings.
+  Counts and reads use separate keys. Every fetch still queries the database.
+- Reuse PostgreSQL optimizer rewrites for identical SQL without constant slots.
+- Support computed columns, recursive relations, grouped reads, cursors and deferred commit callbacks.
+- Add a model catalog, package composition and a migration renderer.
+
+### Changed
+
+- Resolve common model metadata by node tag. Keep per-node overrides and
+  provide expanded recipes and snapshots for readers of inline metadata.
+
+### Added
+
+- Infer expression types, including temporal arithmetic, and translate
+  #FORMAT labels from date and numeric masks.
+- Validate window expressions and add rollup, cube and grouping_sets.
+- Support Python-style string slices and the #REGEXP_MATCH,
+  #REGEXP_REPLACE and #REGEXP_EXTRACT macros.
+- Add `recursive_relation` to read a hierarchy or a bill of materials as a
+  collection. Asqueel generates the recursive CTE for each dialect (#25).
+- Add `SqlQuery::describe` to explain a query in English from its Asqueel
+  clauses. `QueryDescription` reports each part without an explanation (#26).
+
 ## [0.12.1] — 2026-12-28
 
 - Share equivalent PostgreSQL sources across filtered aggregates and nested

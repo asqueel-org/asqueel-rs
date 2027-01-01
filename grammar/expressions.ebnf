@@ -11,8 +11,11 @@ term          ::= expression ("ASC" | "DESC")?
 formula       ::= expression
 
 /* Expressions */
-expression    ::= atom+
-atom          ::= reference | parameter | owner | exists | scalar | choice
+expression    ::= postfix+
+postfix       ::= atom slice*
+slice         ::= "[" (integer | interval) "]"
+interval      ::= integer? ":" integer?
+atom         ::= reference | parameter | owner | exists | scalar | choice
                 | template | environment | named_query | filter | search
                 | score | SQL_TOKEN | "(" arguments? ")"
 arguments     ::= expression ("," expression)*
@@ -23,11 +26,13 @@ path          ::= edge ("." edge)*
 edge          ::= "@" WORD
 parameter     ::= ":" WORD
 owner         ::= "#THIS." (WORD | related)
+/* #FORMAT(expression, 'mask') uses named_query followed by a group.
+   Its arguments and type are checked after parsing, like #REGEXP_MATCH. */
 named_query   ::= "#" QUERY_NAME
 
 /* Collections */
 exists        ::= path ".exists" "(" expression? ")"
-scalar        ::= path "." scalar_call
+scalar        ::= path "." scalar_call | path "." rows "." scalar_call
 scalar_call   ::= "count" "(" operand? ")" | numeric "(" operand ")"
 numeric       ::= "sum" | "avg" | "min" | "max"
 operand       ::= "DISTINCT"? expression
@@ -40,17 +45,26 @@ options       ::= option ("," option)*
 option        ::= ("condition" "=")? (expression | STRING | QUOTED_NAME)
                 | "order_by" "=" (terms | STRING | QUOTED_NAME)
                 | "limit" "=" "1"
+/* The operator after the group decides. A scalar_call or bundle_name makes it
+   rows, which keeps all the matching rows. Otherwise it is a selector. */
+rows          ::= "@" "(" row_options? ")"
+row_options   ::= row_option ("," row_option)*
+row_option    ::= ("condition" "=")? (expression | STRING | QUOTED_NAME)
+                | "order_by" "=" (terms | STRING | QUOTED_NAME)
+                | "limit" "=" DIGITS
 
 /* Projections */
-bundle        ::= path ordering? bundle_name "(" item ("," item)* ")"
+bundle        ::= path ("." rows)? bundle_name "(" item ("," item)* ")"
 bundle_name   ::= ".aggregate"
-ordering      ::= ".order_by" "(" (STRING | QUOTED_NAME) ")"
-item          ::= measure | pivot
+item          ::= measure | pivot | ordering
 measure       ::= "count" "(" ")" alias?
-                | numeric "(" value ("," value)* ")" alias?
-                | "join" "(" expression "," expression ("," expression)? ")" alias?
+                | "sum" "(" expression ("," expression)? ")" alias?
+                | ("avg" | "min" | "max") "(" expression ")" alias?
                 | ("to_json" | "to_xml") "(" columns? ")" alias?
-value         ::= expression alias?
+/* The order of the rows that the measures receive. It follows the order and
+   the limit of rows. A comma before a measure, pivot or order_by ends it. */
+ordering      ::= "order_by" "=" (sorts | STRING | QUOTED_NAME)
+sorts         ::= sort ("," sort)*
 pivot         ::= "pivot" "=" "(" dimension "," domain ")"
 dimension     ::= reference | "EXTRACT" "(" part "FROM" reference ")"
 part          ::= "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND"

@@ -37,7 +37,12 @@ pub trait SessionDriver: 'static {
     fn discard(&mut self);
 }
 
+type Calculation<D> =
+    fn(&mut Session<D>, &crate::hooks::Record, &str) -> Result<serde_json::Value, WriteError>;
+type FetchHook<D> = fn(&mut Session<D>, &mut [crate::hooks::Record]) -> Result<(), WriteError>;
 pub struct Session<D> {
+    calculations: std::collections::BTreeMap<(String, String), Calculation<D>>,
+    fetch_hooks: std::collections::BTreeMap<String, FetchHook<D>>,
     driver: D,
     pending: bool,
     failed: bool,
@@ -52,6 +57,8 @@ impl<D: SessionDriver> Session<D> {
         Self {
             driver,
             pending,
+            calculations: Default::default(),
+            fetch_hooks: Default::default(),
             failed: false,
             committing: false,
             completion_failed: false,
@@ -123,6 +130,63 @@ impl<D: SessionDriver> Session<D> {
         crate::hooks::WriteHooks::for_session(source)
     }
 
+    /// Methods are registered by the host, never read as executable code from the model.
+    pub fn register_computed(&mut self, table: &str, method: &str, callback: Calculation<D>) {
+        self.calculations
+            .insert((table.into(), method.into()), callback);
+    }
+    pub fn on_fetch(&mut self, table: &str, callback: FetchHook<D>) {
+        self.fetch_hooks.insert(table.into(), callback);
+    }
+    /// Finish a batch returned by an external SQL driver, using the trusted
+    /// compiler plan and the same registered methods as a native query.
+    pub fn apply_columns(
+        &mut self,
+        table: &str,
+        plan: Option<&crate::ComputedPlan>,
+        rows: &mut [crate::hooks::Record],
+    ) -> Result<(), WriteError> {
+        if let Some(plan) = plan {
+            let methods = plan
+                .steps
+                .iter()
+                .map(|step| {
+                    self.calculations
+                        .get(&(table.to_owned(), step.method.clone()))
+                        .copied()
+                        .ok_or_else(|| {
+                            WriteError::Model(format!(
+                                "Missing computedColumn method {table}.{}",
+                                step.method
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for row in rows.iter_mut() {
+                for (step, method) in plan.steps.iter().zip(&methods) {
+                    let value = method(self, row, &step.field)?;
+                    row.insert(step.field.clone(), value.clone());
+                    for name in &step.outputs {
+                        row.insert(name.clone(), value.clone());
+                    }
+                }
+                for name in &plan.hidden {
+                    row.remove(name);
+                }
+                for step in &plan.steps {
+                    if !step.outputs.contains(&step.field) {
+                        row.remove(&step.field);
+                    }
+                }
+            }
+        }
+        if !rows.is_empty() {
+            if let Some(hook) = self.fetch_hooks.get(table).copied() {
+                hook(self, rows)?;
+            }
+        }
+        Ok(())
+    }
     pub fn current_env(&self) -> &Environment {
         &self.environment
     }
