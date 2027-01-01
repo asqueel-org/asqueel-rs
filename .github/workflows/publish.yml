@@ -45,11 +45,22 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
       - name: Record the published crate
-        run: sha256sum target/package/*.crate | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          archive="asqueel-$version.crate"
+          curl --retry 8 --retry-all-errors --retry-delay 4 -fsSL \
+            "https://static.crates.io/crates/asqueel/$archive" -o "$archive"
+          checksum=$(curl --retry 8 --retry-all-errors --retry-delay 4 -fsSL \
+            -A "asqueel-release (https://github.com/asqueel-org/asqueel-rs)" \
+            "https://crates.io/api/v1/crates/asqueel/$version" | jq -er .version.checksum)
+          echo "$checksum  $archive" | sha256sum -c -
+          test "$(tar -xOf "$archive" "asqueel-$version/.cargo_vcs_info.json" | jq -er .git.sha1)" = "$GITHUB_SHA"
+          sha256sum "$archive" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: published-crate
-          path: target/package/*.crate
+          path: 'asqueel-*.crate'
           if-no-files-found: error
           retention-days: 7
       - if: always()
