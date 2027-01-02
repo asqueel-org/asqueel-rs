@@ -1,5 +1,6 @@
 //! Model option expansion in the same order as model_expansion.py.
 mod catalogs;
+mod days;
 mod links;
 mod metadata;
 mod numbering;
@@ -279,6 +280,11 @@ pub(super) fn expand(source: &mut Cow<'_, Bag>, dialect: Dialect) -> Result<(), 
         return Ok(());
     };
     let dbopts = members(db, "options").to_vec();
+    days::expand(
+        source,
+        dialect,
+        dbopts.iter().find(|o| o.label == "days" && enabled(o)),
+    )?;
     if dbopts.iter().any(|o| o.label == "cachedFetch") {
         catalogs::cache(source.to_mut())?;
     }

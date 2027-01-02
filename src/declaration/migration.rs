@@ -86,6 +86,18 @@ impl SqlModelCatalog {
             }
             root["schemas"][t.schema]["tables"][&t.name] = t.item;
         }
+        if let Some(days) = members(self.database().node(), "options")
+            .iter()
+            .find(|n| n.label == "days")
+        {
+            root["days"] = json!({"start_year":get(days,"start_year").as_i64().unwrap_or(1900),"end_year":get(days,"end_year").as_i64().unwrap_or(2200)});
+            if root["schemas"]["_asql_"]["tables"]
+                .as_object()
+                .is_some_and(|t| t.is_empty())
+            {
+                root["schemas"].as_object_mut().unwrap().remove("_asql_");
+            }
+        }
         StructureValidator::new(None)
             .validate(&structure)
             .map_err(|e| e.to_string())

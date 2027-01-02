@@ -6,6 +6,16 @@ All notable changes to asqueel (Rust) are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.13.3] — 2027-01-02
+
+- Link date fields to one shared `_asql_.days` calendar across packages.
+  Opting in on a date creates the calendar automatically for 1900–2200.
+  Explicit bounds take precedence. Rust migration fills gaps and checks physical dates.
+- Query seven virtual fields for semesters, calendar months and quarters,
+  ISO year-weeks, weekends, month ends and leap years. Existing calendars
+  keep the same nine physical columns.
+- Use asqueel-migration 0.5.4 with the migration feature.
+
 ## [0.13.2] — 2027-01-01
 
 - Fix [symbolic parameter handling](https://github.com/asqueel-org/asqueel-rs/issues/28).

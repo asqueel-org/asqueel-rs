@@ -80,7 +80,7 @@ pub(crate) fn recursive_relation(attrs: &Map<String, Json>) -> Result<(), String
 
 pub(super) fn option_level(tag: &str) -> Option<&'static str> {
     match tag {
-        "cachedFetch" | "fullTextCatalog" | "embeddingProfile" => Some("db"),
+        "days" | "cachedFetch" | "fullTextCatalog" | "embeddingProfile" => Some("db"),
         "driver" => Some("connection"),
         "requires" | "type" => Some("package"),
         "sysFields" | "hierarchical" | "counter" | "relidx" | "numbering" | "fullText"

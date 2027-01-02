@@ -1715,6 +1715,33 @@
             "default": null
           },
           {
+            "name": "calendar",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "bool"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
             "name": "extra",
             "kind": "var_keyword",
             "role": "attribute",
@@ -1886,6 +1913,33 @@
             },
             "has_default": true,
             "default": false
+          },
+          {
+            "name": "calendar",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "bool"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
           }
         ],
         "accepts_var_keyword": false,
@@ -2102,6 +2156,33 @@
             "annotation": {
               "kind": "union",
               "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "str"
+                },
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "NoneType"
+                }
+              ]
+            },
+            "has_default": true,
+            "default": null
+          },
+          {
+            "name": "calendar",
+            "kind": "positional_or_keyword",
+            "role": "attribute",
+            "annotation": {
+              "kind": "union",
+              "items": [
+                {
+                  "kind": "type",
+                  "module": "builtins",
+                  "name": "bool"
+                },
                 {
                   "kind": "type",
                   "module": "builtins",
@@ -4548,6 +4629,46 @@
         "accepts_var_positional": false
       },
       "node_label": "sysFields",
+      "collection_key": null,
+      "_meta": null
+    },
+    "days": {
+      "doc": "Declare the shared civil calendar. Both years are inclusive.",
+      "sub_tags": "",
+      "parent_tags": "options",
+      "inherits_from": null,
+      "ns": null,
+      "attributes": {
+        "parameters": [
+          {
+            "name": "start_year",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "int"
+            },
+            "has_default": true,
+            "default": 1900
+          },
+          {
+            "name": "end_year",
+            "kind": "keyword_only",
+            "role": "attribute",
+            "annotation": {
+              "kind": "type",
+              "module": "builtins",
+              "name": "int"
+            },
+            "has_default": true,
+            "default": 2200
+          }
+        ],
+        "accepts_var_keyword": false,
+        "accepts_var_positional": false
+      },
+      "node_label": "days",
       "collection_key": null,
       "_meta": null
     },
