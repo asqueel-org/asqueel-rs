@@ -333,6 +333,39 @@ SQL Server 2025 is necessary for the SQL Server dialect. The operators `REGEXP`
 and `~*` do not change. Read [docs/regexp.md](docs/regexp.md) for the portable
 patterns, the engine limits and the test commands.
 
+## Shared civil calendar
+
+On a date column, `invoice.column("issued::D", kw! {calendar:"issued_invoices"})?`
+enables one shared `_asql_.days` table across packages. Use `@issued.week` on
+the invoice and `@issued_invoices.count()` on the calendar. With
+`calendar:true` the default inverse on `sales.invoice` is `sales_invoice_issued`.
+A date formula can also opt in. Omitted or false flags leave a field unlinked.
+
+The default interval is 1900 through 2200 inclusive. An explicit
+`db.option("days", kw! {start_year:2020,end_year:2030})?` overrides these
+bounds and also works without linked fields. Run migration to populate
+the calendar. Out-of-range physical dates are rejected. Convert timestamps
+to dates explicitly before linking them.
+
+The calendar stores only nine fields, `date` (primary
+key), `year`, `quarter`, `month`, `day`, `iso_year`, `week`, `weekday` (Monday
+is 1) and `day_of_year`.
+
+Seven formula columns are available directly or through a date relation.
+For example, group by `@issued.year_week` to keep each ISO week together.
+A NULL date produces NULL for all seven values. They require no schema change
+or backfill on a populated calendar.
+
+| Formula | Type | Meaning |
+| --- | --- | --- |
+| `semester` | I | 1 for January–June, 2 for July–December |
+| `year_month` | I | `year * 100 + month` |
+| `year_quarter` | I | `year * 10 + quarter` |
+| `year_week` | I | `iso_year * 100 + week`. January 2, 2027 belongs to 202653. |
+| `is_weekend` | B | Saturday or Sunday |
+| `is_month_end` | B | Last date of the month |
+| `is_leap_year` | B | True throughout a leap year, including 2000 and excluding 2100 |
+
 ## Symbolic dates in WHERE
 
 The Rust compiler expands `#PERIOD` with the Genro Toolbox period parser.

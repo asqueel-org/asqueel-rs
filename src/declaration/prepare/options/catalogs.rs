@@ -30,7 +30,9 @@ pub(super) fn catalog<'a>(
     let tables = internal(source)?;
     // Python contributes cachedFetch columns to an existing table, including
     // a prepared TYTX model. Numbering and attachments reserve their names.
-    if name != "_asql_cached_fetch" && children(tables).iter().any(|t| t.label == name) {
+    if !matches!(name, "_asql_cached_fetch" | "days")
+        && children(tables).iter().any(|t| t.label == name)
+    {
         return Err(Error::InvalidModel(format!("reserved table _asql_.{name}")));
     }
     let t = branch(tables, name, "table");
