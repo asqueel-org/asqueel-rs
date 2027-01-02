@@ -311,8 +311,8 @@ fn declared_arguments() {
         }
     }
     assert!(errors.is_empty(), "{errors:?}");
-    // computedColumn exposes method once, with no legacy spelling.
-    assert_eq!(count, 277);
+    // Three calendar parameters plus the two bounds of days().
+    assert_eq!(count, 277 + 3 + 2);
     assert!(grammar["elements"].get("pyColumn").is_none());
     let keys: Vec<_> = grammar["elements"]["computedColumn"]["attributes"]["parameters"]
         .as_array()
